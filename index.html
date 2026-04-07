@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Mope.io - September 2017</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <div id="game-container">
+    <canvas id="game-canvas"></canvas>
+    
+    <div id="ui-overlay">
+      <div id="hud-status" style="display:none"></div>
+      <div id="minimap-container">
+        <canvas id="minimap"></canvas>
+      </div>
+      <div id="chat-container" style="display:none">
+        <div id="chat-skin-preview"></div>
+        <input type="text" id="chat-input" placeholder="Commands: /tp x y, /pos (Enter to toggle)" maxlength="80" />
+      </div>
+    </div>
+  </div>
+
+  <script src="js/config.js"></script>
+  <script src="js/textures.js"></script>
+  <script src="js/map.js"></script>
+  <script src="js/game.js"></script>
+</body>
+</html>

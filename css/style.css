@@ -1,0 +1,89 @@
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+body {
+  background: #1a1a2e;
+  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  overflow: hidden;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  min-height: 100vh;
+}
+
+#game-container {
+  position: relative;
+  border-radius: 8px;
+  overflow: hidden;
+  box-shadow: 0 0 40px rgba(0, 0, 0, 0.5);
+}
+
+#game-canvas {
+  display: block;
+  background: #1a1a2e;
+  cursor: default;
+}
+
+#ui-overlay {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  pointer-events: none;
+}
+
+#ui-overlay > * {
+  pointer-events: auto;
+}
+
+/* Minimap */
+#minimap-container {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  overflow: hidden;
+  z-index: 10;
+}
+
+#minimap {
+  display: block;
+}
+
+/* XP bar, water bar, and "YOU" text - explicitly hidden */
+#xp-bar, #water-bar, #player-label, .xp-bar, .water-bar, .player-name, [data-ui="xp"], [data-ui="water"], [data-ui="you"] {
+  display: none !important;
+  visibility: hidden !important;
+}
+
+/* Top-left HUD: water drop, upgrade text, death message - hidden */
+#hud-status, #hud-left, .hud-status, .hud-message, .status-text {
+  display: none !important;
+  visibility: hidden !important;
+}
+
+/* Chat / command input - positioned above player (center of screen) */
+#chat-container {
+  position: absolute;
+  left: 50%;
+  top: 40%;
+  transform: translate(-50%, -100%);
+  z-index: 10;
+}
+#chat-container input {
+  padding: 8px 12px;
+  font-size: 14px;
+  border: 1px solid rgba(255,255,255,0.3);
+  border-radius: 4px;
+  background: rgba(0,0,0,0.6);
+  color: #fff;
+  width: 220px;
+  outline: none;
+}
+#chat-container input::placeholder {
+  color: rgba(255,255,255,0.5);
+}

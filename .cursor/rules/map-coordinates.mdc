@@ -1,0 +1,40 @@
+---
+description: Map coordinate system - always use internal coords when drawing on the map
+globs: js/map.js
+alwaysApply: false
+---
+
+# Map Drawing Coordinates
+
+**Always use INTERNAL map coordinates** when drawing anything on the map.
+
+## User-Specified Coordinates (when user asks to draw at certain coords)
+
+**When the user mentions coordinates, they mean:**
+- (0, 0) = **bottom-left** of map
+- (299, 299) tiles = **top-right** of map
+- x increases rightward, y increases upward (bottom-to-top)
+
+**You MUST convert user coords to internal before drawing.** See conversion below.
+
+## Internal Coordinate System (used for drawing)
+
+- Origin: (0, 0) = **top-left** of map
+- Extent: (30000, 30000) = **bottom-right**
+- **y=0** = top of map (arctic)
+- **y=30000** = bottom of map
+- x increases rightward, y increases downward
+
+## Conversion from User/Pixel Coords
+
+Tile coords (tx, ty) where (0,0)=bottom-left, (299,299)=top-right:
+```
+internal_x = (tx + 0.5) * TILE_SIZE   // center of tile
+internal_y = MAP_CONFIG.height - (ty + 0.5) * TILE_SIZE
+```
+
+Pixel coords (px, py) where (0,0)=bottom-left, (29999,29999)=top-right:
+```
+internal_x = px
+internal_y = MAP_CONFIG.height - py
+```
