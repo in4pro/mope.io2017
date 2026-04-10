@@ -96,6 +96,10 @@ const TileTextures = {
   iceTopTile: null,
   mudBaseTile: null,
   mudTopTile: null,
+  hillLand: null,
+  hillOcean: null,
+  hillArctic: null,
+  hillRock: null,
   loaded: false,
 
   load(callback) {
@@ -155,8 +159,12 @@ const TileTextures = {
         loadImg('ice_base_tile.png'),
         loadImg('ice_top_tile.png'),
         loadImg('mud_base_tile.png'),
-        loadImg('mud_top_tile.png')
-      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lp, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes]) => {
+        loadImg('mud_top_tile.png'),
+        loadImg('hill.png'),
+        loadImg('ocean_hill.png'),
+        loadImg('arctic_hill.png'),
+        loadImg('rock.png')
+      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lp, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes]) => {
         this.lakeTile = ltRes.status === 'fulfilled' ? ltRes.value : null;
         this.upperRiver = ur.status === 'fulfilled' ? ur.value : null;
         this.lowerRiver = lr.status === 'fulfilled' ? lr.value : null;
@@ -174,6 +182,10 @@ const TileTextures = {
         this.iceTopTile = iceTopRes && iceTopRes.status === 'fulfilled' ? iceTopRes.value : null;
         this.mudBaseTile = mudBaseRes && mudBaseRes.status === 'fulfilled' ? mudBaseRes.value : null;
         this.mudTopTile = mudTopRes && mudTopRes.status === 'fulfilled' ? mudTopRes.value : null;
+        this.hillLand = hillLandRes && hillLandRes.status === 'fulfilled' ? hillLandRes.value : null;
+        this.hillOcean = hillOceanRes && hillOceanRes.status === 'fulfilled' ? hillOceanRes.value : null;
+        this.hillArctic = hillArcticRes && hillArcticRes.status === 'fulfilled' ? hillArcticRes.value : null;
+        this.hillRock = hillRockRes && hillRockRes.status === 'fulfilled' ? hillRockRes.value : null;
       });
       if (callback) callback();
     }).catch(err => {
@@ -250,6 +262,16 @@ const BIOME_COLORS = {
 
 /** volcano_tile1 disc diameter in tiles (lava ring + decorative circles scale from this). */
 const VOLCANO_TILE1_DIAMETER_TILES = 32.5;
+
+/** Concentric solid discs at volcano center (world px); drawn largest first, smallest on top. */
+/** Scaled from 6-tile base: all diameters × (7/6). */
+const VOLCANO_CENTER_STACK_LAYERS = [
+  { dTiles: 7, color: '#815427' },
+  { dTiles: 4.15, color: '#6e4b29' },
+  { dTiles: 3.44, color: '#543d28' },
+  { dTiles: 3.12, color: '#3f3124' },
+  { dTiles: 2.28, color: '#ff6000' }
+];
 
 // Seeded random for consistent lava lake generation (same position, radius, amount every time)
 function seededRandom(seed) {
@@ -731,111 +753,357 @@ function mudPatchClearance(map, x, y) {
   return minD === Infinity ? 1e9 : minD;
 }
 
+/** Tile size of each world chunk for hill logic (300×250 tiles → 12×10 chunks). */
+const CHUNK_TILE_SIZE = 25;
+
+/** Rivers, ice, mud, volcano, or water/lava lakes — used for per-chunk coverage and placement avoidance. */
+function pointInTerrainFeatureForHillCoverage(map, x, y) {
+  if (map.mudPointInRiverWaterZone(x, y)) return true;
+  for (const ice of map.icePatches) {
+    if (Math.hypot(x - ice.x, y - ice.y) < ice.radius) return true;
+    if (ice.innerCircles) {
+      for (const c of ice.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (ice.edgeCircles) {
+      for (const c of ice.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+  }
+  for (const mud of map.mudPatches) {
+    if (Math.hypot(x - mud.x, y - mud.y) < mud.radius) return true;
+    if (mud.innerCircles) {
+      for (const c of mud.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (mud.edgeCircles) {
+      for (const c of mud.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+  }
+  if (map.isInVolcanoTile1(x, y) || map.isInVolcanoCircle(x, y)) return true;
+  for (const c of map.volcanoSmallCircles) {
+    if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+  }
+  for (const lake of map.lakes) {
+    if (Math.hypot(x - lake.x, y - lake.y) < lake.radius) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < 25) return true;
+      }
+    }
+  }
+  const ts = map.tileSize;
+  for (const lake of map.lavaLakes) {
+    const mainR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+    if (Math.hypot(x - lake.x, y - lake.y) < mainR) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < 25) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Volcano tile + decorative circles — hills never placed here (hard block). */
+function pointInVolcanoForHills(map, x, y) {
+  if (map.isInVolcanoTile1(x, y) || map.isInVolcanoCircle(x, y)) return true;
+  for (const c of map.volcanoSmallCircles) {
+    if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+  }
+  return false;
+}
+
+function circleHitsVolcanoForHills(map, x, y, r) {
+  if (pointInVolcanoForHills(map, x, y)) return true;
+  const n = 8;
+  for (let i = 0; i < n; i++) {
+    const ang = (i / n) * Math.PI * 2;
+    const px = x + Math.cos(ang) * r * 0.92;
+    const py = y + Math.sin(ang) * r * 0.92;
+    if (pointInVolcanoForHills(map, px, py)) return true;
+  }
+  return false;
+}
+
+/** Blue water lakes only (not lava). */
+function pointInWaterLakeForHills(map, x, y) {
+  for (const lake of map.lakes) {
+    if (Math.hypot(x - lake.x, y - lake.y) < lake.radius) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < 25) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function pointInLavaLakeAreaForHills(map, x, y) {
+  const ts = map.tileSize;
+  for (const lake of map.lavaLakes) {
+    const mainR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+    if (Math.hypot(x - lake.x, y - lake.y) < mainR) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < 25) return true;
+      }
+    }
+  }
+  return false;
+}
+
 /**
- * Land hill cluster centers: avoid volcano, rivers, mud, lava — but **not** water lakes, so clusters
- * can sit near lake shores.
+ * Placement preference (higher = better). Volcano = invalid. Mud/ice/open = 100.
+ * Slightly lower on water/lava lakes and rivers so we do not pack lakes; not so low that halos form around features.
  */
-function emptyLandHillScore(map, x, y) {
-  return Math.min(
-    mudVolcanoClearance(map, x, y),
-    mudRiverClearance(map, x, y),
-    mudLavaLakeClearanceOnly(map, x, y),
-    mudPatchClearance(map, x, y)
+function placementPreferenceScore(map, x, y) {
+  if (pointInVolcanoForHills(map, x, y)) return -Infinity;
+  if (pointInWaterLakeForHills(map, x, y)) return 72;
+  if (pointInLavaLakeAreaForHills(map, x, y)) return 74;
+  if (chunkTileHasRiver(map, x, y)) return 88;
+  return 100;
+}
+
+/**
+ * Hill centers in this chunk's pixel bounds (half-open on max edge so chunks partition the map).
+ */
+function countHillsInChunk(hills, bounds) {
+  let n = 0;
+  for (const h of hills) {
+    if (h.x >= bounds.minX && h.x < bounds.maxX && h.y >= bounds.minY && h.y < bounds.maxY) n++;
+  }
+  return n;
+}
+
+/** 0 at chunk edges, 1 at center (min distance to chunk border / max possible for this rectangle). */
+function chunkInteriorPreference01(x, y, bounds) {
+  const minEdge = Math.min(
+    x - bounds.minX,
+    bounds.maxX - x,
+    y - bounds.minY,
+    bounds.maxY - y
   );
+  const halfW = (bounds.maxX - bounds.minX) * 0.5;
+  const halfH = (bounds.maxY - bounds.minY) * 0.5;
+  const maxMinEdge = Math.max(1e-6, Math.min(halfW, halfH));
+  return Math.min(1, Math.max(0, minEdge / maxMinEdge));
 }
 
-function landHillCellIndex(cx, cy, xMin, xMax, yMin, yMax, grid) {
-  const ix = Math.min(grid - 1, Math.max(0, Math.floor(((cx - xMin) / (xMax - xMin)) * grid)));
-  const iy = Math.min(grid - 1, Math.max(0, Math.floor(((cy - yMin) / (yMax - yMin)) * grid)));
-  return ix + iy * grid;
+/**
+ * Per-chunk hill budget (main pass) — varied so maps are not perfectly even; volcano chunk skipped.
+ */
+function targetChunkHillBudget(ch, rng) {
+  const f = ch.featureCoverage;
+  if (f > 0.95) return 0;
+  let base;
+  if (f > 0.88) base = rng() < 0.48 ? 2 : 4;
+  else if (f > 0.55) base = rng() < 0.32 ? 2 : rng() < 0.82 ? 3 : 4;
+  else base = rng() < 0.2 ? 3 : rng() < 0.75 ? 4 : 5;
+  const db = ch.dominantBiome;
+  if (db === 'land' || db === 'arctic') base += 1;
+  return base;
 }
 
-function landHillCellUnderfillBonus(cx, cy, xMin, xMax, yMin, yMax, cellCounts, grid, scale) {
-  const idx = landHillCellIndex(cx, cy, xMin, xMax, yMin, yMax, grid);
-  let maxC = 0;
-  for (let i = 0; i < cellCounts.length; i++) {
-    if (cellCounts[i] > maxC) maxC = cellCounts[i];
+/**
+ * Mild nudge when the chunk is feature-heavy; avoids huge score gaps that create rings of empty space.
+ */
+function weightedPlacementPreferenceScore(map, x, y, chunkFeatureCoverage) {
+  const p = placementPreferenceScore(map, x, y);
+  const cov = chunkFeatureCoverage == null ? 0 : chunkFeatureCoverage;
+  if (p === -Infinity || cov < 0.06) return p;
+  if (p >= 99) return p + cov * 5;
+  const bias = Math.min(1, cov * 0.85);
+  return p - (100 - p) * bias * 0.35;
+}
+
+const WATER_LAKE_HILLS_PER_CHUNK_MAX = 1;
+
+function waterLakeHillCountInChunk(map, hills, bounds) {
+  let n = 0;
+  for (const h of hills) {
+    if (h.x < bounds.minX || h.x >= bounds.maxX || h.y < bounds.minY || h.y >= bounds.maxY) continue;
+    if (pointInWaterLakeForHills(map, h.x, h.y)) n++;
   }
-  return (maxC - cellCounts[idx] + 1) * scale;
+  return n;
 }
 
-function landHillNearestClusterBonus(cx, cy, clusterCenters, pxScale) {
-  if (!clusterCenters.length) return 0;
-  let nearest = Infinity;
-  for (const p of clusterCenters) {
-    nearest = Math.min(nearest, Math.hypot(cx - p.x, cy - p.y));
+function chunkTileHasRiver(map, cx, cy) {
+  return map.mudPointInRiverWaterZone(cx, cy);
+}
+
+function chunkTileHasIce(map, cx, cy) {
+  for (const ice of map.icePatches) {
+    if (Math.hypot(cx - ice.x, cy - ice.y) < ice.radius) return true;
+    if (ice.innerCircles) {
+      for (const c of ice.innerCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
+    if (ice.edgeCircles) {
+      for (const c of ice.edgeCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
   }
-  return Math.min(nearest, 9000) * pxScale;
+  return false;
 }
 
-function combinedLandClusterCenterScore(map, cx, cy, clusterCenters, cellCounts, xMin, xMax, yMin, yMax) {
-  const base = emptyLandHillScore(map, cx, cy);
-  const cellB = landHillCellUnderfillBonus(
-    cx,
-    cy,
-    xMin,
-    xMax,
-    yMin,
-    yMax,
-    cellCounts,
-    HILL_LAND_GRID,
-    HILL_LAND_CELL_BONUS_SCALE
-  );
-  const nnB = landHillNearestClusterBonus(cx, cy, clusterCenters, HILL_LAND_NEAREST_BONUS_PX);
-  return base + cellB + nnB;
-}
-
-/** Index in [0, rows * cols * 2): left/right strip × row × column along strip, or -1 if not in ocean. */
-function oceanHillCellIndex(map, cx, cy, yMin, yMax, rows, cols) {
-  const m = 70;
-  if (cy < yMin || cy > yMax) return -1;
-  if (cx < m || cx > map.width - m) return -1;
-  const rowH = (yMax - yMin) / rows;
-  if (rowH <= 0) return -1;
-  const row = Math.min(rows - 1, Math.max(0, Math.floor((cy - yMin) / rowH)));
-
-  const leftW = map.landLeft - 2 * m;
-  const rightW = map.width - map.landRight - 2 * m;
-  if (leftW <= 0 || rightW <= 0) return -1;
-  const colWL = leftW / cols;
-  const colWR = rightW / cols;
-
-  if (cx < map.landLeft) {
-    const col = Math.min(cols - 1, Math.max(0, Math.floor((cx - m) / colWL)));
-    return row * (cols * 2) + col;
+function chunkTileHasMud(map, cx, cy) {
+  for (const mud of map.mudPatches) {
+    if (Math.hypot(cx - mud.x, cy - mud.y) < mud.radius) return true;
+    if (mud.innerCircles) {
+      for (const c of mud.innerCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
+    if (mud.edgeCircles) {
+      for (const c of mud.edgeCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
   }
-  if (cx > map.landRight) {
-    const col = Math.min(cols - 1, Math.max(0, Math.floor((cx - (map.landRight + m)) / colWR)));
-    return row * (cols * 2) + cols + col;
-  }
-  return -1;
+  return false;
 }
 
-function oceanHillCellUnderfillBonus(map, cx, cy, yMin, yMax, oceanCellCounts, rows, cols, scale) {
-  const idx = oceanHillCellIndex(map, cx, cy, yMin, yMax, rows, cols);
-  if (idx < 0) return -1e9;
-  let maxC = 0;
-  for (let i = 0; i < oceanCellCounts.length; i++) {
-    if (oceanCellCounts[i] > maxC) maxC = oceanCellCounts[i];
+function chunkTileHasVolcano(map, cx, cy) {
+  if (map.isInVolcanoTile1(cx, cy) || map.isInVolcanoCircle(cx, cy)) return true;
+  for (const c of map.volcanoSmallCircles) {
+    if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
   }
-  return (maxC - oceanCellCounts[idx] + 1) * scale;
+  return false;
 }
 
-/** No distance-to-coast term — that biased every strip toward its horizontal center (vertical line). */
-function combinedOceanClusterCenterScore(map, cx, cy, clusterCenters, oceanCellCounts, yMin, yMax) {
-  const cellB = oceanHillCellUnderfillBonus(
-    map,
-    cx,
-    cy,
-    yMin,
-    yMax,
-    oceanCellCounts,
-    HILL_OCEAN_GRID_ROWS,
-    HILL_OCEAN_GRID_COLS,
-    HILL_OCEAN_CELL_BONUS_SCALE
-  );
-  const nnB = landHillNearestClusterBonus(cx, cy, clusterCenters, HILL_LAND_NEAREST_BONUS_PX);
-  return cellB + nnB;
+function chunkTileHasLake(map, cx, cy) {
+  for (const lake of map.lakes) {
+    if (Math.hypot(cx - lake.x, cy - lake.y) < lake.radius) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < 25) return true;
+      }
+    }
+  }
+  const ts = map.tileSize;
+  for (const lake of map.lavaLakes) {
+    const mainR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+    if (Math.hypot(cx - lake.x, cy - lake.y) < mainR) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < c.w / 2) return true;
+      }
+    }
+    if (lake.edgeCircles) {
+      for (const c of lake.edgeCircles) {
+        if (Math.hypot(cx - c.x, cy - c.y) < 25) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * World chunks for hill generation: center, dominant biome name, feature flags, and feature pixel coverage.
+ * Map is 300×250 tiles with 25×25 chunks → 12×10 (not 14×10 along x; 12×25 = 300).
+ */
+function buildWorldChunks(map) {
+  const ts = map.tileSize;
+  const chunksX = Math.ceil(map.tilesW / CHUNK_TILE_SIZE);
+  const chunksY = Math.ceil(map.tilesH / CHUNK_TILE_SIZE);
+  const chunks = [];
+  for (let cj = 0; cj < chunksY; cj++) {
+    for (let ci = 0; ci < chunksX; ci++) {
+      const tx0 = ci * CHUNK_TILE_SIZE;
+      const tx1 = Math.min((ci + 1) * CHUNK_TILE_SIZE - 1, map.tilesW - 1);
+      const ty0 = cj * CHUNK_TILE_SIZE;
+      const ty1 = Math.min((cj + 1) * CHUNK_TILE_SIZE - 1, map.tilesH - 1);
+      const bounds = {
+        minX: tx0 * ts,
+        maxX: (tx1 + 1) * ts,
+        minY: ty0 * ts,
+        maxY: (ty1 + 1) * ts
+      };
+      const centerX = ((tx0 + tx1) / 2 + 0.5) * ts;
+      const centerY = ((ty0 + ty1) / 2 + 0.5) * ts;
+      let featureTiles = 0;
+      let arcticC = 0;
+      let oceanC = 0;
+      let landC = 0;
+      const features = { river: false, ice: false, mud: false, volcano: false, lakes: false };
+      const tileCount = (tx1 - tx0 + 1) * (ty1 - ty0 + 1);
+      for (let ty = ty0; ty <= ty1; ty++) {
+        for (let tx = tx0; tx <= tx1; tx++) {
+          const cx = (tx + 0.5) * ts;
+          const cy = (ty + 0.5) * ts;
+          const tb = map.getTileBiome(tx, ty);
+          if (tb === BIOMES.ARCTIC) arcticC++;
+          else if (tb === BIOMES.OCEAN) oceanC++;
+          else landC++;
+          if (chunkTileHasRiver(map, cx, cy)) features.river = true;
+          if (chunkTileHasIce(map, cx, cy)) features.ice = true;
+          if (chunkTileHasMud(map, cx, cy)) features.mud = true;
+          if (chunkTileHasVolcano(map, cx, cy)) features.volcano = true;
+          if (chunkTileHasLake(map, cx, cy)) features.lakes = true;
+          if (pointInTerrainFeatureForHillCoverage(map, cx, cy)) featureTiles++;
+        }
+      }
+      let dominantBiome = 'land';
+      let maxC = landC;
+      if (arcticC > maxC) {
+        dominantBiome = 'arctic';
+        maxC = arcticC;
+      }
+      if (oceanC > maxC) {
+        dominantBiome = 'ocean';
+        maxC = oceanC;
+      }
+      chunks.push({
+        ci,
+        cj,
+        tx0,
+        tx1,
+        ty0,
+        ty1,
+        centerX,
+        centerY,
+        bounds,
+        biomeName: dominantBiome,
+        dominantBiome,
+        features,
+        featureCoverage: featureTiles / tileCount
+      });
+    }
+  }
+  return chunks;
 }
 
 /** Maximize this: bottleneck clearance to volcano, lakes/lava, and rivers (higher = farther from all). */
@@ -1175,43 +1443,38 @@ function generateMudPatches(map) {
   return patches;
 }
 
-/** Land hills: clusters on empty land + a few on river/lake/mud; triangular diameter [2.5,7] mode 4. */
-const HILL_MAIN_TARGET = Math.round(208 * 0.85 * 0.8);
-/** Land split into grid cells to spread clusters (avoids piling in one corner). */
-const HILL_LAND_GRID = 7;
-const HILL_LAND_CELL_BONUS_SCALE = 420;
-/** Ocean: grid along each strip (rows × cols × left/right) so coverage is not a vertical line. */
-const HILL_OCEAN_GRID_ROWS = 7;
-const HILL_OCEAN_GRID_COLS = 5;
-const HILL_OCEAN_CELL_BONUS_SCALE = 420;
-const HILL_LAND_NEAREST_BONUS_PX = 0.055;
-const HILL_SPECIAL_RIVER = Math.round(18 * 0.85 * 0.8);
-const HILL_SPECIAL_LAKE = Math.round(6 * 0.85 * 0.8);
-const HILL_SPECIAL_MUD = Math.round(18 * 0.85 * 0.8);
-/** Minimum distance between cluster centers (world px); usually ≥ 5 tiles (sometimes closer). */
-const HILL_CLUSTER_MIN_SEP_TILES = 5;
-const HILL_CLUSTER_SEP_EXTRA_TILES = 12;
-/** Ocean: spacing between cluster centers (tiles + rng * extra); usually ≥ 5 tiles. */
-const OCEAN_HILL_CLUSTER_MIN_SEP_TILES = 5;
-const OCEAN_HILL_CLUSTER_SEP_EXTRA_TILES = 12;
-/** Ocean: looser jitter within a cluster than land. */
-const OCEAN_HILL_CLUSTER_JITTER_TILES = 5.5;
-/** Multiplier on area-proportional ocean hill count (slightly lower than land density; finer grid fills evenly). */
-const OCEAN_HILL_COUNT_MULT = 1.08 * 0.8;
-/** Max offset from cluster center for each hill; smaller → tighter clusters, more overlap. */
+/** Hills: per-chunk placement; triangular diameter [3,7] mode 4. */
 const HILL_CLUSTER_JITTER_TILES = 4;
+const HILL_CLUSTER_OCEAN_JITTER_TILES = 5.5;
 /** Safety cap on main hills per cluster (pieces = hills + bumps, usually 3–4). */
 const HILL_CLUSTER_MAX_HILLS = 8;
-const HILL_CENTER_SAMPLE_COUNT = 72;
-const HILL_DIAMETER_TILES_MIN = 2.5;
+const HILL_DIAMETER_TILES_MIN = 3;
 const HILL_DIAMETER_TILES_MAX = 7;
 const HILL_DIAMETER_MODE_TILES = 4;
+/** Lower mode than default so large diameters (tail toward 7) are rarer. */
+const HILL_DIAMETER_MODE_TILES_RARER = 3.35;
+/** At or above this diameter (tiles), solo mains use big-hill bump rules (land/arctic). */
+const HILL_BIG_DIAMETER_TILES = 5.5;
+/** Land/arctic: below this sampled diameter, still often use a 2-piece cluster (main + bump). */
+const HILL_LAND_ARCTIC_FORCED_PAIR_DIAMETER_TILES = 4.35;
+/** Solo small-hill cluster (1 main): probability of adding one satellite bump after placement (land/arctic). */
+const HILL_SMALL_SOLO_BUMP_CHANCE = 0.62;
 const HILL_COLOR = '#08992f';
+const HILL_ROCK_COLOR = '#8d9687';
+const HILL_ROCK_CONTOUR_COLOR = '#089a2d';
 const HILL_OCEAN_FILL = '#c1b142';
-const HILL_OCEAN_STROKE = '#007ec0';
-const HILL_OCEAN_STROKE_WIDTH = 2.25;
+const HILL_OCEAN_ROCK_CONTOUR_COLOR = '#007ec0';
+const HILL_CONTOUR_WIDTH_PX = 7;
+const USE_HILL_SPRITES = false;
+const HILL_ARCTIC_FILL = '#21883c';
 /** Minimap hill dots render slightly larger than true scale for visibility. */
 const HILL_MINIMAP_RADIUS_SCALE = 1.25;
+/** Minimap mud patch fill (solid; matches requested brown). */
+const MINIMAP_MUD_COLOR = '#97803e';
+/** Cluster center: mild pull toward interior (not dominant — see edge mode + rng jitter). */
+const HILL_CLUSTER_CHUNK_INTERIOR_WEIGHT = 7;
+/** ~30% of chunks: favor cluster centers closer to chunk edges (still valid terrain). */
+const HILL_CLUSTER_CHUNK_EDGE_WEIGHT = 10;
 /** Lake island circles on minimap: same base as main map (3 tiles + 10 px), scaled up for visibility. */
 const ISLAND_MINIMAP_RADIUS_SCALE = 1.25;
 const HILL_GAP_FROM_OTHERS_PX = 8;
@@ -1219,18 +1482,668 @@ const HILL_GAP_FROM_OTHERS_PX = 8;
 const HILL_GAP_WITHIN_CLUSTER_PX = -88;
 /** Bump radius = main hill radius / this (bump is 1.3× smaller than the hill). */
 const HILL_BUMP_RADIUS_DIVISOR = 1.3;
-/** Bump when diameter (tiles) is strictly greater than this value (> 4). */
-const HILL_BUMP_DIAMETER_ABOVE_TILES = 4;
+/** Bump when diameter (tiles) is strictly greater than this (so 3-tile hills can carry a satellite). */
+const HILL_BUMP_DIAMETER_ABOVE_TILES = 2.5;
 /** Non-cluster specials: bump probability. Clusters use bumps to hit piece targets. */
 const HILL_BUMP_CHANCE = 0.88;
+/** Ocean hills always keep their satellite bump (see reduceOceanHillSatelliteBumps). */
+const OCEAN_HILL_BUMP_KEEP_FRACTION = 1;
 /** Min main diameter (tiles) so main diameter − bump diameter ≥ 1 (bump radius = R/1.3). */
 const HILL_CLUSTER_MIN_BIG_DIAMETER_TILES = 13 / 3 + 0.02;
+/** Lone hills farther from cluster center (tiles). */
+const HILL_LONE_MIN_SEP_FROM_CLUSTER_TILES = 3;
+const HILL_CLUSTERS_PER_CHUNK = 3;
+const HILL_CLUSTER_MIN_SEP_TILES = 5;
+const HILL_CLUSTER_EXTRA_SEP_TILES = 6;
+const EMPTY_HILL_BUMPS = Object.freeze([]);
+const HILL_LAYOUT_CACHE_KEY = 'mope2017.hills.layout.v1';
+const HILL_LAYOUT_CACHE_VERSION = 1;
 
-/** Triangular distribution on [min, max] with mode at 4: few at 2.5 and 7, most near 4. */
-function randomHillDiameterTiles(rng) {
+function getHillBumps(hill) {
+  if (!hill) return [];
+  if (Array.isArray(hill.bumps) && hill.bumps.length) return hill.bumps;
+  if (hill.bump) {
+    if (!hill._singleBumpRef || hill._singleBumpRef[0] !== hill.bump) hill._singleBumpRef = [hill.bump];
+    return hill._singleBumpRef;
+  }
+  return EMPTY_HILL_BUMPS;
+}
+
+function serializeHillsForCache(hills) {
+  return hills.map((h) => ({
+    x: h.x,
+    y: h.y,
+    diameterTiles: h.diameterTiles,
+    chunkBiome: h.chunkBiome,
+    ocean: !!h.ocean,
+    isRock: !!h.isRock,
+    bumps: getHillBumps(h).map((b) => ({
+      x: b.x,
+      y: b.y,
+      radius: b.radius,
+      isRock: !!b.isRock
+    }))
+  }));
+}
+
+function tryLoadHillsFromCache(map) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(HILL_LAYOUT_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.version !== HILL_LAYOUT_CACHE_VERSION) return null;
+    if (data.mapW !== map.width || data.mapH !== map.height || data.tileSize !== map.tileSize) return null;
+    if (!Array.isArray(data.hills)) return null;
+    const hills = [];
+    for (let i = 0; i < data.hills.length; i++) {
+      const h = data.hills[i];
+      if (typeof h.x !== 'number' || typeof h.y !== 'number' || typeof h.diameterTiles !== 'number') continue;
+      const hill = {
+        x: h.x,
+        y: h.y,
+        diameterTiles: h.diameterTiles,
+        radius: (h.diameterTiles * map.tileSize) / 2,
+        chunkBiome: h.chunkBiome || null,
+        ocean: !!h.ocean,
+        isRock: !!h.isRock
+      };
+      if (Array.isArray(h.bumps) && h.bumps.length) {
+        hill.bumps = h.bumps
+          .filter((b) => b && typeof b.x === 'number' && typeof b.y === 'number' && typeof b.radius === 'number')
+          .map((b) => ({ x: b.x, y: b.y, radius: b.radius, isRock: !!b.isRock }));
+      }
+      syncHillBumpCompat(hill);
+      hills.push(hill);
+    }
+    return hills.length ? hills : null;
+  } catch (_e) {
+    return null;
+  }
+}
+
+function trySaveHillsToCache(map, hills) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const payload = {
+      version: HILL_LAYOUT_CACHE_VERSION,
+      mapW: map.width,
+      mapH: map.height,
+      tileSize: map.tileSize,
+      hills: serializeHillsForCache(hills)
+    };
+    localStorage.setItem(HILL_LAYOUT_CACHE_KEY, JSON.stringify(payload));
+  } catch (_e) {
+    // Ignore storage failures (private mode/quota).
+  }
+}
+
+function syncHillBumpCompat(hill) {
+  const bumps = getHillBumps(hill);
+  if (bumps.length) hill.bump = bumps[0];
+  else delete hill.bump;
+}
+
+function hillMainFillColorByBiome(hb, hill) {
+  if (hill && hill.isRock) return HILL_ROCK_COLOR;
+  if (hb === BIOMES.OCEAN) return HILL_OCEAN_FILL;
+  if (hb === BIOMES.ARCTIC) return HILL_ARCTIC_FILL;
+  return HILL_COLOR;
+}
+
+function hillBumpFillColorByBiome(hb, bump) {
+  if (bump && bump.isRock) return HILL_ROCK_COLOR;
+  if (hb === BIOMES.OCEAN) return HILL_OCEAN_FILL;
+  if (hb === BIOMES.ARCTIC) return HILL_ARCTIC_FILL;
+  return HILL_COLOR;
+}
+
+function hillTextureForBody(hb, isRock) {
+  if (isRock) return TileTextures.hillRock;
+  if (hb === BIOMES.OCEAN) return TileTextures.hillOcean;
+  if (hb === BIOMES.ARCTIC) return TileTextures.hillArctic;
+  return TileTextures.hillLand;
+}
+
+function drawHillBody(ctx, hb, isRock, cx, cy, radiusPx, camX, camY, scale, screenW, screenH) {
+  const sx = (cx - camX) * scale + screenW / 2;
+  const sy = (cy - camY) * scale + screenH / 2;
+  const sr = radiusPx * scale;
+  const tex = USE_HILL_SPRITES ? hillTextureForBody(hb, isRock) : null;
+  if (tex) {
+    ctx.drawImage(tex, sx - sr, sy - sr, sr * 2, sr * 2);
+    return;
+  }
+  ctx.beginPath();
+  ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+  ctx.fillStyle = isRock ? HILL_ROCK_COLOR : hillMainFillColorByBiome(hb, { isRock: false });
+  ctx.fill();
+}
+
+function oceanAdjacency01(map, cx, cy, r, ang) {
+  const probe = Math.max(3, Math.min(28, r * 0.18));
+  const px = cx + Math.cos(ang) * (r + probe);
+  const py = cy + Math.sin(ang) * (r + probe);
+  if (px < 0 || px >= map.width || py < 0 || py >= map.height) return 0;
+  return map.getBaseBiome(px, py) === BIOMES.OCEAN ? 1 : 0;
+}
+
+function drawSelectiveOceanContourArc(ctx, map, cx, cy, r, camX, camY, scale, screenW, screenH, bodyList, contourColor) {
+  const sx = (cx - camX) * scale + screenW / 2;
+  const sy = (cy - camY) * scale + screenH / 2;
+  const sr = r * scale;
+  const segments = 72;
+  const step = (Math.PI * 2) / segments;
+  const touchesOtherBodyAt = (x, y) => {
+    if (!bodyList || !bodyList.length) return false;
+    for (let i = 0; i < bodyList.length; i++) {
+      const b = bodyList[i];
+      if (Math.hypot(x - b.x, y - b.y) <= b.r + 2.5) return true;
+    }
+    return false;
+  };
+  ctx.strokeStyle = contourColor || HILL_ROCK_CONTOUR_COLOR;
+  ctx.lineWidth = HILL_CONTOUR_WIDTH_PX;
+  for (let i = 0; i < segments; i++) {
+    const a0 = i * step;
+    const a1 = (i + 1) * step;
+    const am = (a0 + a1) * 0.5;
+    if (oceanAdjacency01(map, cx, cy, r, am) < 0.5) continue;
+    const qx = cx + Math.cos(am) * r;
+    const qy = cy + Math.sin(am) * r;
+    if (touchesOtherBodyAt(qx, qy)) continue;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, a0, a1);
+    ctx.stroke();
+  }
+}
+
+function computeOceanContourSegments(map, cx, cy, r, bodyList) {
+  const segments = 72;
+  const step = (Math.PI * 2) / segments;
+  const out = [];
+  const touchesOtherBodyAt = (x, y) => {
+    if (!bodyList || !bodyList.length) return false;
+    for (let i = 0; i < bodyList.length; i++) {
+      const b = bodyList[i];
+      if (Math.hypot(x - b.x, y - b.y) <= b.r + 2.5) return true;
+    }
+    return false;
+  };
+  for (let i = 0; i < segments; i++) {
+    const a0 = i * step;
+    const a1 = (i + 1) * step;
+    const am = (a0 + a1) * 0.5;
+    if (oceanAdjacency01(map, cx, cy, r, am) < 0.5) continue;
+    const qx = cx + Math.cos(am) * r;
+    const qy = cy + Math.sin(am) * r;
+    if (touchesOtherBodyAt(qx, qy)) continue;
+    out.push([a0, a1]);
+  }
+  return out;
+}
+
+function strokeCachedContourSegments(ctx, sx, sy, sr, segs, color) {
+  if (!segs || !segs.length) return;
+  ctx.strokeStyle = color || HILL_OCEAN_ROCK_CONTOUR_COLOR;
+  ctx.lineWidth = HILL_CONTOUR_WIDTH_PX;
+  ctx.beginPath();
+  for (let i = 0; i < segs.length; i++) {
+    const s = segs[i];
+    ctx.arc(sx, sy, sr, s[0], s[1]);
+  }
+  ctx.stroke();
+}
+
+/**
+ * Union of disks (world px) for contour stroking. Each circle: { x, y, r, isRock? }.
+ * - Non-rock: masked by any overlapping disk; split angles vs all neighbors.
+ * - Rock: masked only by other rocks; split angles vs rock neighbors only (full circle vs grass).
+ * useOceanAdjacency: ocean hill groups probe ocean; land rock groups pass false.
+ */
+function computeUnionContourSegments(map, circles, useOceanAdjacency) {
+  if (!circles || !circles.length) return [];
+  const segments = [];
+  const TWO_PI = Math.PI * 2;
+  const epsIn = 1e-2;
+  const ANGLE_MERGE_EPS = 2e-5;
+
+  function normAngle(a) {
+    let x = a % TWO_PI;
+    if (x < 0) x += TWO_PI;
+    return x;
+  }
+
+  function sortUniqueAngles(angles) {
+    if (angles.length === 0) return [];
+    angles.sort((u, v) => u - v);
+    const out = [angles[0]];
+    for (let u = 1; u < angles.length; u++) {
+      if (angles[u] - out[out.length - 1] > ANGLE_MERGE_EPS) out.push(angles[u]);
+    }
+    return out;
+  }
+
+  /** Mid-angle of the sweep from a0 to a1 (a1 may be > TWO_PI for the wrap segment). */
+  function sweepMidAngle(a0, a1) {
+    const mid = a0 + (a1 - a0) * 0.5;
+    let m = mid;
+    while (m >= TWO_PI) m -= TWO_PI;
+    while (m < 0) m += TWO_PI;
+    return m;
+  }
+
+  function segmentAccepts(a0, a1, c, i) {
+    const am = sweepMidAngle(a0, a1);
+    const mx = c.x + Math.cos(am) * c.r;
+    const my = c.y + Math.sin(am) * c.r;
+    const rock = !!c.isRock;
+    for (let j = 0; j < circles.length; j++) {
+      if (j === i) continue;
+      const o = circles[j];
+      if (Math.hypot(mx - o.x, my - o.y) >= o.r - epsIn) continue;
+      if (rock) {
+        if (!o.isRock) continue;
+        return false;
+      }
+      return false;
+    }
+    if (useOceanAdjacency && oceanAdjacency01(map, c.x, c.y, c.r, am) < 0.5) return false;
+    return true;
+  }
+
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i];
+    const angles = [];
+    const rock = !!c.isRock;
+    for (let j = 0; j < circles.length; j++) {
+      if (j === i) continue;
+      const o = circles[j];
+      if (rock && !o.isRock) continue;
+      const pts = circleCircleIntersectionPoints(c.x, c.y, c.r, o.x, o.y, o.r);
+      if (!pts) continue;
+      angles.push(normAngle(Math.atan2(pts[0].y - c.y, pts[0].x - c.x)));
+      angles.push(normAngle(Math.atan2(pts[1].y - c.y, pts[1].x - c.x)));
+    }
+
+    const theta = sortUniqueAngles(angles);
+    const n = theta.length;
+
+    if (n < 2) {
+      const steps = 72;
+      const step = TWO_PI / steps;
+      for (let k = 0; k < steps; k++) {
+        const a0 = k * step;
+        const a1 = (k + 1) * step;
+        if (!segmentAccepts(a0, a1, c, i)) continue;
+        segments.push({ cx: c.x, cy: c.y, r: c.r, a0, a1 });
+      }
+      continue;
+    }
+
+    for (let k = 0; k < n; k++) {
+      const a0 = theta[k];
+      const a1 = k + 1 < n ? theta[k + 1] : theta[0] + TWO_PI;
+      if (!segmentAccepts(a0, a1, c, i)) continue;
+      segments.push({ cx: c.x, cy: c.y, r: c.r, a0, a1 });
+    }
+  }
+  return segments;
+}
+
+/** Ocean hill groups: circles include main, bumps, rocks; rock arcs only clip vs other rocks. */
+function computeUnionOceanContourSegments(map, circles) {
+  return computeUnionContourSegments(map, circles, true);
+}
+
+function strokeUnionOceanContourSegments(ctx, segList, camX, camY, scale, screenW, screenH, color) {
+  if (!segList || !segList.length) return;
+  ctx.strokeStyle = color || HILL_OCEAN_ROCK_CONTOUR_COLOR;
+  ctx.lineWidth = HILL_CONTOUR_WIDTH_PX;
+  ctx.lineCap = 'round';
+  // Each arc is its own subpath+stroke so Canvas does not draw straight connectors between
+  // disjoint outer-boundary pieces (figure-8 / merged hill shapes).
+  for (let s = 0; s < segList.length; s++) {
+    const e = segList[s];
+    const sx = (e.cx - camX) * scale + screenW / 2;
+    const sy = (e.cy - camY) * scale + screenH / 2;
+    const sr = e.r * scale;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, e.a0, e.a1);
+    ctx.stroke();
+  }
+}
+
+/** True if disk (cx,cy,r) intersects axis-aligned filled rect (same convention as pointInWorldRect). */
+function circleOverlapsFilledAxisRect(cx, cy, r, x1, y1, x2, y2) {
+  const minX = Math.min(x1, x2);
+  const maxX = Math.max(x1, x2);
+  const minY = Math.min(y1, y2);
+  const maxY = Math.max(y1, y2);
+  const cdx = Math.max(minX, Math.min(cx, maxX));
+  const cdy = Math.max(minY, Math.min(cy, maxY));
+  const dx = cx - cdx;
+  const dy = cy - cdy;
+  return dx * dx + dy * dy <= r * r;
+}
+
+/** Disk overlaps lake_tile strips or baked ocean inner circles (max pulsation radius). Matches isInLakeTileRectWorld / isInOceanInnerCircleLakeTile geometry. */
+function oceanDiskOverlapsLakeTileOrInnerCircle(map, cx, cy, r) {
+  const ts = map.tileSize;
+  const OCEAN_Y_SHIFT = OCEAN_Y_SHIFT_TILES * ts;
+  const arcticBoundary = map.arcticHeight + 2 * ts - OCEAN_Y_SHIFT;
+  const RECT_PX = ts;
+  const rectExpandPx = LAKE_TILE_RECT_EXPAND_TILES * ts;
+  const lakeTileLeftX = MAP_CONFIG.lakeTileLeftTile * ts;
+  const lakeTileRightX = MAP_CONFIG.lakeTileRightTile * ts;
+  const hzTop = horizontalLakeStripTopInternalPx(ts);
+  if (
+    circleOverlapsFilledAxisRect(cx, cy, r, lakeTileLeftX, arcticBoundary, lakeTileLeftX + RECT_PX + rectExpandPx, map.height) ||
+    circleOverlapsFilledAxisRect(cx, cy, r, lakeTileRightX - rectExpandPx, arcticBoundary, lakeTileRightX + RECT_PX, map.height) ||
+    circleOverlapsFilledAxisRect(cx, cy, r, 0, hzTop - rectExpandPx, lakeTileLeftX + RECT_PX, hzTop + RECT_PX) ||
+    circleOverlapsFilledAxisRect(cx, cy, r, lakeTileRightX, hzTop - rectExpandPx, map.width, hzTop + RECT_PX)
+  ) {
+    return true;
+  }
+  const list = map.oceanInnerCircles;
+  if (!list || !list.length) return false;
+  for (let i = 0; i < list.length; i++) {
+    const circle = list[i];
+    if (circle.boundaryType == null || circle.clipLine == null) continue;
+    const rr = (circle.w / 2) * OCEAN_INNER_CIRCLE_MAX_PULSE;
+    if (Math.hypot(cx - circle.x, cy - circle.y) < r + rr - 1e-6) return true;
+  }
+  return false;
+}
+
+function loneOceanHillOverlapsLakeTileOrInnerCircle(map, hill) {
+  if (oceanDiskOverlapsLakeTileOrInnerCircle(map, hill.x, hill.y, hill.radius)) return true;
+  const bumps = getHillBumps(hill);
+  for (let bi = 0; bi < bumps.length; bi++) {
+    const b = bumps[bi];
+    if (oceanDiskOverlapsLakeTileOrInnerCircle(map, b.x, b.y, b.radius)) return true;
+  }
+  return false;
+}
+
+/**
+ * After biomes: ocean hills that overlap (center distance < r1+r2) share one light-blue contour with all their bumps.
+ * Lone ocean hill whose disks overlap lake_tile or ocean inner circles: contour skips ocean-adjacency clipping so the outline stays a full circle (no gaps on the land side).
+ */
+function buildOceanContourGroups(map) {
+  const oceanHills = [];
+  for (let i = 0; i < map.hills.length; i++) {
+    if (map.hills[i].biome === BIOMES.OCEAN) oceanHills.push(map.hills[i]);
+  }
+  const n = oceanHills.length;
+  const parent = new Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  function find(i) {
+    if (parent[i] !== i) parent[i] = find(parent[i]);
+    return parent[i];
+  }
+  function union(a, b) {
+    const pa = find(a);
+    const pb = find(b);
+    if (pa !== pb) parent[pa] = pb;
+  }
+  for (let i = 0; i < n; i++) {
+    const hi = oceanHills[i];
+    for (let j = i + 1; j < n; j++) {
+      const hj = oceanHills[j];
+      const d = Math.hypot(hi.x - hj.x, hi.y - hj.y);
+      if (d < hi.radius + hj.radius) union(i, j);
+    }
+  }
+  const byRoot = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    if (!byRoot.has(r)) byRoot.set(r, []);
+    byRoot.get(r).push(oceanHills[i]);
+  }
+  const groups = [];
+  for (const [, groupHills] of byRoot) {
+    const circles = [];
+    for (let h = 0; h < groupHills.length; h++) {
+      const hill = groupHills[h];
+      circles.push({ x: hill.x, y: hill.y, r: hill.radius, isRock: !!hill.isRock });
+      const bumps = getHillBumps(hill);
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        circles.push({ x: b.x, y: b.y, r: b.radius, isRock: !!b.isRock });
+      }
+    }
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let c = 0; c < circles.length; c++) {
+      const cir = circles[c];
+      minX = Math.min(minX, cir.x - cir.r);
+      maxX = Math.max(maxX, cir.x + cir.r);
+      minY = Math.min(minY, cir.y - cir.r);
+      maxY = Math.max(maxY, cir.y + cir.r);
+    }
+    const loneEdge =
+      groupHills.length === 1 && loneOceanHillOverlapsLakeTileOrInnerCircle(map, groupHills[0]);
+    const segments = loneEdge
+      ? computeUnionContourSegments(map, circles, false)
+      : computeUnionOceanContourSegments(map, circles);
+    groups.push({ bounds: { minX, maxX, minY, maxY }, segments });
+  }
+  return groups;
+}
+
+/**
+ * Land / arctic / mud rocks only: overlapping rocks share one contour (union arcs at rock–rock intersections).
+ */
+function buildLandRockContourGroups(map) {
+  const rocks = [];
+  for (let hi = 0; hi < map.hills.length; hi++) {
+    const hill = map.hills[hi];
+    const hb = hill.biome;
+    if (hb === BIOMES.OCEAN) continue;
+    if (hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+    if (hill.isRock) rocks.push({ x: hill.x, y: hill.y, r: hill.radius });
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      const b = bumps[bi];
+      if (b.isRock) rocks.push({ x: b.x, y: b.y, r: b.radius });
+    }
+  }
+  const n = rocks.length;
+  const parent = new Array(n);
+  for (let i = 0; i < n; i++) parent[i] = i;
+  function find(i) {
+    if (parent[i] !== i) parent[i] = find(parent[i]);
+    return parent[i];
+  }
+  function union(a, b) {
+    const pa = find(a);
+    const pb = find(b);
+    if (pa !== pb) parent[pa] = pb;
+  }
+  for (let i = 0; i < n; i++) {
+    for (let j = i + 1; j < n; j++) {
+      const d = Math.hypot(rocks[i].x - rocks[j].x, rocks[i].y - rocks[j].y);
+      if (d < rocks[i].r + rocks[j].r) union(i, j);
+    }
+  }
+  const byRoot = new Map();
+  for (let i = 0; i < n; i++) {
+    const r = find(i);
+    if (!byRoot.has(r)) byRoot.set(r, []);
+    byRoot.get(r).push(rocks[i]);
+  }
+  const groups = [];
+  for (const [, groupRocks] of byRoot) {
+    const circles = groupRocks.map((rk) => ({ x: rk.x, y: rk.y, r: rk.r, isRock: true }));
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let c = 0; c < circles.length; c++) {
+      const cir = circles[c];
+      minX = Math.min(minX, cir.x - cir.r);
+      maxX = Math.max(maxX, cir.x + cir.r);
+      minY = Math.min(minY, cir.y - cir.r);
+      maxY = Math.max(maxY, cir.y + cir.r);
+    }
+    const segments = computeUnionContourSegments(map, circles, false);
+    groups.push({ bounds: { minX, maxX, minY, maxY }, segments });
+  }
+  return groups;
+}
+
+function chunkFullyCoveredByVolcano(map, ch) {
+  const ts = map.tileSize;
+  for (let ty = ch.ty0; ty <= ch.ty1; ty++) {
+    for (let tx = ch.tx0; tx <= ch.tx1; tx++) {
+      const cx = (tx + 0.5) * ts;
+      const cy = (ty + 0.5) * ts;
+      if (!chunkTileHasVolcano(map, cx, cy)) return false;
+    }
+  }
+  return true;
+}
+
+function pickChunkClusterSpec(rng, dominantBiome) {
+  if (dominantBiome === 'ocean') {
+    return rng() < 0.7
+      ? { bumps: 1, loneRockChance: 0.52, bumpRockChance: 0.85 }
+      : { bumps: 0, loneRockChance: 0.52, bumpRockChance: 0 };
+  }
+  if (rng() < 0.5) return { bumps: 1, loneRockChance: 0.6, bumpRockChance: 0.72 };
+  if (rng() < 0.6) return { bumps: 2, loneRockChance: 0.6, bumpRockChance: 1 };
+  return { bumps: 0, loneRockChance: 0.6, bumpRockChance: 0 };
+}
+
+function sampleClusterBaseDiameterTiles(rng, bumpCount) {
+  const bumpMode = 4.85;
+  const loneMode = 4.15;
+  if (bumpCount > 0) {
+    const mode = rng() < 0.16 ? loneMode : bumpMode;
+    return randomHillDiameterTilesWithMode(rng, mode);
+  }
+  const mode = rng() < 0.16 ? bumpMode : loneMode;
+  return randomHillDiameterTilesWithMode(rng, mode);
+}
+
+function buildClusterBumps(hill, rng, count, bumpRockChance) {
+  const bumps = [];
+  const baseAngle = rng() * Math.PI * 2;
+  const rockIndex = count >= 2 ? Math.floor(rng() * count) : -1;
+  const pxPerTile = hill.diameterTiles > 0 ? (2 * hill.radius) / hill.diameterTiles : 0;
+  const minBumpRadius = (HILL_DIAMETER_TILES_MIN * pxPerTile) / 2;
+  for (let i = 0; i < count; i++) {
+    const R = hill.radius;
+    const mediumRare = rng() < 0.22;
+    const sizeScale = mediumRare ? 0.36 + rng() * 0.14 : 0.24 + rng() * 0.12;
+    const r = Math.max(minBumpRadius, R * sizeScale);
+    const angleJitter = (rng() - 0.5) * (count >= 2 ? 0.8 : 1.9);
+    const ang = baseAngle + angleJitter + (count >= 2 ? i * Math.PI : 0);
+    const dMax = Math.min(0.95 * R, R + r * 0.2);
+    let d = dMax;
+    if (bumpFractionOutsideMain(R, r, dMax) >= 0.4) {
+      let lo = 0.05 * R;
+      let hi = dMax;
+      for (let it = 0; it < 24; it++) {
+        const mid = (lo + hi) * 0.5;
+        if (bumpFractionOutsideMain(R, r, mid) >= 0.4) hi = mid;
+        else lo = mid;
+      }
+      const dMin40 = hi;
+      d = dMin40 + rng() * Math.max(1e-6, dMax - dMin40);
+    }
+    const isRock = count >= 2 ? i === rockIndex : rng() < bumpRockChance;
+    bumps.push({
+      x: hill.x + Math.cos(ang) * d,
+      y: hill.y + Math.sin(ang) * d,
+      radius: r,
+      isRock
+    });
+  }
+  hill.bumps = bumps;
+  syncHillBumpCompat(hill);
+}
+
+function tryPlaceChunkConfiguredCluster(
+  map,
+  rng,
+  hills,
+  bounds,
+  dominantBiome,
+  strictBody,
+  relaxedBody,
+  featureCoverage,
+  spec,
+  placedClusterAnchors,
+  clusterMinSepPx
+) {
+  const ts = map.tileSize;
+  const jitterTiles = dominantBiome === 'ocean' ? HILL_CLUSTER_OCEAN_JITTER_TILES : HILL_CLUSTER_JITTER_TILES;
+  const jitterMax = jitterTiles * ts;
+  for (let attempt = 0; attempt < 11; attempt++) {
+    const center = pickClusterCenterInChunk(map, bounds, dominantBiome, rng, featureCoverage, hills);
+    const dt = Math.max(
+      HILL_DIAMETER_TILES_MIN,
+      Math.min(HILL_DIAMETER_TILES_MAX, sampleClusterBaseDiameterTiles(rng, spec.bumps))
+    );
+    const r = (dt * ts) / 2;
+    for (const body of [strictBody, relaxedBody]) {
+      for (let t = 0; t < 120; t++) {
+        const ang = rng() * Math.PI * 2;
+        const dist = rng() * jitterMax;
+        const x = center.x + Math.cos(ang) * dist;
+        const y = center.y + Math.sin(ang) * dist;
+        if (!body(map, x, y, r, hills, [])) continue;
+        if (placedClusterAnchors && placedClusterAnchors.length) {
+          let tooClose = false;
+          for (let ai = 0; ai < placedClusterAnchors.length; ai++) {
+            const a = placedClusterAnchors[ai];
+            const needSep = Math.max(clusterMinSepPx || 0, a.minSepPx || 0);
+            if (Math.hypot(x - a.x, y - a.y) < a.radius + r + needSep) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+        }
+        const hill = {
+          x,
+          y,
+          diameterTiles: dt,
+          radius: r,
+          chunkBiome: dominantBiome,
+          ocean: dominantBiome === 'ocean'
+        };
+        if (spec.bumps > 0) {
+          buildClusterBumps(hill, rng, spec.bumps, spec.bumpRockChance);
+        } else if (rng() < spec.loneRockChance) {
+          hill.isRock = true;
+        }
+        syncHillBumpCompat(hill);
+        hills.push(hill);
+        if (placedClusterAnchors) {
+          placedClusterAnchors.push({
+            x,
+            y,
+            radius: r,
+            minSepPx: clusterMinSepPx || 0
+          });
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** Triangular distribution on [min, max] with given mode (tiles). */
+function randomHillDiameterTilesWithMode(rng, modeTiles) {
   const a = HILL_DIAMETER_TILES_MIN;
   const b = HILL_DIAMETER_TILES_MAX;
-  const c = HILL_DIAMETER_MODE_TILES;
+  const c = modeTiles;
   const F = (c - a) / (b - a);
   const u = rng();
   if (u < F) {
@@ -1239,15 +2152,83 @@ function randomHillDiameterTiles(rng) {
   return b - Math.sqrt((1 - u) * (b - a) * (b - c));
 }
 
-/** Bump sits toward the rim so d + rBump clearly exceeds R. opts.force used in clusters. */
+/** Triangular distribution on [min, max] with mode at 4: few at 3 and 7, most near 4. */
+function randomHillDiameterTiles(rng) {
+  return randomHillDiameterTilesWithMode(rng, HILL_DIAMETER_MODE_TILES);
+}
+
+/** Same range as randomHillDiameterTiles but lower mode so large hills are rarer. */
+function randomHillDiameterTilesRarerLarge(rng) {
+  return randomHillDiameterTilesWithMode(rng, HILL_DIAMETER_MODE_TILES_RARER);
+}
+
+/** More lone hills in a chunk → bias toward smaller diameters (same [3,7] range). */
+function randomLoneHillDiameterTiles(rng, loneIdx, loneTotal) {
+  const base = randomHillDiameterTilesRarerLarge(rng);
+  if (loneTotal <= 1) return base;
+  const shrink = 0.92 - 0.42 * ((loneIdx + 1) / loneTotal);
+  return Math.max(HILL_DIAMETER_TILES_MIN, Math.min(HILL_DIAMETER_TILES_MAX, base * shrink));
+}
+
+/** Intersection area of two circles (radii R, r; center distance d). */
+function circleCircleIntersectionArea(d, R, r) {
+  if (d >= R + r) return 0;
+  if (d <= Math.abs(R - r)) {
+    const rSmall = Math.min(R, r);
+    return Math.PI * rSmall * rSmall;
+  }
+  const part1 = r * r * Math.acos((d * d + r * r - R * R) / (2 * d * r));
+  const part2 = R * R * Math.acos((d * d + R * R - r * r) / (2 * d * R));
+  const part3 =
+    0.5 * Math.sqrt(Math.max(0, (-d + r + R) * (d + r - R) * (d - r + R) * (d + r + R)));
+  return part1 + part2 - part3;
+}
+
+/** Fraction of bump disk area lying outside the main hill disk (cap at 50%). */
+function bumpFractionOutsideMain(R, rBump, d) {
+  const areaIn = circleCircleIntersectionArea(d, R, rBump);
+  const bumpArea = Math.PI * rBump * rBump;
+  return bumpArea > 1e-9 ? 1 - areaIn / bumpArea : 0;
+}
+
+/** Bump sits toward the rim; at most ~50% of bump area may stick outside the main disk. opts.force used in clusters. */
 function assignHillBump(hill, rng, diameterTiles, opts) {
   const force = opts && opts.force;
-  if (diameterTiles <= HILL_BUMP_DIAMETER_ABOVE_TILES) return;
+  const ocean = opts && opts.ocean;
+  if (diameterTiles <= HILL_BUMP_DIAMETER_ABOVE_TILES && !ocean) return;
   if (!force && rng() >= HILL_BUMP_CHANCE) return;
   const R = hill.radius;
   const ang = rng() * Math.PI * 2;
   const rBump = R / HILL_BUMP_RADIUS_DIVISOR;
-  const d = R * (0.74 + rng() * 0.16);
+  let lo = 0.28 * R;
+  let hi = 0.94 * R;
+  for (let i = 0; i < 22; i++) {
+    const mid = (lo + hi) / 2;
+    if (bumpFractionOutsideMain(R, rBump, mid) <= 0.5 + 1e-6) lo = mid;
+    else hi = mid;
+  }
+  const dMax = lo;
+  if (dMax < 0.3 * R) return;
+  let d;
+  if (ocean) {
+    const fracAtMax = bumpFractionOutsideMain(R, rBump, dMax);
+    if (fracAtMax < 0.25 - 1e-9) {
+      d = dMax;
+    } else {
+      let lo2 = 0.28 * R;
+      let hi2 = dMax;
+      for (let i = 0; i < 22; i++) {
+        const mid = (lo2 + hi2) / 2;
+        if (bumpFractionOutsideMain(R, rBump, mid) >= 0.25 - 1e-9) hi2 = mid;
+        else lo2 = mid;
+      }
+      const dMinOcean = hi2;
+      d = dMinOcean + rng() * Math.max(1e-9, dMax - dMinOcean);
+    }
+  } else {
+    const dMin = dMax * (0.52 + rng() * 0.38);
+    d = dMin + rng() * (dMax - dMin);
+  }
   hill.bump = {
     x: hill.x + Math.cos(ang) * d,
     y: hill.y + Math.sin(ang) * d,
@@ -1255,12 +2236,39 @@ function assignHillBump(hill, rng, diameterTiles, opts) {
   };
 }
 
-/** Piece count = each main hill + each bump. Solo (1) or cluster 2–3 only (no 4+). */
-function pickClusterTargetPieceCount(rng) {
-  const u = rng();
-  if (u < 0.4) return 1;
-  if (u < 0.7) return 2;
-  return 3;
+/**
+ * Piece count = each main hill + each bump. Big diameter → 2 or 3-piece clusters; small → 1 main only.
+ * Ocean: always main + one satellite bump (target 2); never twin-main clusters.
+ * Returns { target, mainDt } so diameter and cluster shape stay consistent.
+ */
+function pickClusterTargetPieceCount(rng, dominantBiome) {
+  const minBig = Math.max(HILL_BUMP_DIAMETER_ABOVE_TILES + 1e-6, HILL_CLUSTER_MIN_BIG_DIAMETER_TILES);
+  if (dominantBiome === 'ocean') {
+    const mainDt = minBig + rng() * (HILL_DIAMETER_TILES_MAX - minBig);
+    return { target: 2, mainDt };
+  }
+  const mainDt = randomHillDiameterTilesRarerLarge(rng);
+  if (mainDt >= HILL_BIG_DIAMETER_TILES) {
+    return rng() < 0.48 ? { target: 2, mainDt } : { target: 3, mainDt };
+  }
+  if (mainDt >= HILL_LAND_ARCTIC_FORCED_PAIR_DIAMETER_TILES) {
+    return rng() < 0.55 ? { target: 2, mainDt } : { target: 3, mainDt };
+  }
+  if (rng() < 0.42) {
+    const pairDt = minBig + rng() * (HILL_DIAMETER_TILES_MAX - minBig);
+    return { target: 2, mainDt: pairDt };
+  }
+  return { target: 1, mainDt };
+}
+
+/** Resamples until target is in [minT, maxT] (land/arctic) or returns null after maxTries. */
+function pickClusterTargetPieceCountInRange(rng, dominantBiome, minT, maxT, maxTries) {
+  const cap = maxTries != null ? maxTries : 48;
+  for (let i = 0; i < cap; i++) {
+    const pick = pickClusterTargetPieceCount(rng, dominantBiome);
+    if (pick.target >= minT && pick.target <= maxT) return pick;
+  }
+  return null;
 }
 
 /** Second main in a 3-piece cluster: overlaps the big disk within allowed within-cluster gap. */
@@ -1299,7 +2307,9 @@ function placeHillClusterPieces(
   options
 ) {
   const ocean = options && options.ocean;
+  const chunkBiome = options && options.chunkBiome;
   const onHillLimit = options && options.onHillLimit;
+  const presetMainDt = options && options.presetMainDt != null ? options.presetMainDt : null;
   let pieces = 0;
   let hillsPlaced = 0;
   let innerTries = 0;
@@ -1310,7 +2320,12 @@ function placeHillClusterPieces(
     const radiusPx = (diameterTiles * ts) / 2;
     if (!isValidBody(map, x, y, radiusPx, hills, clusterHills)) return null;
     const hill = { x, y, diameterTiles, radius: radiusPx };
-    if (ocean) hill.ocean = true;
+    if (chunkBiome) {
+      hill.chunkBiome = chunkBiome;
+      hill.ocean = chunkBiome === 'ocean';
+    } else if (ocean) {
+      hill.ocean = true;
+    }
     clusterHills.push(hill);
     hills.push(hill);
     hillsPlaced++;
@@ -1327,6 +2342,7 @@ function placeHillClusterPieces(
   };
 
   if (targetPieces === 1) {
+    let placedHill = null;
     while (pieces < 1 && hillsPlaced < HILL_CLUSTER_MAX_HILLS && innerTries < 220) {
       if (onHillLimit && onHillLimit()) break;
       innerTries++;
@@ -1334,16 +2350,35 @@ function placeHillClusterPieces(
       const dist = rng() * jitterMax;
       const x = bestCx + Math.cos(ang) * dist;
       const y = bestCy + Math.sin(ang) * dist;
-      const diameterTiles = randomHillDiameterTiles(rng);
+      const diameterTiles =
+        presetMainDt != null
+          ? Math.max(HILL_DIAMETER_TILES_MIN, Math.min(HILL_DIAMETER_TILES_MAX, presetMainDt))
+          : randomHillDiameterTilesRarerLarge(rng);
       const radiusPx = (diameterTiles * ts) / 2;
       if (!isValidBody(map, x, y, radiusPx, hills, clusterHills)) continue;
       const hill = { x, y, diameterTiles, radius: radiusPx };
-      if (ocean) hill.ocean = true;
+      if (chunkBiome) {
+        hill.chunkBiome = chunkBiome;
+        hill.ocean = chunkBiome === 'ocean';
+      } else if (ocean) {
+        hill.ocean = true;
+      }
       clusterHills.push(hill);
       hills.push(hill);
       hillsPlaced++;
+      placedHill = hill;
       pieces = 1;
       break;
+    }
+    if (placedHill) {
+      const oc = chunkBiome === 'ocean' || ocean;
+      if (oc) {
+        assignHillBump(placedHill, rng, placedHill.diameterTiles, { force: true, ocean: true });
+      } else if (placedHill.diameterTiles < HILL_BIG_DIAMETER_TILES) {
+        if (rng() < HILL_SMALL_SOLO_BUMP_CHANCE) {
+          assignHillBump(placedHill, rng, placedHill.diameterTiles, { force: true });
+        }
+      }
     }
     return;
   }
@@ -1352,14 +2387,20 @@ function placeHillClusterPieces(
     while (pieces < 2 && hillsPlaced < HILL_CLUSTER_MAX_HILLS && innerTries < 220) {
       if (onHillLimit && onHillLimit()) break;
       innerTries++;
-      const diameterTiles = minBigDt + rng() * (HILL_DIAMETER_TILES_MAX - minBigDt);
+      let diameterTiles;
+      if (presetMainDt != null && presetMainDt >= minBigDt) {
+        diameterTiles = Math.min(HILL_DIAMETER_TILES_MAX, Math.max(minBigDt, presetMainDt));
+      } else {
+        diameterTiles = minBigDt + rng() * (HILL_DIAMETER_TILES_MAX - minBigDt);
+      }
       const ang = rng() * Math.PI * 2;
       const dist = rng() * jitterMax;
       const x = bestCx + Math.cos(ang) * dist;
       const y = bestCy + Math.sin(ang) * dist;
       const hill = pushMain(x, y, diameterTiles);
       if (!hill) continue;
-      assignHillBump(hill, rng, diameterTiles, { force: true });
+      const bumpOpts = ocean || chunkBiome === 'ocean' ? { force: true, ocean: true } : { force: true };
+      assignHillBump(hill, rng, diameterTiles, bumpOpts);
       if (hill.bump) {
         pieces = 2;
         break;
@@ -1373,7 +2414,12 @@ function placeHillClusterPieces(
     while (pieces < 3 && hillsPlaced < HILL_CLUSTER_MAX_HILLS && innerTries < 220) {
       if (onHillLimit && onHillLimit()) break;
       innerTries++;
-      const bigDt = minBigDt + rng() * (HILL_DIAMETER_TILES_MAX - minBigDt);
+      let bigDt;
+      if (presetMainDt != null && presetMainDt >= minBigDt) {
+        bigDt = Math.min(HILL_DIAMETER_TILES_MAX, Math.max(minBigDt, presetMainDt));
+      } else {
+        bigDt = minBigDt + rng() * (HILL_DIAMETER_TILES_MAX - minBigDt);
+      }
       const ang = rng() * Math.PI * 2;
       const dist = rng() * jitterMax;
       const x = bestCx + Math.cos(ang) * dist;
@@ -1432,291 +2478,500 @@ function placeHillClusterPieces(
   }
 }
 
-function isFarFromClusterCenters(clusterCenters, cx, cy, minSepPx) {
-  for (const p of clusterCenters) {
-    if (Math.hypot(cx - p.x, cy - p.y) < minSepPx) return false;
-  }
-  return true;
-}
-
-/** Cluster seed point: land, not water/lava strips, not volcano (hills may sit on mud). */
-function isValidHillClusterCenter(map, x, y) {
-  const ts = map.tileSize;
-  if (map.getBaseBiome(x, y) !== BIOMES.LAND || y < map.arcticHeight) return false;
-  if (x <= map.landLeft + ts || x >= map.landRight - ts) return false;
-  if (map.isInVolcanoTile1(x, y) || map.isInVolcanoCircle(x, y)) return false;
-  if (map.isMudPlacementBlocked(x, y)) return false;
-  for (const c of map.volcanoSmallCircles) {
-    if (Math.hypot(x - c.x, y - c.y) < c.w / 2 + ts) return false;
-  }
-  return true;
-}
-
-function isValidHillBody(map, x, y, newRadiusPx, placedHills, clusterHills) {
-  if (map.getBaseBiome(x, y) !== BIOMES.LAND || y < map.arcticHeight) return false;
-  if (x <= map.landLeft + newRadiusPx || x >= map.landRight - newRadiusPx) return false;
-  if (y <= map.arcticHeight + newRadiusPx || y >= map.height - newRadiusPx) return false;
-  if (map.isInVolcanoTile1(x, y) || map.isInVolcanoCircle(x, y)) return false;
-  if (map.isMudPlacementBlocked(x, y)) return false;
-  for (const c of map.volcanoSmallCircles) {
-    if (Math.hypot(x - c.x, y - c.y) < c.w / 2 + newRadiusPx + 6) return false;
-  }
-  for (const h of placedHills) {
-    if (Math.hypot(x - h.x, y - h.y) < h.radius + newRadiusPx + HILL_GAP_FROM_OTHERS_PX) return false;
-  }
-  for (const h of clusterHills) {
-    const minWithin = Math.max(
-      1,
-      h.radius + newRadiusPx + HILL_GAP_WITHIN_CLUSTER_PX
-    );
-    if (Math.hypot(x - h.x, y - h.y) < minWithin) return false;
-  }
-  return true;
-}
-
-/** Land-area hills (cluster target); used to scale ocean hill count to match density. */
-function computeOceanHillTarget(map) {
-  const H = map.height - map.arcticHeight;
-  if (H <= 0) return 0;
-  const landW = map.landRight - map.landLeft;
-  const oceanW = map.landLeft + (map.width - map.landRight);
-  const A_land = landW * H;
-  const A_ocean = oceanW * H;
-  if (A_land <= 0) return 0;
-  return Math.round(((HILL_MAIN_TARGET * A_ocean) / A_land) * OCEAN_HILL_COUNT_MULT);
-}
-
-function isValidOceanClusterCenter(map, x, y) {
-  const ts = map.tileSize;
-  if (map.getBaseBiome(x, y) !== BIOMES.OCEAN) return false;
-  if (x <= ts || x >= map.width - ts || y <= map.arcticHeight + ts || y >= map.height - ts) return false;
-  return true;
-}
-
-function isValidOceanHillBody(map, x, y, newRadiusPx, placedHills, clusterHills) {
-  if (map.getBaseBiome(x, y) !== BIOMES.OCEAN) return false;
-  if (x <= newRadiusPx || x >= map.width - newRadiusPx || y <= map.arcticHeight + newRadiusPx || y >= map.height - newRadiusPx)
-    return false;
-  for (const c of map.volcanoSmallCircles) {
-    if (Math.hypot(x - c.x, y - c.y) < c.w / 2 + newRadiusPx + 6) return false;
-  }
-  for (const h of placedHills) {
-    if (Math.hypot(x - h.x, y - h.y) < h.radius + newRadiusPx + HILL_GAP_FROM_OTHERS_PX) return false;
-  }
-  for (const h of clusterHills) {
-    const minWithin = Math.max(1, h.radius + newRadiusPx + HILL_GAP_WITHIN_CLUSTER_PX);
-    if (Math.hypot(x - h.x, y - h.y) < minWithin) return false;
-  }
-  return true;
-}
-
-function generateOceanHills(map, rng, hills) {
-  const target = computeOceanHillTarget(map);
-  if (target <= 0) return;
-  const clusterCenters = [];
-  const margin = 70;
-  const yMin = map.arcticHeight + margin;
-  const yMax = map.height - margin;
-  const leftW = map.landLeft - 2 * margin;
-  const rightW = map.width - map.landRight - 2 * margin;
-  if (leftW <= 0 || rightW <= 0) return;
-  const rowH = (yMax - yMin) / HILL_OCEAN_GRID_ROWS;
-  const oceanCells = HILL_OCEAN_GRID_ROWS * HILL_OCEAN_GRID_COLS * 2;
-  const colWL = leftW / HILL_OCEAN_GRID_COLS;
-  const colWR = rightW / HILL_OCEAN_GRID_COLS;
-  const oceanCellCounts = new Array(oceanCells).fill(0);
-  const ts = map.tileSize;
-  const jitterMax = OCEAN_HILL_CLUSTER_JITTER_TILES * ts;
-  const startLen = hills.length;
-  let attempts = 0;
-  while (hills.length - startLen < target && attempts < 120000) {
-    attempts++;
-    const sepThis =
-      (OCEAN_HILL_CLUSTER_MIN_SEP_TILES + rng() * OCEAN_HILL_CLUSTER_SEP_EXTRA_TILES) * ts;
-    let bestCx = null;
-    let bestCy = null;
-    let bestScore = -Infinity;
-    for (let k = 0; k < HILL_CENTER_SAMPLE_COUNT; k++) {
-      const cell = k % oceanCells;
-      const cols2 = HILL_OCEAN_GRID_COLS * 2;
-      const row = Math.floor(cell / cols2);
-      const rem = cell % cols2;
-      const side = rem < HILL_OCEAN_GRID_COLS ? 0 : 1;
-      const col = side === 0 ? rem : rem - HILL_OCEAN_GRID_COLS;
-      const cy = yMin + (row + rng()) * rowH;
-      const cx =
-        side === 0
-          ? margin + (col + rng()) * colWL
-          : map.landRight + margin + (col + rng()) * colWR;
-      if (!isValidOceanClusterCenter(map, cx, cy)) continue;
-      if (!isFarFromClusterCenters(clusterCenters, cx, cy, sepThis)) continue;
-      const s = combinedOceanClusterCenterScore(map, cx, cy, clusterCenters, oceanCellCounts, yMin, yMax) + rng() * 0.5;
-      if (s > bestScore) {
-        bestScore = s;
-        bestCx = cx;
-        bestCy = cy;
-      }
+function createChunkHillBodyValidator(bounds, dominantBiome, relaxed) {
+  return function isValidBody(mapRef, x, y, newRadiusPx, placedHills, clusterHills) {
+    const b = mapRef.getBaseBiome(x, y);
+    if (dominantBiome === 'ocean') {
+      if (b !== BIOMES.OCEAN) return false;
+    } else if (dominantBiome === 'arctic') {
+      if (b !== BIOMES.ARCTIC) return false;
+    } else if (b !== BIOMES.LAND) {
+      return false;
     }
-    if (bestCx == null) continue;
-    const targetPieces = pickClusterTargetPieceCount(rng);
-    const clusterHills = [];
-    placeHillClusterPieces(
-      map,
+    if (x - newRadiusPx < 0 || x + newRadiusPx > mapRef.width || y - newRadiusPx < 0 || y + newRadiusPx > mapRef.height)
+      return false;
+    if (circleHitsVolcanoForHills(mapRef, x, y, newRadiusPx)) return false;
+    const overflow = relaxed ? 0.38 : 0.1;
+    const pad = overflow * newRadiusPx;
+    if (x - newRadiusPx < bounds.minX - pad || x + newRadiusPx > bounds.maxX + pad) return false;
+    if (y - newRadiusPx < bounds.minY - pad || y + newRadiusPx > bounds.maxY + pad) return false;
+    if (relaxed && pointInVolcanoForHills(mapRef, x, y)) return false;
+    for (const h of placedHills) {
+      if (Math.hypot(x - h.x, y - h.y) < h.radius + newRadiusPx + HILL_GAP_FROM_OTHERS_PX) return false;
+    }
+    for (const h of clusterHills) {
+      const minWithin = Math.max(1, h.radius + newRadiusPx + HILL_GAP_WITHIN_CLUSTER_PX);
+      if (Math.hypot(x - h.x, y - h.y) < minWithin) return false;
+    }
+    return true;
+  };
+}
+
+function pickClusterCenterInChunk(map, bounds, dominantBiome, rng, featureCoverage, hills) {
+  const fc = featureCoverage == null ? 0 : featureCoverage;
+  const useGrid =
+    dominantBiome === 'ocean' || dominantBiome === 'land' || dominantBiome === 'arctic';
+  const cx = (bounds.minX + bounds.maxX) / 2;
+  const cy = (bounds.minY + bounds.maxY) / 2;
+  const halfW = (bounds.maxX - bounds.minX) * 0.5;
+  const halfH = (bounds.maxY - bounds.minY) * 0.5;
+  const rJitter = Math.max(1e-6, Math.min(halfW, halfH));
+  const edgeMode = rng() < 0.3;
+  let best = null;
+  let bestScore = -Infinity;
+  for (let i = 0; i < 140; i++) {
+    let x;
+    let y;
+    if (i < 36) {
+      const ang = rng() * Math.PI * 2;
+      const t = rng();
+      const dist = (0.06 + t * t * 0.45) * rJitter;
+      x = cx + Math.cos(ang) * dist;
+      y = cy + Math.sin(ang) * dist;
+    } else if (useGrid && i % 2 === 0) {
+      const cols = 3 + Math.floor(rng() * 3);
+      const rows = 3 + Math.floor(rng() * 3);
+      let ci;
+      let ri;
+      if (edgeMode) {
+        ci = Math.floor(rng() * cols);
+        ri = Math.floor(rng() * rows);
+      } else {
+        ci = Math.min(
+          cols - 1,
+          Math.max(0, Math.floor((rng() + rng()) * 0.5 * cols))
+        );
+        ri = Math.min(
+          rows - 1,
+          Math.max(0, Math.floor((rng() + rng()) * 0.5 * rows))
+        );
+      }
+      const cw = (bounds.maxX - bounds.minX) / cols;
+      const rh = (bounds.maxY - bounds.minY) / rows;
+      x = bounds.minX + (ci + 0.1 + rng() * 0.8) * cw;
+      y = bounds.minY + (ri + 0.1 + rng() * 0.8) * rh;
+    } else {
+      x = bounds.minX + rng() * (bounds.maxX - bounds.minX);
+      y = bounds.minY + rng() * (bounds.maxY - bounds.minY);
+    }
+    const b = map.getBaseBiome(x, y);
+    if (dominantBiome === 'ocean' && b !== BIOMES.OCEAN) continue;
+    if (dominantBiome === 'arctic' && b !== BIOMES.ARCTIC) continue;
+    if (dominantBiome === 'land' && b !== BIOMES.LAND) continue;
+    const pref = weightedPlacementPreferenceScore(map, x, y, fc);
+    if (pref === -Infinity) continue;
+    if (
+      hills &&
+      pointInWaterLakeForHills(map, x, y) &&
+      waterLakeHillCountInChunk(map, hills, bounds) >= WATER_LAKE_HILLS_PER_CHUNK_MAX
+    ) {
+      continue;
+    }
+    const volClear = mudVolcanoClearance(map, x, y);
+    const interior = chunkInteriorPreference01(x, y, bounds);
+    const positionBias = edgeMode
+      ? (1 - interior) * (1 - interior) * HILL_CLUSTER_CHUNK_EDGE_WEIGHT
+      : interior * interior * HILL_CLUSTER_CHUNK_INTERIOR_WEIGHT;
+    const score = pref + Math.min(volClear, 8000) * 1e-4 + positionBias + rng() * 7;
+    if (score > bestScore) {
+      bestScore = score;
+      best = { x, y };
+    }
+  }
+  if (best) return best;
+  return { x: cx, y: cy };
+}
+
+function tryPlaceLoneHillInChunk(
+  map,
+  rng,
+  bounds,
+  dominantBiome,
+  hills,
+  clusterCenter,
+  minSepPx,
+  loneIdx,
+  loneTotal,
+  ts,
+  strictBody,
+  relaxedBody,
+  featureCoverage
+) {
+  const fc = featureCoverage == null ? 0 : featureCoverage;
+  const useGrid =
+    dominantBiome === 'ocean' || dominantBiome === 'land' || dominantBiome === 'arctic';
+  const diameterTiles = randomLoneHillDiameterTiles(rng, loneIdx, loneTotal);
+  const r = (diameterTiles * ts) / 2;
+  let best = null;
+  let bestPref = -Infinity;
+  for (let t = 0; t < 160; t++) {
+    let x;
+    let y;
+    if (useGrid && t % 2 === 0) {
+      const cols = 3 + Math.floor(rng() * 3);
+      const rows = 3 + Math.floor(rng() * 3);
+      const ci = Math.floor(rng() * cols);
+      const ri = Math.floor(rng() * rows);
+      const cw = Math.max(0, bounds.maxX - bounds.minX - 2 * r) / cols;
+      const rh = Math.max(0, bounds.maxY - bounds.minY - 2 * r) / rows;
+      x = bounds.minX + r + (ci + 0.1 + rng() * 0.8) * cw;
+      y = bounds.minY + r + (ri + 0.1 + rng() * 0.8) * rh;
+    } else {
+      x = bounds.minX + r + rng() * Math.max(0, bounds.maxX - bounds.minX - 2 * r);
+      y = bounds.minY + r + rng() * Math.max(0, bounds.maxY - bounds.minY - 2 * r);
+    }
+    if (clusterCenter && Math.hypot(x - clusterCenter.x, y - clusterCenter.y) < minSepPx) continue;
+    const ok = strictBody(map, x, y, r, hills, []) || relaxedBody(map, x, y, r, hills, []);
+    if (!ok) continue;
+    if (
+      pointInWaterLakeForHills(map, x, y) &&
+      waterLakeHillCountInChunk(map, hills, bounds) >= WATER_LAKE_HILLS_PER_CHUNK_MAX
+    ) {
+      continue;
+    }
+    const pref = weightedPlacementPreferenceScore(map, x, y, fc);
+    if (pref === -Infinity) continue;
+    const score = pref + rng() * 11;
+    if (score > bestPref) {
+      bestPref = score;
+      best = { x, y };
+    }
+  }
+  if (best) {
+    const hill = {
+      x: best.x,
+      y: best.y,
+      diameterTiles,
+      radius: r,
+      chunkBiome: dominantBiome,
+      ocean: dominantBiome === 'ocean'
+    };
+    assignHillBump(
+      hill,
       rng,
-      hills,
-      clusterHills,
-      bestCx,
-      bestCy,
-      jitterMax,
-      ts,
-      targetPieces,
-      isValidOceanHillBody,
-      {
-        ocean: true,
-        onHillLimit: () => hills.length - startLen >= target
-      }
+      diameterTiles,
+      dominantBiome === 'ocean' ? { force: true, ocean: true } : {}
     );
-    if (clusterHills.length > 0) {
-      clusterCenters.push({ x: bestCx, y: bestCy });
-      const oci = oceanHillCellIndex(map, bestCx, bestCy, yMin, yMax, HILL_OCEAN_GRID_ROWS, HILL_OCEAN_GRID_COLS);
-      if (oci >= 0) oceanCellCounts[oci]++;
-    }
-  }
-}
-
-function isValidSpecialHill(map, x, y, r, hills, kind) {
-  if (map.isInVolcanoTile1(x, y) || map.isInVolcanoCircle(x, y)) return false;
-  if (y < map.arcticHeight) return false;
-  if (x - r < 0 || x + r > map.width || y - r < 0 || y + r > map.height) return false;
-  for (const c of map.volcanoSmallCircles) {
-    if (Math.hypot(x - c.x, y - c.y) < c.w / 2 + r + 6) return false;
-  }
-  for (const h of hills) {
-    if (Math.hypot(x - h.x, y - h.y) < h.radius + r + HILL_GAP_FROM_OTHERS_PX) return false;
-  }
-  const inset = 6;
-  if (kind === 'river') {
-    return map.mudPointInRiverWaterZone(x, y);
-  }
-  if (kind === 'lake') {
-    for (const lake of map.lakes) {
-      if (Math.hypot(x - lake.x, y - lake.y) < lake.radius - r - inset) return true;
-    }
-    return false;
-  }
-  if (kind === 'mud') {
-    for (const mud of map.mudPatches) {
-      if (Math.hypot(x - mud.x, y - mud.y) < mud.radius - r - inset) return true;
-    }
-    return false;
+    hills.push(hill);
+    return true;
   }
   return false;
 }
 
-function tryPlaceSpecialHills(map, hills, rng, kind, target) {
+function tryPlaceClusterInChunk(
+  map,
+  rng,
+  hills,
+  bounds,
+  dominantBiome,
+  jitterTiles,
+  strictBody,
+  relaxedBody,
+  featureCoverage,
+  clusterOpts
+) {
   const ts = map.tileSize;
-  let placed = 0;
-  let tries = 0;
-  while (placed < target && tries < 12000) {
-    tries++;
-    let x;
-    let y;
-    if (kind === 'river') {
-      const rects = mudRiverWaterRects(map);
-      if (!rects.length) break;
-      const rct = rects[Math.floor(rng() * rects.length)];
-      x = rct.minX + rng() * (rct.maxX - rct.minX);
-      y = rct.minY + rng() * (rct.maxY - rct.minY);
-    } else if (kind === 'lake') {
-      if (!map.lakes.length) break;
-      const lake = map.lakes[Math.floor(rng() * map.lakes.length)];
-      const ang = rng() * Math.PI * 2;
-      const dist = Math.sqrt(rng()) * (lake.radius * 0.78);
-      x = lake.x + Math.cos(ang) * dist;
-      y = lake.y + Math.sin(ang) * dist;
-    } else {
-      if (!map.mudPatches.length) break;
-      const mud = map.mudPatches[Math.floor(rng() * map.mudPatches.length)];
-      const ang = rng() * Math.PI * 2;
-      const dist = Math.sqrt(rng()) * (mud.radius * 0.78);
-      x = mud.x + Math.cos(ang) * dist;
-      y = mud.y + Math.sin(ang) * dist;
+  const jitterMax = jitterTiles * ts;
+  const minT = clusterOpts && clusterOpts.minTarget != null ? clusterOpts.minTarget : 1;
+  const maxT = clusterOpts && clusterOpts.maxTarget != null ? clusterOpts.maxTarget : 3;
+  for (let attempt = 0; attempt < 7; attempt++) {
+    const pick = pickClusterTargetPieceCountInRange(rng, dominantBiome, minT, maxT);
+    if (!pick) continue;
+    const center = pickClusterCenterInChunk(map, bounds, dominantBiome, rng, featureCoverage, hills);
+    for (const body of [strictBody, relaxedBody]) {
+      const clusterHills = [];
+      placeHillClusterPieces(map, rng, hills, clusterHills, center.x, center.y, jitterMax, ts, pick.target, body, {
+        chunkBiome: dominantBiome,
+        ocean: dominantBiome === 'ocean',
+        onHillLimit: () => false,
+        presetMainDt: pick.mainDt
+      });
+      if (clusterHills.length > 0) return center;
     }
-    const diameterTiles = randomHillDiameterTiles(rng);
-    const radiusPx = (diameterTiles * ts) / 2;
-    if (!isValidSpecialHill(map, x, y, radiusPx, hills, kind)) continue;
-    const sp = { x, y, diameterTiles, radius: radiusPx };
-    assignHillBump(sp, rng, diameterTiles);
-    hills.push(sp);
-    placed++;
+  }
+  return null;
+}
+
+function generateChunkHills(map) {
+  const chunks = buildWorldChunks(map);
+  map.worldChunks = chunks;
+  const hills = [];
+  for (const ch of chunks) {
+    const rng = seededRandom(77123 + ch.ci * 10007 + ch.cj * 17003);
+    const { bounds, dominantBiome } = ch;
+    if (chunkFullyCoveredByVolcano(map, ch)) continue;
+
+    const strictBody = createChunkHillBodyValidator(bounds, dominantBiome, false);
+    const relaxedBody = createChunkHillBodyValidator(bounds, dominantBiome, true);
+    const placedClusterAnchors = [];
+    for (let k = 0; k < HILL_CLUSTERS_PER_CHUNK; k++) {
+      const spec = pickChunkClusterSpec(rng, dominantBiome);
+      const clusterMinSepPx = (HILL_CLUSTER_MIN_SEP_TILES + rng() * HILL_CLUSTER_EXTRA_SEP_TILES) * map.tileSize;
+      let ok = tryPlaceChunkConfiguredCluster(
+        map,
+        rng,
+        hills,
+        bounds,
+        dominantBiome,
+        strictBody,
+        relaxedBody,
+        ch.featureCoverage,
+        spec,
+        placedClusterAnchors,
+        clusterMinSepPx
+      );
+      if (!ok) {
+        ok = tryPlaceChunkConfiguredCluster(
+          map,
+          rng,
+          hills,
+          bounds,
+          dominantBiome,
+          strictBody,
+          relaxedBody,
+          ch.featureCoverage,
+          { bumps: 0, loneRockChance: dominantBiome === 'ocean' ? 0.38 : 0.48, bumpRockChance: 0 },
+          placedClusterAnchors,
+          clusterMinSepPx
+        );
+      }
+    }
+  }
+  return hills;
+}
+
+/**
+ * Hills placed from a one-time extraction of minimap green dots (#08992f) on the reference PNG.
+ * Data: js/hills-minimap-layout.js (var HILLS_FROM_MINIMAP_LAYOUT). Sizes and "big" flag from blob area; bumps from biome + big/small rules.
+ */
+function hillsFromMinimapReferenceLayout(map) {
+  const ts = map.tileSize;
+  const hills = [];
+  const layout = typeof HILLS_FROM_MINIMAP_LAYOUT !== 'undefined' ? HILLS_FROM_MINIMAP_LAYOUT : [];
+  for (let i = 0; i < layout.length; i++) {
+    const e = layout[i];
+    const rng = seededRandom(88001 + i * 131071);
+    const diameterTiles = Math.max(HILL_DIAMETER_TILES_MIN, e.diameterTiles);
+    const radius = (diameterTiles * ts) / 2;
+    let x = e.x;
+    let y = e.y;
+    x = Math.max(radius, Math.min(map.width - radius, x));
+    y = Math.max(radius, Math.min(map.height - radius, y));
+    const hill = { x, y, diameterTiles, radius };
+    const tx = Math.floor(x / ts);
+    const ty = Math.floor(y / ts);
+    if (ty < MAP_CONFIG.arcticRows) hill.chunkBiome = 'arctic';
+    else if (tx < MAP_CONFIG.oceanLeftEnd || tx >= MAP_CONFIG.oceanRightStart) {
+      hill.chunkBiome = 'ocean';
+      hill.ocean = true;
+    } else hill.chunkBiome = 'land';
+
+    if (hill.chunkBiome === 'ocean') {
+      assignHillBump(hill, rng, diameterTiles, { force: true, ocean: true });
+    } else if (e.big) {
+      assignHillBump(hill, rng, diameterTiles, { force: true });
+    } else if (rng() < HILL_SMALL_SOLO_BUMP_CHANCE) {
+      assignHillBump(hill, rng, diameterTiles, { force: true });
+    }
+    hills.push(hill);
+  }
+  return hills;
+}
+
+function shuffleInPlace(arr, rng) {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const t = arr[i];
+    arr[i] = arr[j];
+    arr[j] = t;
   }
 }
 
-function generateHills(map) {
-  const rng = seededRandom(77123);
-  const hills = [];
-  const clusterCenters = [];
-  const margin = 70;
+/**
+ * Moves a fraction of land/ocean hills into random arctic chunks (same disks; chunkBiome → arctic for color).
+ * Failed moves keep the hill at its original spot.
+ */
+function transferHillsFromLandOceanToArcticChunks(map, hills) {
+  const rng = seededRandom(99001 + 888);
+  const chunkList = buildWorldChunks(map);
+  const arcticChunks = chunkList.filter(
+    (ch) => ch.dominantBiome === 'arctic' && ch.featureCoverage <= 0.95
+  );
+  if (arcticChunks.length === 0) return;
+
+  const donorIdx = [];
+  for (let i = 0; i < hills.length; i++) {
+    const h = hills[i];
+    if (h.chunkBiome === 'land' || h.chunkBiome === 'ocean') donorIdx.push(i);
+  }
+  if (donorIdx.length === 0) return;
+
+  const nMove = Math.max(
+    1,
+    Math.min(donorIdx.length, Math.floor(donorIdx.length * 0.12), 40)
+  );
+  shuffleInPlace(donorIdx, rng);
+  const toRemove = donorIdx.slice(0, nMove).sort((a, b) => b - a);
+
+  for (let ri = 0; ri < toRemove.length; ri++) {
+    const idx = toRemove[ri];
+    const old = hills[idx];
+    hills.splice(idx, 1);
+    const placed = tryPlaceTransferredHillInArctic(map, hills, old, arcticChunks, rng);
+    if (!placed) hills.push(old);
+  }
+}
+
+function tryPlaceTransferredHillInArctic(map, hills, template, arcticChunks, rng) {
   const ts = map.tileSize;
-  const jitterMax = HILL_CLUSTER_JITTER_TILES * ts;
-  const xMin = map.landLeft + margin;
-  const xMax = map.landRight - margin;
-  const yMin = map.arcticHeight + margin;
-  const yMax = map.height - margin;
-  const landCellCount = HILL_LAND_GRID * HILL_LAND_GRID;
-  const cellCounts = new Array(landCellCount).fill(0);
-  let attempts = 0;
-  while (hills.length < HILL_MAIN_TARGET && attempts < 120000) {
-    attempts++;
-    const sepThis =
-      (HILL_CLUSTER_MIN_SEP_TILES + rng() * HILL_CLUSTER_SEP_EXTRA_TILES) * ts;
-    let bestCx = null;
-    let bestCy = null;
-    let bestScore = -Infinity;
-    const cw = (xMax - xMin) / HILL_LAND_GRID;
-    const ch = (yMax - yMin) / HILL_LAND_GRID;
-    for (let k = 0; k < HILL_CENTER_SAMPLE_COUNT; k++) {
-      const cell = k % landCellCount;
-      const ix = cell % HILL_LAND_GRID;
-      const iy = Math.floor(cell / HILL_LAND_GRID);
-      const cx = xMin + (ix + rng()) * cw;
-      const cy = yMin + (iy + rng()) * ch;
-      if (!isValidHillClusterCenter(map, cx, cy)) continue;
-      if (!isFarFromClusterCenters(clusterCenters, cx, cy, sepThis)) continue;
-      const s = combinedLandClusterCenterScore(map, cx, cy, clusterCenters, cellCounts, xMin, xMax, yMin, yMax);
-      if (s > bestScore) {
-        bestScore = s;
-        bestCx = cx;
-        bestCy = cy;
+  const r = template.radius;
+  const dt =
+    template.diameterTiles != null ? template.diameterTiles : (2 * r) / ts;
+
+  for (let attempt = 0; attempt < 120; attempt++) {
+    const ch = arcticChunks[Math.floor(rng() * arcticChunks.length)];
+    const bounds = ch.bounds;
+    const strictBody = createChunkHillBodyValidator(bounds, 'arctic', false);
+    const relaxedBody = createChunkHillBodyValidator(bounds, 'arctic', true);
+    const x = bounds.minX + rng() * (bounds.maxX - bounds.minX);
+    const y = bounds.minY + rng() * (bounds.maxY - bounds.minY);
+    if (!strictBody(map, x, y, r, hills, []) && !relaxedBody(map, x, y, r, hills, [])) continue;
+
+    let bump = null;
+    if (template.bump) {
+      const dx = template.bump.x - template.x;
+      const dy = template.bump.y - template.y;
+      const bx = x + dx;
+      const by = y + dy;
+      const br = template.bump.radius;
+      if (!circleHitsVolcanoForHills(map, bx, by, br)) {
+        let ok = true;
+        for (const h of hills) {
+          if (Math.hypot(bx - h.x, by - h.y) < h.radius + br + HILL_GAP_FROM_OTHERS_PX) {
+            ok = false;
+            break;
+          }
+          if (h.bump) {
+            const dbb = Math.hypot(bx - h.bump.x, by - h.bump.y);
+            if (dbb < h.bump.radius + br + HILL_GAP_FROM_OTHERS_PX) {
+              ok = false;
+              break;
+            }
+          }
+        }
+        if (ok) bump = { x: bx, y: by, radius: br };
       }
     }
-    if (bestCx == null) continue;
-    const targetPieces = pickClusterTargetPieceCount(rng);
-    const clusterHills = [];
-    placeHillClusterPieces(
-      map,
-      rng,
-      hills,
-      clusterHills,
-      bestCx,
-      bestCy,
-      jitterMax,
-      ts,
-      targetPieces,
-      isValidHillBody,
-      { ocean: false, onHillLimit: () => hills.length >= HILL_MAIN_TARGET }
-    );
-    if (clusterHills.length > 0) {
-      clusterCenters.push({ x: bestCx, y: bestCy });
-      const ci = landHillCellIndex(bestCx, bestCy, xMin, xMax, yMin, yMax, HILL_LAND_GRID);
-      cellCounts[ci]++;
+
+    const hill = {
+      x,
+      y,
+      diameterTiles: dt,
+      radius: r,
+      chunkBiome: 'arctic',
+      ocean: false
+    };
+    if (bump) hill.bump = bump;
+    hills.push(hill);
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Ocean hills with a satellite bump: optional thinning via OCEAN_HILL_BUMP_KEEP_FRACTION (1 = keep all).
+ */
+function reduceOceanHillSatelliteBumps(hills, rng) {
+  for (let i = 0; i < hills.length; i++) {
+    const h = hills[i];
+    if (h.chunkBiome !== 'ocean' || !h.bump) continue;
+    if (rng() < OCEAN_HILL_BUMP_KEEP_FRACTION) continue;
+    delete h.bump;
+  }
+}
+
+/** Intersection of two circle boundaries (world px). */
+function circleCircleIntersectionPoints(cx0, cy0, r0, cx1, cy1, r1) {
+  const dx = cx1 - cx0;
+  const dy = cy1 - cy0;
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-9) return null;
+  if (d > r0 + r1 + 1e-6) return null;
+  if (d < Math.abs(r0 - r1) - 1e-6) return null;
+  const a = (r0 * r0 - r1 * r1 + d * d) / (2 * d);
+  const h = Math.sqrt(Math.max(0, r0 * r0 - a * a));
+  const px = cx0 + (dx * a) / d;
+  const py = cy0 + (dy * a) / d;
+  const rx = (-dy / d) * h;
+  const ry = (dx / d) * h;
+  return [
+    { x: px + rx, y: py + ry },
+    { x: px - rx, y: py - ry }
+  ];
+}
+
+/** Mid-angle on arc from a1 to a2 when ctx.arc(..., counterclockwise) is `ccw`. Screen coords. */
+function arcSweepMidAngleCanvas(a1, a2, ccw) {
+  let sweep;
+  if (ccw) {
+    sweep = a2 - a1;
+    while (sweep <= 0) sweep += 2 * Math.PI;
+  } else {
+    sweep = a2 - a1;
+    while (sweep >= 0) sweep -= 2 * Math.PI;
+  }
+  return a1 + sweep / 2;
+}
+
+/**
+ * On circle (cx,cy,r), pick canvas arc params from pA to pB whose midpoint lies outside the other disk (ox,oy,or).
+ * Returns { start, end, ccw } for ctx.arc.
+ */
+function pickOuterArcCanvas(cx, cy, r, pA, pB, ox, oy, or) {
+  const aA = Math.atan2(pA.y - cy, pA.x - cx);
+  const aB = Math.atan2(pB.y - cy, pB.x - cx);
+  for (const ccw of [false, true]) {
+    const midA = arcSweepMidAngleCanvas(aA, aB, ccw);
+    const mx = cx + r * Math.cos(midA);
+    const my = cy + r * Math.sin(midA);
+    if (Math.hypot(mx - ox, my - oy) >= or - 0.5) {
+      return { start: aA, end: aB, ccw };
     }
   }
-  tryPlaceSpecialHills(map, hills, rng, 'river', HILL_SPECIAL_RIVER);
-  tryPlaceSpecialHills(map, hills, rng, 'lake', HILL_SPECIAL_LAKE);
-  tryPlaceSpecialHills(map, hills, rng, 'mud', HILL_SPECIAL_MUD);
-  generateOceanHills(map, rng, hills);
-  return hills;
+  return { start: aA, end: aB, ccw: false };
+}
+
+/**
+ * One closed path tracing the outer boundary of the union of two disks (main + bump). Screen space.
+ * Falls back to two separate circles when disjoint or one contains the other.
+ */
+function appendTwoCircleUnionOuterPath(ctx, sx1, sy1, sr1, sx2, sy2, sr2) {
+  const d = Math.hypot(sx2 - sx1, sy2 - sy1);
+  const eps = 1e-2;
+  if (d >= sr1 + sr2 - eps) {
+    ctx.arc(sx1, sy1, sr1, 0, Math.PI * 2);
+    ctx.arc(sx2, sy2, sr2, 0, Math.PI * 2);
+    return;
+  }
+  if (d <= Math.abs(sr1 - sr2) + eps) {
+    if (sr1 >= sr2) ctx.arc(sx1, sy1, sr1, 0, Math.PI * 2);
+    else ctx.arc(sx2, sy2, sr2, 0, Math.PI * 2);
+    return;
+  }
+  const pts = circleCircleIntersectionPoints(sx1, sy1, sr1, sx2, sy2, sr2);
+  if (!pts) {
+    ctx.arc(sx1, sy1, sr1, 0, Math.PI * 2);
+    ctx.arc(sx2, sy2, sr2, 0, Math.PI * 2);
+    return;
+  }
+  const p1 = pts[0];
+  const p2 = pts[1];
+  const arc1 = pickOuterArcCanvas(sx1, sy1, sr1, p1, p2, sx2, sy2, sr2);
+  const arc2 = pickOuterArcCanvas(sx2, sy2, sr2, p2, p1, sx1, sy1, sr1);
+  ctx.moveTo(p1.x, p1.y);
+  ctx.arc(sx1, sy1, sr1, arc1.start, arc1.end, arc1.ccw);
+  ctx.arc(sx2, sy2, sr2, arc2.start, arc2.end, arc2.ccw);
+  ctx.closePath();
 }
 
 // Baked ocean inner circles: corner on land/ocean boundary + rows/columns, 11 tiles apart
@@ -1793,6 +3048,7 @@ class GameMap {
     this.rivers = [];
     this.icePatches = [];
     this.hills = [];
+    this.worldChunks = [];
     this.rocks = [];
     this.berryBushes = [];
     this.trees = [];
@@ -1924,7 +3180,57 @@ class GameMap {
     }
 
     this.mudPatches = generateMudPatches(this);
-    this.hills = generateHills(this);
+    const cachedHills = tryLoadHillsFromCache(this);
+    if (cachedHills && cachedHills.length) {
+      this.hills = cachedHills;
+    } else {
+      this.hills = generateChunkHills(this);
+      trySaveHillsToCache(this, this.hills);
+    }
+    for (let hi = 0; hi < this.hills.length; hi++) {
+      this.assignHillBiomeAtGeneration(this.hills[hi]);
+    }
+    this._oceanContourGroups = buildOceanContourGroups(this);
+    this._landRockContourGroups = buildLandRockContourGroups(this);
+    this._buildHillSpatialIndex();
+  }
+
+  /**
+   * Full biome resolution (mud/lakes vs chunk) — run once per hill after placement only.
+   * After generate(), use getHillBiome() which only reads hill.biome (no lake/mud/volcano scans).
+   */
+  assignHillBiomeAtGeneration(hill) {
+    let b;
+    if (hill.chunkBiome === 'arctic') b = BIOMES.ARCTIC;
+    else if (hill.chunkBiome === 'ocean') b = BIOMES.OCEAN;
+    else if (hill.chunkBiome === 'land') {
+      b = BIOMES.LAND;
+      for (const mud of this.mudPatches) {
+        if (Math.hypot(hill.x - mud.x, hill.y - mud.y) < mud.radius + hill.radius) {
+          b = BIOMES.MUD;
+          break;
+        }
+      }
+    } else if (hill.y < this.arcticHeight) b = BIOMES.ARCTIC;
+    else {
+      b = BIOMES.LAND;
+      for (const lake of this.lakes) {
+        if (Math.hypot(hill.x - lake.x, hill.y - lake.y) < lake.radius + hill.radius) {
+          b = lake.isArctic ? BIOMES.ARCTIC : BIOMES.LAND;
+          break;
+        }
+      }
+      if (b === BIOMES.LAND) {
+        for (const mud of this.mudPatches) {
+          if (Math.hypot(hill.x - mud.x, hill.y - mud.y) < mud.radius + hill.radius) {
+            b = BIOMES.MUD;
+            break;
+          }
+        }
+      }
+      if (b === BIOMES.LAND && (hill.x < this.landLeft || hill.x > this.landRight)) b = BIOMES.OCEAN;
+    }
+    hill.biome = b;
   }
 
   getBaseBiome(x, y) {
@@ -1979,16 +3285,94 @@ class GameMap {
   }
 
   getHillBiome(hill) {
-    if (hill.y < this.arcticHeight) return BIOMES.ARCTIC;
-    for (const lake of this.lakes) {
-      if (Math.hypot(hill.x - lake.x, hill.y - lake.y) < lake.radius + hill.radius)
-        return lake.isArctic ? BIOMES.ARCTIC : BIOMES.LAND;
+    return hill.biome;
+  }
+
+  /** Uniform grid of hill references by center cell — speeds collision and draw (avoids O(n²) ocean strokes). */
+  _buildHillSpatialIndex() {
+    const CELL = 1000;
+    const cols = Math.max(1, Math.ceil(this.width / CELL));
+    const rows = Math.max(1, Math.ceil(this.height / CELL));
+    const grid = new Array(cols * rows);
+    for (let i = 0; i < grid.length; i++) grid[i] = [];
+    for (const hill of this.hills) {
+      const bumps = getHillBumps(hill);
+      let minX = hill.x - hill.radius;
+      let maxX = hill.x + hill.radius;
+      let minY = hill.y - hill.radius;
+      let maxY = hill.y + hill.radius;
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        minX = Math.min(minX, b.x - b.radius);
+        maxX = Math.max(maxX, b.x + b.radius);
+        minY = Math.min(minY, b.y - b.radius);
+        maxY = Math.max(maxY, b.y + b.radius);
+      }
+      hill._viewBounds = { minX, maxX, minY, maxY };
+      const ix = Math.min(cols - 1, Math.max(0, Math.floor(hill.x / CELL)));
+      const iy = Math.min(rows - 1, Math.max(0, Math.floor(hill.y / CELL)));
+      grid[ix + iy * cols].push(hill);
     }
-    for (const mud of this.mudPatches) {
-      if (Math.hypot(hill.x - mud.x, hill.y - mud.y) < mud.radius + hill.radius) return BIOMES.MUD;
+    this._hillCell = CELL;
+    this._hillGridCols = cols;
+    this._hillGridRows = rows;
+    this._hillGrid = grid;
+  }
+
+  /** Hills in buckets overlapping a world-space rectangle (expanded by one cell for large radii). */
+  _getHillsForViewport(left, top, right, bottom) {
+    const CELL = this._hillCell;
+    const cols = this._hillGridCols;
+    const rows = this._hillGridRows;
+    const grid = this._hillGrid;
+    if (!grid || !CELL) return this.hills;
+    const ix0 = Math.max(0, Math.floor(left / CELL) - 1);
+    const ix1 = Math.min(cols - 1, Math.floor(right / CELL) + 1);
+    const iy0 = Math.max(0, Math.floor(top / CELL) - 1);
+    const iy1 = Math.min(rows - 1, Math.floor(bottom / CELL) + 1);
+    const out = [];
+    const seen = new Set();
+    for (let iy = iy0; iy <= iy1; iy++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const bucket = grid[ix + iy * cols];
+        for (let k = 0; k < bucket.length; k++) {
+          const hill = bucket[k];
+          if (seen.has(hill)) continue;
+          seen.add(hill);
+          const vb = hill._viewBounds;
+          if (vb && (vb.maxX < left || vb.minX > right || vb.maxY < top || vb.minY > bottom)) continue;
+          out.push(hill);
+        }
+      }
     }
-    if (hill.x < this.landLeft || hill.x > this.landRight) return BIOMES.OCEAN;
-    return BIOMES.LAND;
+    return out;
+  }
+
+  /** Hills whose bucket overlaps a square around (x,y) — for collision and stroke clipping. */
+  _getHillsNearPoint(x, y, radiusPx) {
+    const CELL = this._hillCell;
+    const cols = this._hillGridCols;
+    const rows = this._hillGridRows;
+    const grid = this._hillGrid;
+    if (!grid || !CELL) return this.hills;
+    const ix0 = Math.max(0, Math.floor((x - radiusPx) / CELL));
+    const ix1 = Math.min(cols - 1, Math.floor((x + radiusPx) / CELL));
+    const iy0 = Math.max(0, Math.floor((y - radiusPx) / CELL));
+    const iy1 = Math.min(rows - 1, Math.floor((y + radiusPx) / CELL));
+    const out = [];
+    const seen = new Set();
+    for (let iy = iy0; iy <= iy1; iy++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const bucket = grid[ix + iy * cols];
+        for (let k = 0; k < bucket.length; k++) {
+          const hill = bucket[k];
+          if (seen.has(hill)) continue;
+          seen.add(hill);
+          out.push(hill);
+        }
+      }
+    }
+    return out;
   }
 
   isWater(x, y) {
@@ -2218,35 +3602,89 @@ class GameMap {
   }
 
   /**
-   * Keep the player from overlapping hill disks (main + bump); treats hills as unwalkable.
+   * Keep the player from overlapping hills/rocks. Uses spriteMeta.collisionSamples (opaque pixels only) when
+   * provided; otherwise a coarse grid. Hill bodies are filled disks. Separation is applied smoothly over several passes.
    */
-  resolvePlayerHillCollision(x, y, playerRadius) {
-    let px = x;
-    let py = y;
-    if (py < this.arcticHeight) return { x: px, y: py };
-    const pushFrom = (cx, cy, r) => {
-      const dx = px - cx;
-      const dy = py - cy;
-      const d = Math.hypot(dx, dy);
-      const minD = r + playerRadius;
-      if (d < minD) {
-        if (d < 1e-6) {
-          px = cx + minD;
-          py = cy;
-        } else {
-          px = cx + (dx / d) * minD;
-          py = cy + (dy / d) * minD;
+  resolvePlayerHillCollision(x, y, angle, spriteMeta) {
+    const imgW = (spriteMeta && spriteMeta.imgW) || 352;
+    const imgH = (spriteMeta && spriteMeta.imgH) || 491;
+    const ts = this.tileSize;
+    const worldW = imgW * (ts / imgH);
+    const worldH = ts;
+    const halfW = worldW / 2;
+    const halfH = worldH / 2;
+    const cos = Math.cos(angle);
+    const sin = Math.sin(angle);
+    const GRID = 11;
+    const eps = 0.2;
+    const SMOOTH = 0.38;
+    const MAX_PASSES = 18;
+
+    let samples = spriteMeta && Array.isArray(spriteMeta.collisionSamples) && spriteMeta.collisionSamples.length
+      ? spriteMeta.collisionSamples
+      : null;
+    if (!samples) {
+      samples = [];
+      for (let gx = 0; gx < GRID; gx++) {
+        for (let gy = 0; gy < GRID; gy++) {
+          samples.push({
+            lx: -halfW + ((gx + 0.5) / GRID) * worldW,
+            ly: -halfH + ((gy + 0.5) / GRID) * worldH
+          });
         }
       }
-    };
-    for (let pass = 0; pass < 4; pass++) {
-      for (const hill of this.hills) {
-        if (hill.y < this.arcticHeight) continue;
-        const hb = this.getHillBiome(hill);
-        if (hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.OCEAN) continue;
-        pushFrom(hill.x, hill.y, hill.radius);
-        if (hill.bump) pushFrom(hill.bump.x, hill.bump.y, hill.bump.radius);
+    }
+
+    let px = x;
+    let py = y;
+    const nearR = 900;
+    for (let pass = 0; pass < MAX_PASSES; pass++) {
+      const near = this._getHillsNearPoint(px, py, nearR);
+      let totalDx = 0;
+      let totalDy = 0;
+      for (let hi = 0; hi < near.length; hi++) {
+        const hill = near[hi];
+        const bodies = [{ x: hill.x, y: hill.y, r: hill.radius }];
+        const bumps = getHillBumps(hill);
+        for (let bi = 0; bi < bumps.length; bi++) {
+          const b = bumps[bi];
+          bodies.push({ x: b.x, y: b.y, r: b.radius });
+        }
+        for (let bi = 0; bi < bodies.length; bi++) {
+          const body = bodies[bi];
+          let bestPen = 0;
+          let bestDx = 0;
+          let bestDy = 0;
+          for (let si = 0; si < samples.length; si++) {
+            const { lx, ly } = samples[si];
+            const wx = px + cos * lx - sin * ly;
+            const wy = py + sin * lx + cos * ly;
+            const dx = wx - body.x;
+            const dy = wy - body.y;
+            const d = Math.hypot(dx, dy);
+            if (d >= body.r - 1e-9) continue;
+            const pen = body.r - d + eps;
+            if (pen > bestPen) {
+              bestPen = pen;
+              if (d < 1e-6) {
+                bestDx = pen;
+                bestDy = 0;
+              } else {
+                const inv = pen / d;
+                bestDx = dx * inv;
+                bestDy = dy * inv;
+              }
+            }
+          }
+          if (bestPen > 0) {
+            totalDx += bestDx;
+            totalDy += bestDy;
+          }
+        }
       }
+      if (totalDx === 0 && totalDy === 0) break;
+      px += totalDx * SMOOTH;
+      py += totalDy * SMOOTH;
     }
     return { x: px, y: py };
   }
@@ -2633,6 +4071,22 @@ class GameMap {
       }
     }
 
+    // Volcano biome center: concentric filled circles (largest bottom, smallest top)
+    {
+      const sx = (volcanoCenterX - camX) * scale + screenW / 2;
+      const sy = (volcanoCenterY - camY) * scale + screenH / 2;
+      for (let li = 0; li < VOLCANO_CENTER_STACK_LAYERS.length; li++) {
+        const L = VOLCANO_CENTER_STACK_LAYERS[li];
+        const rPx = (L.dTiles * ts) / 2;
+        if (volcanoCenterX + rPx < left || volcanoCenterX - rPx > right || volcanoCenterY + rPx < top || volcanoCenterY - rPx > bottom) continue;
+        const sr = rPx * scale;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fillStyle = L.color;
+        ctx.fill();
+      }
+    }
+
     // Wave layer: upper_wave.png and lower_wave.png on top of rivers, moving right at 1.5 tiles/sec
     const WAVE_SPEED = TILE_SIZE * 1.5;  // 150 px/sec
     const WAVE_IMG_W = 300;
@@ -2959,129 +4413,72 @@ class GameMap {
       }
     }
 
-    // Land hills: #08992f; ocean hills: #c1b142 + #007ec0 contour — after mud so land hills sit on mud
-    /** Screen-space padding so stroke pixels (half-width + AA) never paint inside another hill's fill. */
-    const oceanStrokeClipPad = Math.max(1, HILL_OCEAN_STROKE_WIDTH * 0.5 + 1);
-    const addOceanHillClipCircles = (ctx, excludeHill) => {
-      for (const h of this.hills) {
-        if (h === excludeHill || !h.ocean || h.y < this.arcticHeight) continue;
-        if (this.getHillBiome(h) !== BIOMES.OCEAN) continue;
-        const hx = (h.x - camX) * scale + screenW / 2;
-        const hy = (h.y - camY) * scale + screenH / 2;
-        ctx.arc(hx, hy, h.radius * scale + oceanStrokeClipPad, 0, Math.PI * 2);
-        if (h.bump) {
-          const bb = h.bump;
-          ctx.arc((bb.x - camX) * scale + screenW / 2, (bb.y - camY) * scale + screenH / 2, bb.radius * scale + oceanStrokeClipPad, 0, Math.PI * 2);
-        }
+    // Hills: draw non-rock first, then rock overlays so rocks always appear on top.
+    const hillsInView = this._getHillsForViewport(left, top, right, bottom);
+    for (let hi = 0; hi < hillsInView.length; hi++) {
+      const hill = hillsInView[hi];
+      const hb = hill.biome;
+      if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+      const bumps = getHillBumps(hill);
+      const vb = hill._viewBounds;
+      if (vb && (vb.maxX < left || vb.minX > right || vb.maxY < top || vb.minY > bottom)) continue;
+      if (!hill.isRock) {
+        drawHillBody(ctx, hb, false, hill.x, hill.y, hill.radius, camX, camY, scale, screenW, screenH);
       }
-    };
-    for (const hill of this.hills) {
-      if (hill.y < this.arcticHeight) continue;
-      const hb = this.getHillBiome(hill);
-      if (hill.ocean) {
-        if (hb !== BIOMES.OCEAN) continue;
-      } else if (hb !== BIOMES.LAND && hb !== BIOMES.MUD) {
-        continue;
-      }
-      const rPx = hill.radius * scale;
-      let visMinX = hill.x - hill.radius;
-      let visMaxX = hill.x + hill.radius;
-      let visMinY = hill.y - hill.radius;
-      let visMaxY = hill.y + hill.radius;
-      if (hill.bump) {
-        const b = hill.bump;
-        visMinX = Math.min(visMinX, b.x - b.radius);
-        visMaxX = Math.max(visMaxX, b.x + b.radius);
-        visMinY = Math.min(visMinY, b.y - b.radius);
-        visMaxY = Math.max(visMaxY, b.y + b.radius);
-      }
-      if (hill.ocean) {
-        const pad = HILL_OCEAN_STROKE_WIDTH / scale;
-        visMinX -= pad;
-        visMaxX += pad;
-        visMinY -= pad;
-        visMaxY += pad;
-      }
-      if (visMaxX < left || visMinX > right || visMaxY < top || visMinY > bottom) continue;
-      const sx = (hill.x - camX) * scale + screenW / 2;
-      const sy = (hill.y - camY) * scale + screenH / 2;
-      ctx.beginPath();
-      ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
-      if (hill.ocean) {
-        ctx.fillStyle = HILL_OCEAN_FILL;
-        ctx.fill();
-      } else {
-        ctx.fillStyle = HILL_COLOR;
-        ctx.fill();
-      }
-      if (hill.bump) {
-        const b = hill.bump;
-        const bx = (b.x - camX) * scale + screenW / 2;
-        const by = (b.y - camY) * scale + screenH / 2;
-        const brPx = b.radius * scale;
-        ctx.beginPath();
-        ctx.arc(bx, by, brPx, 0, Math.PI * 2);
-        if (hill.ocean) {
-          ctx.fillStyle = HILL_OCEAN_FILL;
-          ctx.fill();
-        } else {
-          ctx.fillStyle = HILL_COLOR;
-          ctx.fill();
-        }
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        if (b.isRock) continue;
+        drawHillBody(ctx, hb, false, b.x, b.y, b.radius, camX, camY, scale, screenW, screenH);
       }
     }
-    for (const hill of this.hills) {
-      if (hill.y < this.arcticHeight || !hill.ocean) continue;
-      if (this.getHillBiome(hill) !== BIOMES.OCEAN) continue;
-      const rPx = hill.radius * scale;
-      let visMinX = hill.x - hill.radius;
-      let visMaxX = hill.x + hill.radius;
-      let visMinY = hill.y - hill.radius;
-      let visMaxY = hill.y + hill.radius;
-      if (hill.bump) {
-        const b = hill.bump;
-        visMinX = Math.min(visMinX, b.x - b.radius);
-        visMaxX = Math.max(visMaxX, b.x + b.radius);
-        visMinY = Math.min(visMinY, b.y - b.radius);
-        visMaxY = Math.max(visMaxY, b.y + b.radius);
+    for (let hi = 0; hi < hillsInView.length; hi++) {
+      const hill = hillsInView[hi];
+      const hb = hill.biome;
+      if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+      const bumps = getHillBumps(hill);
+      const vb = hill._viewBounds;
+      if (vb && (vb.maxX < left || vb.minX > right || vb.maxY < top || vb.minY > bottom)) continue;
+      if (hill.isRock) {
+        drawHillBody(ctx, hb, true, hill.x, hill.y, hill.radius, camX, camY, scale, screenW, screenH);
       }
-      const pad = HILL_OCEAN_STROKE_WIDTH / scale;
-      visMinX -= pad;
-      visMaxX += pad;
-      visMinY -= pad;
-      visMaxY += pad;
-      if (visMaxX < left || visMinX > right || visMaxY < top || visMinY > bottom) continue;
-      const sx = (hill.x - camX) * scale + screenW / 2;
-      const sy = (hill.y - camY) * scale + screenH / 2;
-      ctx.save();
-      ctx.beginPath();
-      ctx.rect(0, 0, screenW, screenH);
-      addOceanHillClipCircles(ctx, hill);
-      ctx.clip('evenodd');
-      ctx.beginPath();
-      ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
-      ctx.strokeStyle = HILL_OCEAN_STROKE;
-      ctx.lineWidth = Math.max(1, HILL_OCEAN_STROKE_WIDTH);
-      ctx.stroke();
-      ctx.restore();
-      if (hill.bump) {
-        const b = hill.bump;
-        const bx = (b.x - camX) * scale + screenW / 2;
-        const by = (b.y - camY) * scale + screenH / 2;
-        const brPx = b.radius * scale;
-        ctx.save();
-        ctx.beginPath();
-        ctx.rect(0, 0, screenW, screenH);
-        ctx.arc(sx, sy, rPx, 0, Math.PI * 2);
-        addOceanHillClipCircles(ctx, hill);
-        ctx.clip('evenodd');
-        ctx.beginPath();
-        ctx.arc(bx, by, brPx, 0, Math.PI * 2);
-        ctx.strokeStyle = HILL_OCEAN_STROKE;
-        ctx.lineWidth = Math.max(1, HILL_OCEAN_STROKE_WIDTH);
-        ctx.stroke();
-        ctx.restore();
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        if (!b.isRock) continue;
+        drawHillBody(ctx, hb, true, b.x, b.y, b.radius, camX, camY, scale, screenW, screenH);
       }
+    }
+    const landRockGroups = this._landRockContourGroups || [];
+    for (let gi = 0; gi < landRockGroups.length; gi++) {
+      const g = landRockGroups[gi];
+      const b = g.bounds;
+      if (b.maxX < left || b.minX > right || b.maxY < top || b.minY > bottom) continue;
+      strokeUnionOceanContourSegments(
+        ctx,
+        g.segments,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH,
+        HILL_ROCK_CONTOUR_COLOR
+      );
+    }
+
+    const oceanGroups = this._oceanContourGroups || [];
+    for (let gi = 0; gi < oceanGroups.length; gi++) {
+      const g = oceanGroups[gi];
+      const b = g.bounds;
+      if (b.maxX < left || b.minX > right || b.maxY < top || b.minY > bottom) continue;
+      strokeUnionOceanContourSegments(
+        ctx,
+        g.segments,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH,
+        HILL_OCEAN_ROCK_CONTOUR_COLOR
+      );
     }
 
     // Lava lakes: volcano_tiles boundary circle below, lava on top (pulsation never fully covers boundary)
@@ -3244,12 +4641,37 @@ class GameMap {
     }
   }
 
-  drawMinimap(ctx, playerX, playerY) {
+  drawMinimap(ctx, playerX, playerY, showChunkBorders, buildStaticOnly) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
     const scaleX = w / this.width;
     const scaleY = h / this.height;
     const ts = this.tileSize;
+    if (!buildStaticOnly) {
+      this._minimapStaticCache = this._minimapStaticCache || {};
+      const cacheKey = showChunkBorders ? 'borders-on' : 'borders-off';
+      let cache = this._minimapStaticCache[cacheKey];
+      if (!cache || cache.width !== w || cache.height !== h) {
+        cache = document.createElement('canvas');
+        cache.width = w;
+        cache.height = h;
+        const cctx = cache.getContext('2d');
+        if (cctx) {
+          this.drawMinimap(cctx, playerX, playerY, showChunkBorders, true);
+          this._minimapStaticCache[cacheKey] = cache;
+        } else {
+          cache = null;
+        }
+      }
+      if (cache) {
+        ctx.drawImage(cache, 0, 0, w, h);
+        ctx.fillStyle = '#fff';
+        ctx.beginPath();
+        ctx.arc(playerX * scaleX, playerY * scaleY, 3 * (1 - 0.0667), 0, Math.PI * 2);
+        ctx.fill();
+        return;
+      }
+    }
 
     // Use same tile images/patterns as main map for matching colors
     const drawTile = (c, tx, ty, dx, dy, dW, dH) => {
@@ -3403,15 +4825,12 @@ class GameMap {
       ctx.fillRect(bx, by, bw, bh);
       ctx.restore();
     }
-    const mudMiniTop = '#8b7355';
     for (const mud of this.mudPatches) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(mud.x * scaleX, mud.y * scaleY, mud.radius * scaleX, 0, Math.PI * 2);
       ctx.clip();
-      ctx.fillStyle = TileTextures.mudTopTile
-        ? ctx.createPattern(TileTextures.mudTopTile, 'repeat')
-        : mudMiniTop;
+      ctx.fillStyle = MINIMAP_MUD_COLOR;
       const bx = (mud.x - mud.radius) * scaleX;
       const by = (mud.y - mud.radius) * scaleY;
       const bw = mud.radius * 2 * scaleX;
@@ -3419,15 +4838,10 @@ class GameMap {
       ctx.fillRect(bx, by, bw, bh);
       ctx.restore();
     }
-    // Hills: #08992f on minimap; bump = only the disk outside the main hill (same idea as main-map ocean stroke clip)
+    // Hills: reference green (#08992f) for grass and rocks (same dot color as classic minimap hills).
     for (const hill of this.hills) {
-      if (hill.y < this.arcticHeight) continue;
-      const hb = this.getHillBiome(hill);
-      if (hill.ocean) {
-        if (hb !== BIOMES.OCEAN) continue;
-      } else if (hb !== BIOMES.LAND && hb !== BIOMES.MUD) {
-        continue;
-      }
+      const hb = hill.biome;
+      if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
       const hx = hill.x * scaleX;
       const hy = hill.y * scaleY;
       const hr = Math.max(1, hill.radius * scaleX * HILL_MINIMAP_RADIUS_SCALE);
@@ -3435,8 +4849,9 @@ class GameMap {
       ctx.arc(hx, hy, hr, 0, Math.PI * 2);
       ctx.fillStyle = HILL_COLOR;
       ctx.fill();
-      if (hill.bump) {
-        const b = hill.bump;
+      const bumps = getHillBumps(hill);
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
         const bx = b.x * scaleX;
         const by = b.y * scaleY;
         const br = Math.max(1, b.radius * scaleX * HILL_MINIMAP_RADIUS_SCALE);
@@ -3452,9 +4867,32 @@ class GameMap {
         ctx.restore();
       }
     }
-    ctx.fillStyle = '#fff';
-    ctx.beginPath();
-    ctx.arc(playerX * scaleX, playerY * scaleY, 3 * (1 - 0.0667), 0, Math.PI * 2);
-    ctx.fill();
+    if (showChunkBorders) {
+      const tsMm = this.tileSize;
+      ctx.save();
+      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
+      ctx.lineWidth = 1;
+      for (let tx = CHUNK_TILE_SIZE; tx < this.tilesW; tx += CHUNK_TILE_SIZE) {
+        const x = tx * tsMm * scaleX;
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, h);
+        ctx.stroke();
+      }
+      for (let ty = CHUNK_TILE_SIZE; ty < this.tilesH; ty += CHUNK_TILE_SIZE) {
+        const y = ty * tsMm * scaleY;
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(w, y);
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (!buildStaticOnly) {
+      ctx.fillStyle = '#fff';
+      ctx.beginPath();
+      ctx.arc(playerX * scaleX, playerY * scaleY, 3 * (1 - 0.0667), 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }

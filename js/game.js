@@ -20,6 +20,12 @@ if (!ctx) {
   throw new Error('getContext 2d failed');
 }
 const minimapCanvas = document.getElementById('minimap');
+const TEMP_DISABLE_MINIMAP = false;
+if (minimapCanvas && TEMP_DISABLE_MINIMAP) {
+  minimapCanvas.style.display = 'none';
+} else if (minimapCanvas) {
+  minimapCanvas.style.display = '';
+}
 
 // Resize canvas to fill window (ensure minimum size to prevent blank 0x0 canvas)
 function resize() {
@@ -35,21 +41,72 @@ function resize() {
 resize();
 window.addEventListener('resize', resize);
 
-// Player sprite loader
+// Player sprite loader — collision uses only non-transparent pixels (see collisionSamples)
+const PLAYER_SPRITE_ALPHA_THRESHOLD = 28;
+/** Sample every Nth pixel horizontally/vertically when building collision points (balance cost vs smoothness). */
+const PLAYER_COLLISION_PIXEL_STEP = 10;
+const PLAYER_COLLISION_SAMPLES_MAX = 480;
+
 const PlayerSprite = {
   mouse: null,
   imgWidth: 0,
   imgHeight: 0,
+  /** Array of { lx, ly } in world units from sprite center (pivot); matches map hill collision. */
+  collisionSamples: null,
   load(callback) {
     const img = new Image();
     img.onload = () => {
       this.mouse = img;
       this.imgWidth = img.naturalWidth || img.width;
       this.imgHeight = img.naturalHeight || img.height;
+      this._buildCollisionSamplesFromImage(img);
       if (callback) callback();
     };
-    img.onerror = () => { if (callback) callback(); };
+    img.onerror = () => {
+      this.collisionSamples = null;
+      if (callback) callback();
+    };
     img.src = 'animals/land/mouse_tier1.png';
+  },
+  _buildCollisionSamplesFromImage(img) {
+    const w = this.imgWidth;
+    const h = this.imgHeight;
+    if (!w || !h) {
+      this.collisionSamples = null;
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      this.collisionSamples = null;
+      return;
+    }
+    ctx.drawImage(img, 0, 0);
+    const id = ctx.getImageData(0, 0, w, h);
+    const pix = id.data;
+    const ts = TILE_SIZE;
+    const scale = ts / h;
+    const samples = [];
+    for (let v = 0; v < h; v += PLAYER_COLLISION_PIXEL_STEP) {
+      for (let u = 0; u < w; u += PLAYER_COLLISION_PIXEL_STEP) {
+        const a = pix[(v * w + u) * 4 + 3];
+        if (a < PLAYER_SPRITE_ALPHA_THRESHOLD) continue;
+        const lx = (u + 0.5 - w / 2) * scale;
+        const ly = (v + 0.5 - h / 2) * scale;
+        samples.push({ lx, ly });
+      }
+    }
+    if (samples.length > PLAYER_COLLISION_SAMPLES_MAX) {
+      const stride = Math.ceil(samples.length / PLAYER_COLLISION_SAMPLES_MAX);
+      const thinned = [];
+      for (let i = 0; i < samples.length; i += stride) thinned.push(samples[i]);
+      this.collisionSamples = thinned;
+    } else {
+      this.collisionSamples = samples.length ? samples : [{ lx: 0, ly: 0 }];
+    }
+    if (!this.collisionSamples.length) this.collisionSamples = [{ lx: 0, ly: 0 }];
   }
 };
 
@@ -77,7 +134,9 @@ const game = {
   spawnChoice: null,
   cameraScaleInitialized: false,
   ready: false,
-  floatingMessage: null  // { text, until } - drawn above player in world
+  floatingMessage: null,  // { text, until } - drawn above player in world
+  /** When true, minimap draws chunk border grid (see /sb, /hb). */
+  showMinimapChunkBorders: false
 };
 
 // Player class
@@ -255,7 +314,11 @@ class Player {
       this.currentMoveSpeed = 0;
     }
 
-    const hillResolved = game.map.resolvePlayerHillCollision(this.x, this.y, this.size);
+    const hillResolved = game.map.resolvePlayerHillCollision(this.x, this.y, this.angle, {
+      imgW: PlayerSprite.imgWidth || 352,
+      imgH: PlayerSprite.imgHeight || 491,
+      collisionSamples: PlayerSprite.collisionSamples
+    });
     this.x = hillResolved.x;
     this.y = hillResolved.y;
 
@@ -678,6 +741,14 @@ function executeCommand(cmd) {
     game.floatingMessage = { text: coordsText, until: performance.now() + 5000 };
     return;
   }
+  if (name === '/sb') {
+    game.showMinimapChunkBorders = true;
+    return;
+  }
+  if (name === '/hb') {
+    game.showMinimapChunkBorders = false;
+    return;
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -692,7 +763,7 @@ document.addEventListener('keydown', e => {
 });
 
 if (chatInput) {
-  const defaultPlaceholder = 'Commands: /tp x y, /pos (Enter to toggle)';
+  const defaultPlaceholder = 'Commands: /tp x y, /pos, /sb (chunk grid), /hb (hide grid)';
   chatInput.setAttribute('data-default-placeholder', chatInput.placeholder || defaultPlaceholder);
   chatInput.addEventListener('keydown', e => {
     if (e.code === 'Enter') {
@@ -810,9 +881,11 @@ function gameLoop(timestamp) {
     } else if (game.floatingMessage) {
       game.floatingMessage = null;
     }
-    const center = game.player.getCenter();
-    const mmCtx = minimapCanvas ? minimapCanvas.getContext('2d') : null;
-    if (mmCtx) game.map.drawMinimap(mmCtx, center.x, center.y);
+    if (!TEMP_DISABLE_MINIMAP) {
+      const center = game.player.getCenter();
+      const mmCtx = minimapCanvas ? minimapCanvas.getContext('2d') : null;
+      if (mmCtx) game.map.drawMinimap(mmCtx, center.x, center.y, game.showMinimapChunkBorders);
+    }
   } catch (err) {
     console.error('Game draw error:', err);
     ctx.fillStyle = '#ff6b6b';
