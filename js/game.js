@@ -136,7 +136,7 @@ const game = {
   ready: false,
   floatingMessage: null,  // { text, until } - drawn above player in world
   /** When true, minimap draws chunk border grid (see /sb, /hb). */
-  showMinimapChunkBorders: false
+  showMinimapChunkBorders: false,
 };
 
 // Player class
@@ -205,7 +205,9 @@ class Player {
       const dashBiome = game.map.getBiome(this.x, this.y);
       if (
         !game.map.isOnLakeIsland(this.x, this.y) &&
-        (game.map.isInWaterOrLavaMainArea(this.x, this.y) || dashBiome === BIOMES.MUD)
+        (game.map.isInWaterOrLavaMainArea(this.x, this.y) ||
+          dashBiome === BIOMES.MUD ||
+          game.map.isInWaterSpot(this.x, this.y))
       ) {
         dashSpeed *= 0.5;  // same slow as water/lava on mud
       }
@@ -284,6 +286,7 @@ class Player {
         if (game.map.isInRiver(this.x, this.y)) waterSlow = 0.65;  // river: can't move against current without dash
         else if (game.map.isInWaterOrLavaMainArea(this.x, this.y)) waterSlow = 0.42;  // lake & lava: slightly slower
         else if (moveBiome === BIOMES.MUD) waterSlow = 0.42;  // mud: same as open water
+        else if (game.map.isInWaterSpot(this.x, this.y)) waterSlow = 0.42;  // small water spots: same as water
       }
       let maxSpeed = TILE_SIZE * 3 * smoothFactor * waterSlow;  // px/s
       const nx = Math.cos(this.angle + Math.PI / 2);
@@ -841,21 +844,42 @@ function gameLoop(timestamp) {
   updateBotTargets();
   updateBotFood();
   checkFoodCollision();
-  checkBotCollision(dt);
-  // Camera follow - smooth interpolation (lower = smoother, more gradual)
+  const timeSec = timestamp / 1000;
+  const nowMs = performance.now();
   const camLerp = 1 - Math.exp(-8 * dt);
   game.camera.x += (game.player.x - game.camera.x) * camLerp;
   game.camera.y += (game.player.y - game.camera.y) * camLerp;
+  const CAM_SNAP_EPS = 0.04;
+  if (Math.abs(game.player.x - game.camera.x) < CAM_SNAP_EPS) game.camera.x = game.player.x;
+  if (Math.abs(game.player.y - game.camera.y) < CAM_SNAP_EPS) game.camera.y = game.player.y;
   if (!game.cameraScaleInitialized) {
     game.camera.scale = getDefaultScale();
     game.cameraScaleInitialized = true;
   }
+  const waterPelletViewBounds = getWaterPelletViewBounds(
+    game.camera,
+    canvas.width,
+    canvas.height,
+    WATER_PELLET_VIEW_MARGIN_PX
+  );
+  game.map.updateWaterSpotPellets(nowMs, waterPelletViewBounds);
+  game.map.consumeWaterSpotPelletsIfOverlapping(
+    game.player,
+    timeSec,
+    {
+      imgW: PlayerSprite.imgWidth || 352,
+      imgH: PlayerSprite.imgHeight || 491,
+      collisionSamples: PlayerSprite.collisionSamples
+    },
+    nowMs
+  );
+  checkBotCollision(dt);
 
   // Draw
   ctx.fillStyle = '#1a1a2e';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   try {
-    game.map.draw(ctx, game.camera, performance.now() / 1000);
+    game.map.draw(ctx, game.camera, timeSec, timeSec);
     game.player.draw(ctx, game.camera);
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
     if (game.floatingMessage && performance.now() < game.floatingMessage.until) {

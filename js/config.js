@@ -90,6 +90,7 @@ const FOOD_TYPES = {
   redmushroom: { xp: 40, color: '#DC143C', size: 9 },
   carrot: { xp: 45, color: '#FF8C00', size: 7 },
   plankton: { xp: 5, color: '#FFA500', size: 4 },
+  water_pellet: { xp: 5, color: '#4e66e4', size: 12 },
   lilypad: { xp: 75, color: '#228B22', size: 12 },
   acorn: { xp: 1000, color: '#8B4513', size: 6 },
   meat_small: { xp: 15, color: '#8B0000', size: 6 },
