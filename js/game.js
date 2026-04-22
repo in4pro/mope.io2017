@@ -56,10 +56,15 @@ const PlayerSprite = {
   load(callback) {
     const img = new Image();
     img.onload = () => {
-      this.mouse = img;
-      this.imgWidth = img.naturalWidth || img.width;
-      this.imgHeight = img.naturalHeight || img.height;
-      this._buildCollisionSamplesFromImage(img);
+      try {
+        this.mouse = img;
+        this.imgWidth = img.naturalWidth || img.width;
+        this.imgHeight = img.naturalHeight || img.height;
+        this._buildCollisionSamplesFromImage(img);
+      } catch (e) {
+        console.warn('PlayerSprite collision samples skipped:', e && e.message ? e.message : e);
+        this.collisionSamples = [{ lx: 0, ly: 0 }];
+      }
       if (callback) callback();
     };
     img.onerror = () => {
@@ -84,7 +89,13 @@ const PlayerSprite = {
       return;
     }
     ctx.drawImage(img, 0, 0);
-    const id = ctx.getImageData(0, 0, w, h);
+    let id;
+    try {
+      id = ctx.getImageData(0, 0, w, h);
+    } catch (e) {
+      this.collisionSamples = [{ lx: 0, ly: 0 }];
+      return;
+    }
     const pix = id.data;
     const ts = TILE_SIZE;
     const scale = ts / h;
@@ -115,7 +126,7 @@ function getDefaultScale() {
   return Math.min(canvas.width / (15 * TILE_SIZE), canvas.height / (8 * TILE_SIZE));
 }
 const MIN_SCALE = 0.1;  // allows zooming out to see more of the map
-const MAX_SCALE = 3;
+const MAX_SCALE = typeof CAMERA_MAX_SCALE !== 'undefined' ? CAMERA_MAX_SCALE : 3;
 const ZOOM_FACTOR = 1.12;
 
 // Game state
@@ -137,6 +148,8 @@ const game = {
   floatingMessage: null,  // { text, until } - drawn above player in world
   /** When true, minimap draws chunk border grid (see /sb, /hb). */
   showMinimapChunkBorders: false,
+  /** When true, minimap draws resource-spawner tier (1–3) on each chunk (see /st, /ht). */
+  showMinimapChunkTiers: false,
 };
 
 // Player class
@@ -320,7 +333,7 @@ class Player {
     const hillResolved = game.map.resolvePlayerHillCollision(this.x, this.y, this.angle, {
       imgW: PlayerSprite.imgWidth || 352,
       imgH: PlayerSprite.imgHeight || 491,
-      collisionSamples: PlayerSprite.collisionSamples
+      cameraScale: game.camera.scale
     });
     this.x = hillResolved.x;
     this.y = hillResolved.y;
@@ -347,27 +360,31 @@ class Player {
     };
   }
 
+  /**
+   * Full sprite (green disk + image). Invoked from map.draw via drawPlayerBelowHills before resource spawners
+   * and hill/rock layers so spawners and hills draw on top of the player.
+   */
   draw(ctx, camera) {
     const sx = (this.x - camera.x) * camera.scale + ctx.canvas.width / 2;
     const sy = (this.y - camera.y) * camera.scale + ctx.canvas.height / 2;
-    // Mouse: scale so height = tile length on screen (TILE_SIZE * camera.scale), width proportional
     const imgW = PlayerSprite.imgWidth || 352;
     const imgH = PlayerSprite.imgHeight || 491;
     const CIRCLE_CENTER_X = 176;
     const CIRCLE_CENTER_Y = 247;
-    const tileOnScreen = TILE_SIZE * camera.scale;  // tiles are drawn at this size
+    const tileOnScreen = TILE_SIZE * camera.scale;
     const scale = tileOnScreen / imgH;
     const MOUSE_W = imgW * scale;
-    const MOUSE_H = tileOnScreen;  // same as tile on screen
+    const MOUSE_H = tileOnScreen;
     const mouseCircleRadius = (imgW / 2) * scale;
     const contourRadius = mouseCircleRadius + 5;
-    // Rotate around image center (imgW/2, imgH/2) so the sprite spins in place
     const imgOffsetX = -(imgW / 2) * scale;
     const imgOffsetY = -(imgH / 2) * scale;
     const contourCx = (CIRCLE_CENTER_X - imgW / 2) * scale;
     const contourCy = (CIRCLE_CENTER_Y - imgH / 2) * scale;
 
     ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = 'source-over';
     ctx.translate(sx, sy);
     ctx.rotate(this.angle);
 
@@ -384,7 +401,6 @@ class Player {
       ctx.ellipse(0, 0, MOUSE_W / 2, MOUSE_H / 2, 0, 0, Math.PI * 2);
       ctx.fill();
     }
-
     ctx.restore();
   }
 }
@@ -752,6 +768,14 @@ function executeCommand(cmd) {
     game.showMinimapChunkBorders = false;
     return;
   }
+  if (name === '/st') {
+    game.showMinimapChunkTiers = true;
+    return;
+  }
+  if (name === '/ht') {
+    game.showMinimapChunkTiers = false;
+    return;
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -766,7 +790,8 @@ document.addEventListener('keydown', e => {
 });
 
 if (chatInput) {
-  const defaultPlaceholder = 'Commands: /tp x y, /pos, /sb (chunk grid), /hb (hide grid)';
+  const defaultPlaceholder =
+    'Commands: /tp x y, /pos, /sb (chunk grid), /hb (hide grid), /st (chunk tiers), /ht (hide tiers)';
   chatInput.setAttribute('data-default-placeholder', chatInput.placeholder || defaultPlaceholder);
   chatInput.addEventListener('keydown', e => {
     if (e.code === 'Enter') {
@@ -832,6 +857,7 @@ function gameLoop(timestamp) {
   if (game.lastTime === 0) game.lastTime = timestamp;
   const dt = Math.min(0.05, (timestamp - game.lastTime) / 1000);
   game.lastTime = timestamp;
+  const timeSec = timestamp / 1000;
 
   // Recalculate mouse world position every tick (for rotation when cursor is still)
   if (game.mouseInitialized) {
@@ -839,48 +865,72 @@ function gameLoop(timestamp) {
     game.mouse.worldY = game.camera.y + (game.mouse.y - canvas.height / 2) / game.camera.scale;
   }
 
-  game.player.move(dt);
-  game.bots.forEach(b => b.move(dt));
-  updateBotTargets();
-  updateBotFood();
-  checkFoodCollision();
-  const timeSec = timestamp / 1000;
-  const nowMs = performance.now();
-  const camLerp = 1 - Math.exp(-8 * dt);
-  game.camera.x += (game.player.x - game.camera.x) * camLerp;
-  game.camera.y += (game.player.y - game.camera.y) * camLerp;
-  const CAM_SNAP_EPS = 0.04;
-  if (Math.abs(game.player.x - game.camera.x) < CAM_SNAP_EPS) game.camera.x = game.player.x;
-  if (Math.abs(game.player.y - game.camera.y) < CAM_SNAP_EPS) game.camera.y = game.player.y;
-  if (!game.cameraScaleInitialized) {
-    game.camera.scale = getDefaultScale();
-    game.cameraScaleInitialized = true;
+  try {
+    game.player.move(dt);
+    game.bots.forEach(b => b.move(dt));
+    updateBotTargets();
+    updateBotFood();
+    checkFoodCollision();
+    const nowMs = performance.now();
+    const camLerp = 1 - Math.exp(-8 * dt);
+    game.camera.x += (game.player.x - game.camera.x) * camLerp;
+    game.camera.y += (game.player.y - game.camera.y) * camLerp;
+    const CAM_SNAP_EPS = 0.04;
+    if (Math.abs(game.player.x - game.camera.x) < CAM_SNAP_EPS) game.camera.x = game.player.x;
+    if (Math.abs(game.player.y - game.camera.y) < CAM_SNAP_EPS) game.camera.y = game.player.y;
+    if (!game.cameraScaleInitialized) {
+      game.camera.scale = getDefaultScale();
+      game.cameraScaleInitialized = true;
+    }
+    const waterPelletViewBounds = getWaterPelletViewBounds(
+      game.camera,
+      canvas.width,
+      canvas.height,
+      WATER_PELLET_VIEW_MARGIN_PX
+    );
+    game.map.updateWaterSpotPellets(nowMs, waterPelletViewBounds);
+    game.map.consumeWaterSpotPelletsIfOverlapping(
+      game.player,
+      timeSec,
+      {
+        imgW: PlayerSprite.imgWidth || 352,
+        imgH: PlayerSprite.imgHeight || 491,
+        collisionSamples: PlayerSprite.collisionSamples
+      },
+      nowMs
+    );
+    const planktonViewBounds = getWaterPelletViewBounds(
+      game.camera,
+      canvas.width,
+      canvas.height,
+      typeof PLANKTON_PELLET_VIEW_MARGIN_PX !== 'undefined'
+        ? PLANKTON_PELLET_VIEW_MARGIN_PX
+        : WATER_PELLET_VIEW_MARGIN_PX
+    );
+    game.map.updatePlanktonSpawnerPellets(nowMs, planktonViewBounds);
+    game.map.consumePlanktonSpawnerPelletsIfOverlapping(
+      game.player,
+      timeSec,
+      {
+        imgW: PlayerSprite.imgWidth || 352,
+        imgH: PlayerSprite.imgHeight || 491,
+        collisionSamples: PlayerSprite.collisionSamples
+      },
+      nowMs
+    );
+    checkBotCollision(dt);
+  } catch (err) {
+    console.error('Game tick error:', err);
   }
-  const waterPelletViewBounds = getWaterPelletViewBounds(
-    game.camera,
-    canvas.width,
-    canvas.height,
-    WATER_PELLET_VIEW_MARGIN_PX
-  );
-  game.map.updateWaterSpotPellets(nowMs, waterPelletViewBounds);
-  game.map.consumeWaterSpotPelletsIfOverlapping(
-    game.player,
-    timeSec,
-    {
-      imgW: PlayerSprite.imgWidth || 352,
-      imgH: PlayerSprite.imgHeight || 491,
-      collisionSamples: PlayerSprite.collisionSamples
-    },
-    nowMs
-  );
-  checkBotCollision(dt);
 
   // Draw
   ctx.fillStyle = '#1a1a2e';
   ctx.fillRect(0, 0, canvas.width, canvas.height);
   try {
-    game.map.draw(ctx, game.camera, timeSec, timeSec);
-    game.player.draw(ctx, game.camera);
+    game.map.draw(ctx, game.camera, timeSec, timeSec, {
+      drawPlayerBelowHills: (c) => game.player.draw(c, game.camera)
+    });
+    game.map.drawBerryBushesLayer(ctx, game.camera, timeSec);
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
     if (game.floatingMessage && performance.now() < game.floatingMessage.until) {
       const msg = game.floatingMessage;
@@ -908,7 +958,15 @@ function gameLoop(timestamp) {
     if (!TEMP_DISABLE_MINIMAP) {
       const center = game.player.getCenter();
       const mmCtx = minimapCanvas ? minimapCanvas.getContext('2d') : null;
-      if (mmCtx) game.map.drawMinimap(mmCtx, center.x, center.y, game.showMinimapChunkBorders);
+      if (mmCtx) {
+        game.map.drawMinimap(
+          mmCtx,
+          center.x,
+          center.y,
+          game.showMinimapChunkBorders,
+          game.showMinimapChunkTiers
+        );
+      }
     }
   } catch (err) {
     console.error('Game draw error:', err);

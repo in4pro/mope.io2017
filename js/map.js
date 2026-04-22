@@ -100,8 +100,8 @@ const TileTextures = {
   hillOcean: null,
   hillArctic: null,
   hillRock: null,
-  verticalGridLine: null,
-  horizontalGridLine: null,
+  /** `map_features/food/plankton.png`; plankton spawner pickups. */
+  planktonFood: null,
   loaded: false,
 
   load(callback) {
@@ -123,16 +123,12 @@ const TileTextures = {
     Promise.all([
       loadImg('land_tile.png'),
       loadImg('ocean_tile.png'),
-      loadImg('arctic_tile.png'),
-      loadImg('vertical_grid_line.png'),
-      loadImg('horizontal_grid_line.png')
-    ]).then(([land, ocean, arctic, vGridImg, hGridImg]) => {
+      loadImg('arctic_tile.png')
+    ]).then(([land, ocean, arctic]) => {
       this.land = tileWithoutGrid(land);
       this.ocean = tileWithoutGrid(ocean);
       this.oceanMinimap = this.ocean;
       this.arctic = tileWithoutGrid(arctic);
-      this.verticalGridLine = vGridImg;
-      this.horizontalGridLine = hGridImg;
       this.loaded = true;
       // Load lake, river and wave images optionally (don't break if missing)
       Promise.allSettled([
@@ -156,8 +152,9 @@ const TileTextures = {
         loadImg('hill.png'),
         loadImg('ocean_hill.png'),
         loadImg('arctic_hill.png'),
-        loadImg('rock.png')
-      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lp, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes]) => {
+        loadImg('rock.png'),
+        loadImg('food/plankton.png')
+      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lp, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes, planktonRes]) => {
         this.lakeTile = ltRes.status === 'fulfilled' ? ltRes.value : null;
         this.upperRiver = ur.status === 'fulfilled' ? ur.value : null;
         this.lowerRiver = lr.status === 'fulfilled' ? lr.value : null;
@@ -179,6 +176,7 @@ const TileTextures = {
         this.hillOcean = hillOceanRes && hillOceanRes.status === 'fulfilled' ? hillOceanRes.value : null;
         this.hillArctic = hillArcticRes && hillArcticRes.status === 'fulfilled' ? hillArcticRes.value : null;
         this.hillRock = hillRockRes && hillRockRes.status === 'fulfilled' ? hillRockRes.value : null;
+        this.planktonFood = planktonRes && planktonRes.status === 'fulfilled' ? planktonRes.value : null;
       });
       if (callback) callback();
     }).catch(err => {
@@ -1093,6 +1091,7 @@ function buildWorldChunks(map) {
         dominantBiome,
         landTileCount: landC,
         arcticTileCount: arcticC,
+        oceanTileCount: oceanC,
         features,
         featureCoverage: featureTiles / tileCount
       });
@@ -1464,6 +1463,8 @@ const USE_HILL_SPRITES = false;
 const HILL_ARCTIC_FILL = '#21883c';
 /** Minimap hill dots render slightly larger than true scale for visibility. */
 const HILL_MINIMAP_RADIUS_SCALE = 1.25;
+/** Added to every hill main disk and bump disk diameter (tiles) after placement. */
+const HILL_ROCK_DIAMETER_BOOST_TILES = 0.5;
 /** Minimap mud patch fill (solid; matches requested brown). */
 const MINIMAP_MUD_COLOR = '#97803e';
 /** Cluster center: mild pull toward interior (not dominant — see edge mode + rng jitter). */
@@ -1501,10 +1502,30 @@ const WATER_PELLET_VIEW_REGEN_RETRY_MS = 80;
 /** Arc length along ring (in tile lengths) below which placement retries (tight pairs). */
 const WATER_PELLET_MIN_ARC_SEP_TILES = 0.15;
 const WATER_PELLET_MIN_DIST_RETRY_MAX = 20;
-/** Player sample grid for pellet eating (not full sprite sample count — avoids O(pellets×121) per frame). */
-const WATER_PELLET_PLAYER_SAMPLE_GRID = 5;
-/** Tile seam grid lines: drawn width in **canvas** px; centered on seams (2px into each adjacent tile). */
-const TILE_GRID_LINE_SCREEN_PX = 4;
+/**
+ * Grid resolution for estimating (pellet disk ∩ player OBB) / pellet disk. Higher = smoother overlap threshold.
+ */
+const WATER_PELLET_PLAYER_OBB_OVERLAP_GRID_N = 19;
+/** Consume pellet only when at least this fraction of its area overlaps the player sprite bounding box (OBB). */
+const WATER_PELLET_MIN_OVERLAP_FRAC_OF_PELLET = 0.25;
+/** Plankton around ocean spawners: same timing / flight / regen as water pellets; ring outside spawner footprint. */
+const PLANKTON_PELLET_LAYOUT_DIAM_TILES = 0.75;
+const PLANKTON_PELLET_RADIAL_JITTER_MAX_PX = WATER_PELLET_RADIAL_JITTER_MAX_PX;
+const PLANKTON_PELLET_RING_INSET_PX = WATER_PELLET_RING_INSET_PX;
+const PLANKTON_PELLET_SPAWN_INTERVAL_MS = WATER_PELLET_SPAWN_INTERVAL_MS;
+const PLANKTON_PELLET_REGEN_DELAY_MS = WATER_PELLET_REGEN_DELAY_MS;
+const PLANKTON_PELLET_SPAWN_FLIGHT_MS = WATER_PELLET_SPAWN_FLIGHT_MS;
+const PLANKTON_PELLET_MAX_PER_SPAWNER_MIN = WATER_PELLET_MAX_PER_SPOT_MIN;
+const PLANKTON_PELLET_MAX_PER_SPAWNER_MAX = WATER_PELLET_MAX_PER_SPOT_MAX;
+const PLANKTON_PELLET_VIEW_MARGIN_PX = WATER_PELLET_VIEW_MARGIN_PX;
+const PLANKTON_PELLET_VIEW_REGEN_RETRY_MS = WATER_PELLET_VIEW_REGEN_RETRY_MS;
+const PLANKTON_PELLET_MIN_ARC_SEP_TILES = WATER_PELLET_MIN_ARC_SEP_TILES;
+const PLANKTON_PELLET_MIN_DIST_RETRY_MAX = WATER_PELLET_MIN_DIST_RETRY_MAX;
+const PLANKTON_PELLET_PLAYER_OBB_OVERLAP_GRID_N = WATER_PELLET_PLAYER_OBB_OVERLAP_GRID_N;
+const PLANKTON_PELLET_MIN_OVERLAP_FRAC_OF_PELLET = WATER_PELLET_MIN_OVERLAP_FRAC_OF_PELLET;
+/** Tile grid stroke: target thickness on screen (px); drawTileGridWorldLayer uses lineWidth = this / scale in world space. */
+const TILE_GRID_LINE_WIDTH_PX = 4;
+const TILE_GRID_COLOR = 'rgba(0,0,0,0.085)';
 /** Fallback if js/water-spots-baked.js does not run (internal px). */
 const INTERNAL_BAKED_WATER_SPOTS = JSON.parse(
   '[{"x":11538.445,"y":3960.504},{"x":19157.053,"y":3966.557},{"x":21921.092,"y":4049.104},{"x":10489.003,"y":5707.729},{"x":18084.571,"y":6348.245},{"x":20538.806,"y":5884.344},{"x":11777.515,"y":9418.126},{"x":12839.395,"y":9451.111},{"x":15932.049,"y":8822.652},{"x":10539.636,"y":10737.659},{"x":14402.948,"y":12030.214},{"x":19348.185,"y":11308.48},{"x":21978.231,"y":11056.507},{"x":7972.413,"y":14452.679},{"x":13337.637,"y":12962.528},{"x":17107.375,"y":14024.912},{"x":20884.152,"y":14496.892},{"x":8855.963,"y":15909.038},{"x":13514.997,"y":17167.676},{"x":16016.407,"y":16433.048},{"x":18687.846,"y":17121.217},{"x":9418.402,"y":17828.293},{"x":10336.516,"y":18005.484},{"x":17995.468,"y":17918.864},{"x":21586.837,"y":19379.204},{"x":8194.77,"y":20590.674},{"x":13615.724,"y":20776.086},{"x":16903.506,"y":20343.48},{"x":19002.404,"y":20468.005},{"x":20636.214,"y":21944.418},{"x":8124.138,"y":24344.565},{"x":15692.828,"y":23429.879},{"x":18267.976,"y":23060.777},{"x":20362.696,"y":23666.446},{"x":1146.59,"y":1153.551},{"x":6809.528,"y":760.556},{"x":12106.46,"y":386.522},{"x":16868.955,"y":295.366},{"x":21636.898,"y":851.782},{"x":23697.988,"y":763.196},{"x":25753.69,"y":1838.452},{"x":29656.123,"y":1753.551}]'
@@ -1530,6 +1551,10 @@ const HILL_CLUSTER_EXTRA_SEP_TILES = 6;
 const EMPTY_HILL_BUMPS = Object.freeze([]);
 const HILL_LAYOUT_CACHE_KEY = 'mope2017.hills.layout.v1';
 const HILL_LAYOUT_CACHE_VERSION = 1;
+
+const RESOURCE_SPAWNER_CACHE_KEY = 'mope2017.resourceSpawners.layout.v1';
+/** Bump when spawn rules or layout format change so cached spawners regenerate. */
+const RESOURCE_SPAWNER_CACHE_VERSION = 7;
 
 function getHillBumps(hill) {
   if (!hill) return [];
@@ -1610,10 +1635,110 @@ function trySaveHillsToCache(map, hills) {
   }
 }
 
+function deserializeResourceSpawnerFromCache(sp) {
+  if (!sp || typeof sp.cx !== 'number' || typeof sp.cy !== 'number' || typeof sp.mainRadiusPx !== 'number')
+    return null;
+  if (typeof sp.hx !== 'number' || typeof sp.vy !== 'number' || typeof sp.shearPx !== 'number') return null;
+  if (!Array.isArray(sp.radiiPx) || sp.radiiPx.length !== 4 || typeof sp.pulsePhase !== 'number') return null;
+  if (sp.radiiPx.some((x) => typeof x !== 'number')) return null;
+  return {
+    cx: sp.cx,
+    cy: sp.cy,
+    mainRadiusPx: sp.mainRadiusPx,
+    hx: sp.hx,
+    vy: sp.vy,
+    shearPx: sp.shearPx,
+    radiiPx: sp.radiiPx.slice(),
+    pulsePhase: sp.pulsePhase
+  };
+}
+
+/**
+ * Persists berry/plankton spawner layouts (localStorage). Only valid when hills match the cached hill layout
+ * (see generate(): load from cache only if hills came from cache; otherwise regenerate and overwrite).
+ */
+function tryLoadResourceSpawnersFromCache(map) {
+  try {
+    if (typeof localStorage === 'undefined') return null;
+    const raw = localStorage.getItem(RESOURCE_SPAWNER_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw);
+    if (!data || data.version !== RESOURCE_SPAWNER_CACHE_VERSION) return null;
+    if (data.mapW !== map.width || data.mapH !== map.height || data.tileSize !== map.tileSize) return null;
+    if (!Array.isArray(data.berries) || !Array.isArray(data.plankton) || !Array.isArray(data.chunkTiers)) return null;
+    const berries = [];
+    for (let i = 0; i < data.berries.length; i++) {
+      const d = deserializeResourceSpawnerFromCache(data.berries[i]);
+      if (!d) return null;
+      berries.push(d);
+    }
+    const plankton = [];
+    for (let i = 0; i < data.plankton.length; i++) {
+      const d = deserializeResourceSpawnerFromCache(data.plankton[i]);
+      if (!d) return null;
+      plankton.push(d);
+    }
+    if (data.chunkTiers.length !== map.worldChunks.length) return null;
+    const tierByKey = new Map();
+    for (let i = 0; i < data.chunkTiers.length; i++) {
+      const e = data.chunkTiers[i];
+      if (!e || typeof e.ci !== 'number' || typeof e.cj !== 'number' || typeof e.t !== 'number') return null;
+      tierByKey.set(`${e.ci},${e.cj}`, e.t);
+    }
+    for (const ch of map.worldChunks) {
+      const t = tierByKey.get(`${ch.ci},${ch.cj}`);
+      if (t == null) return null;
+      ch.resourceSpawnerTier = t;
+    }
+    return { berries, plankton };
+  } catch (_e) {
+    return null;
+  }
+}
+
+function trySaveResourceSpawnersToCache(map, berries, plankton) {
+  try {
+    if (typeof localStorage === 'undefined') return;
+    const chunkTiers = map.worldChunks.map((ch) => ({ ci: ch.ci, cj: ch.cj, t: ch.resourceSpawnerTier }));
+    const payload = {
+      version: RESOURCE_SPAWNER_CACHE_VERSION,
+      mapW: map.width,
+      mapH: map.height,
+      tileSize: map.tileSize,
+      berries,
+      plankton,
+      chunkTiers
+    };
+    localStorage.setItem(RESOURCE_SPAWNER_CACHE_KEY, JSON.stringify(payload));
+  } catch (_e) {
+    // Ignore storage failures (private mode/quota).
+  }
+}
+
 function syncHillBumpCompat(hill) {
   const bumps = getHillBumps(hill);
   if (bumps.length) hill.bump = bumps[0];
   else delete hill.bump;
+}
+
+function applyHillRockDiameterBoost(map) {
+  const ts = map.tileSize;
+  const dt = HILL_ROCK_DIAMETER_BOOST_TILES;
+  const bumpRadiusAdd = (dt * ts) / 2;
+  const hills = map.hills;
+  if (!hills || !hills.length) return;
+  for (let hi = 0; hi < hills.length; hi++) {
+    const hill = hills[hi];
+    if (typeof hill.diameterTiles === 'number') {
+      hill.diameterTiles += dt;
+      hill.radius = (hill.diameterTiles * ts) / 2;
+    }
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      bumps[bi].radius += bumpRadiusAdd;
+    }
+    syncHillBumpCompat(hill);
+  }
 }
 
 function hillMainFillColorByBiome(hb, hill) {
@@ -1650,6 +1775,53 @@ function drawHillBody(ctx, hb, isRock, cx, cy, radiusPx, camX, camY, scale, scre
   ctx.arc(sx, sy, sr, 0, Math.PI * 2);
   ctx.fillStyle = isRock ? HILL_ROCK_COLOR : hillMainFillColorByBiome(hb, { isRock: false });
   ctx.fill();
+}
+
+/**
+ * Full tile grid as one path in world space (same projection as drawHillBody: world units → screen via transform).
+ * lineWidth in world units = TILE_GRID_LINE_WIDTH_PX / scale → constant screen thickness in px.
+ */
+function drawTileGridWorldLayer(
+  ctx,
+  camX,
+  camY,
+  scale,
+  screenW,
+  screenH,
+  ts,
+  gridL,
+  gridR,
+  gridT,
+  gridB,
+  gridTx0,
+  gridTx1,
+  gridTy0,
+  gridTy1
+) {
+  ctx.save();
+  ctx.translate(screenW / 2, screenH / 2);
+  ctx.scale(scale, scale);
+  ctx.translate(-camX, -camY);
+  ctx.beginPath();
+  ctx.rect(gridL, gridT, gridR - gridL, gridB - gridT);
+  ctx.clip();
+  ctx.beginPath();
+  for (let tx = gridTx0; tx <= gridTx1; tx++) {
+    const x = tx * ts;
+    ctx.moveTo(x, gridT);
+    ctx.lineTo(x, gridB);
+  }
+  for (let ty = gridTy0; ty <= gridTy1; ty++) {
+    const y = ty * ts;
+    ctx.moveTo(gridL, y);
+    ctx.lineTo(gridR, y);
+  }
+  ctx.strokeStyle = TILE_GRID_COLOR;
+  ctx.lineWidth = TILE_GRID_LINE_WIDTH_PX / scale;
+  ctx.lineCap = 'butt';
+  ctx.lineJoin = 'miter';
+  ctx.stroke();
+  ctx.restore();
 }
 
 function oceanAdjacency01(map, cx, cy, r, ang) {
@@ -2747,8 +2919,76 @@ const BUSH_PULSE_PHASE_BY_CORNER = [0, Math.PI, Math.PI, 0];
 const BUSH_PULSE_DIAMETER_EXTRA = 0.1;
 /** #44ce57 @ 92% opacity */
 const BUSH_FILL_RGBA = 'rgba(68, 206, 87, 0.92)';
-/** TEMPORARY: minimap bush markers (remove when no longer needed). */
-const BUSH_MINIMAP_DOT_COLOR = '#ffff00';
+
+/** Land berry / ocean plankton spawner: main disk + four bush-layout satellites (slower pulse than bushes). */
+const RESOURCE_SPAWNER_MAIN_DIAMETER_TILES = 2.5;
+const RESOURCE_SPAWNER_SATELLITE_D0_MIN_TILES = 0.86;
+const RESOURCE_SPAWNER_SATELLITE_D0_MAX_TILES = 0.98;
+const RESOURCE_SPAWNER_SATELLITE_STEP_TILES = 0.17;
+/** Extra multiplier on parallelogram hx/vy so smaller satellites still sit farther from the main disk. */
+const RESOURCE_SPAWNER_SATELLITE_ARM_SPREAD_MULT = 1.22;
+const RESOURCE_SPAWNER_CLUSTER_TIGHTNESS = 0.82;
+const RESOURCE_SPAWNER_SHEAR_MIN_FRAC = 0.065;
+const RESOURCE_SPAWNER_SHEAR_MAX_FRAC = 0.135;
+/**
+ * Per-tier spawn attempt probabilities (tier 1 / 2 / 3 → 40%, 50%, 65%).
+ * Each chunk picks its tier index uniformly at random among all tiers.
+ */
+const RESOURCE_SPAWNER_CHUNK_TIER_SPAWN_CHANCES = [0.4, 0.5, 0.65];
+/** Number of spawner tiers (1–3); tier roll is uniform among these indices. */
+const RESOURCE_SPAWNER_CHUNK_TIER_COUNT = RESOURCE_SPAWNER_CHUNK_TIER_SPAWN_CHANCES.length;
+/** Seeded RNG base for per-chunk spawner tier (minimap must match). */
+const RESOURCE_SPAWNER_CHUNK_GEN_SEED = 99113;
+
+/**
+ * Chunk (ci,cj) → LCG seed. Linear seeds (ci*A+cj*B) stripe on the minimap when bucketing to 3 tiers.
+ */
+function resourceSpawnerChunkRngSeed(ci, cj) {
+  let x = RESOURCE_SPAWNER_CHUNK_GEN_SEED >>> 0;
+  x ^= Math.imul(ci >>> 0, 0x1b873593) >>> 0;
+  x ^= Math.imul(cj >>> 0, 0xb5297c4d) >>> 0;
+  x = (x ^ (x >>> 16)) >>> 0;
+  x = Math.imul(x, 0x85ebca6b) >>> 0;
+  x = (x ^ (x >>> 13)) >>> 0;
+  return (x % 233279) + 1;
+}
+
+/** Spawner pulse slower than lava pops (`time*5.5`×`sin*0.9` → 4.95); same sin scale & diameter extra. */
+const RESOURCE_SPAWNER_PULSE_TSPOTS = 3.95;
+const RESOURCE_SPAWNER_PULSE_SIN_SCALE = 0.9;
+const RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA = 0.14;
+const BERRY_SPAWNER_FILL = '#cf635a';
+const PLANKTON_SPAWNER_FILL = '#c6711f';
+const BERRY_SPAWNER_MINIMAP_DOT_COLOR = '#ca6179';
+const PLANKTON_SPAWNER_MINIMAP_DOT_COLOR = '#d99345';
+/** Minimap marker radius (canvas px) for berry/plankton spawner centers. */
+const RESOURCE_SPAWNER_MINIMAP_DOT_RADIUS = 3;
+const BERRY_SPAWNER_SATELLITE_RGBA = 'rgba(207, 99, 90, 0.97)';
+const PLANKTON_SPAWNER_SATELLITE_RGBA = 'rgba(198, 113, 31, 0.97)';
+/** Largest satellite & every inner disk except the screen top-left one (that corner uses per-size rules below). */
+const RESOURCE_SPAWNER_SAT_DIST_BIGGEST_FRAC = 0.65;
+/** Top-left corner only: middle-sized satellite radial fraction when not using smallest protrusion. */
+const RESOURCE_SPAWNER_SAT_DIST_MIDDLE_FRAC = 0.795;
+/**
+ * Smallest satellite: outer edge passes main rim by max(this px, frac × rSat). Larger = farther from main center.
+ */
+const RESOURCE_SPAWNER_SAT_SMALLEST_OUTSIDE_MIN_PX = 1.2;
+const RESOURCE_SPAWNER_SAT_SMALLEST_OUTSIDE_RSAT_FRAC = 0.068;
+/** Draw-only: smallest satellite rendered larger; layout/center math still uses base radiiPx. */
+const RESOURCE_SPAWNER_SMALLEST_SATELLITE_DRAW_RADIUS_MULT = 1.26;
+/** Draw-only: satellite in screen top-right (world +x, −y) uses this × largest satellite radius. */
+const RESOURCE_SPAWNER_SAT_TOP_RIGHT_RADIUS_FRAC_OF_BIGGEST = 0.94;
+/** Berry: prefer random land/arctic tile centers so coastal/mixed chunks are not starved (still uniform-ish). */
+const RESOURCE_SPAWNER_BERRY_TILE_ANCHOR_BIAS = 0.72;
+/** Land-base berry spawners: exclude the southernmost tile rows (internal ty; 0 = top). */
+const RESOURCE_SPAWNER_BERRY_LAND_EXCLUDE_BOTTOM_TILE_ROWS = 12;
+const RESOURCE_SPAWNER_BERRY_PLACE_ATTEMPTS = 220;
+const RESOURCE_SPAWNER_PLANKTON_PLACE_ATTEMPTS = 120;
+/** Min gap between spawner disks (main + satellites) and hill/rock disks; nudging pushes until this holds. */
+const RESOURCE_SPAWNER_HILL_CLEARANCE_PX = 6;
+const RESOURCE_SPAWNER_HILL_NUDGE_MAX_STEPS = 64;
+/** Nudge step length as a fraction of tile size per iteration. */
+const RESOURCE_SPAWNER_HILL_NUDGE_STEP_TILE_FRAC = 0.45;
 
 /** Corners TL, TR, BL, BR — parallelogram (shearPx) so TL–BR and TR–BL lengths differ slightly. */
 function bushCornerCentersFromCluster(cx, cy, hx, vy, shearPx) {
@@ -2772,6 +3012,123 @@ function bushRotateWorld90CCW(cx, cy, x, y) {
   const dx = x - cx;
   const dy = y - cy;
   return { x: cx + dy, y: cy - dx };
+}
+
+/** 90° CW around (cx,cy) in world px (y-down). */
+function rotateWorld90CW(cx, cy, x, y) {
+  const dx = x - cx;
+  const dy = y - cy;
+  return { x: cx - dy, y: cy + dx };
+}
+
+function resourceSpawnerLargestSatelliteIndex(sp) {
+  let bi = 0;
+  for (let j = 1; j < 4; j++) {
+    if (sp.radiiPx[j] > sp.radiiPx[bi]) bi = j;
+  }
+  return bi;
+}
+
+function resourceSpawnerSmallestSatelliteIndex(sp) {
+  let si = 0;
+  for (let j = 1; j < 4; j++) {
+    if (sp.radiiPx[j] < sp.radiiPx[si]) si = j;
+  }
+  return si;
+}
+
+/** Index whose center lies most toward screen top-right (+world x, −world y). */
+function resourceSpawnerTopRightSatelliteIndex(sp) {
+  let best = 0;
+  let bestScore = -Infinity;
+  for (let i = 0; i < 4; i++) {
+    const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+    const vx = c.x - sp.cx;
+    const vy = c.y - sp.cy;
+    const score = vx - vy;
+    if (score > bestScore) {
+      bestScore = score;
+      best = i;
+    }
+  }
+  return best;
+}
+
+/** Index most toward screen top-left (−world x, −world y); uses bush directions only (no radial placement). */
+function resourceSpawnerTopLeftSatelliteIndex(sp) {
+  let best = 0;
+  let bestSum = Infinity;
+  for (let i = 0; i < 4; i++) {
+    const corners = bushCornerCentersFromCluster(sp.cx, sp.cy, sp.hx, sp.vy, sp.shearPx);
+    const cr = bushRotateWorld90CCW(sp.cx, sp.cy, corners[i].x, corners[i].y);
+    const p = rotateWorld90CW(sp.cx, sp.cy, cr.x, cr.y);
+    const vx = p.x - sp.cx;
+    const vy = p.y - sp.cy;
+    const len = Math.hypot(vx, vy);
+    if (len < 1e-3) continue;
+    const s = vx / len + vy / len;
+    if (s < bestSum) {
+      bestSum = s;
+      best = i;
+    }
+  }
+  return best;
+}
+
+/** Effective draw/cull radius in px (base radiiPx + draw-only tweaks). */
+function resourceSpawnerSatelliteDrawBaseRadiusPx(sp, ci) {
+  const bi = resourceSpawnerLargestSatelliteIndex(sp);
+  const si = resourceSpawnerSmallestSatelliteIndex(sp);
+  const tri = resourceSpawnerTopRightSatelliteIndex(sp);
+  if (ci === bi) return sp.radiiPx[ci];
+  if (ci === tri) {
+    return sp.radiiPx[bi] * RESOURCE_SPAWNER_SAT_TOP_RIGHT_RADIUS_FRAC_OF_BIGGEST;
+  }
+  if (ci === si) {
+    return sp.radiiPx[ci] * RESOURCE_SPAWNER_SMALLEST_SATELLITE_DRAW_RADIUS_MULT;
+  }
+  return sp.radiiPx[ci];
+}
+
+/**
+ * Inner satellite centers: direction from bush parallelogram + CCW + 90° CW about cluster center.
+ * All satellites except the screen top-left one sit at BIGGEST_FRAC × mainR; top-left keeps smallest protrusion / middle / biggest rules.
+ */
+function resourceSpawnerSatelliteCenterWorld(sp, i) {
+  const corners = bushCornerCentersFromCluster(sp.cx, sp.cy, sp.hx, sp.vy, sp.shearPx);
+  const cr = bushRotateWorld90CCW(sp.cx, sp.cy, corners[i].x, corners[i].y);
+  const p = rotateWorld90CW(sp.cx, sp.cy, cr.x, cr.y);
+  const dx = p.x - sp.cx;
+  const dy = p.y - sp.cy;
+  const len = Math.hypot(dx, dy);
+  const mainR = sp.mainRadiusPx;
+  const rSat = sp.radiiPx[i];
+  const biggestIdx = resourceSpawnerLargestSatelliteIndex(sp);
+  const smallestIdx = resourceSpawnerSmallestSatelliteIndex(sp);
+  const topLeftIdx = resourceSpawnerTopLeftSatelliteIndex(sp);
+  let dist;
+  if (i !== topLeftIdx) {
+    dist = mainR * RESOURCE_SPAWNER_SAT_DIST_BIGGEST_FRAC;
+  } else if (smallestIdx === biggestIdx) {
+    dist = mainR * RESOURCE_SPAWNER_SAT_DIST_MIDDLE_FRAC;
+  } else if (i === smallestIdx) {
+    const out = Math.max(
+      RESOURCE_SPAWNER_SAT_SMALLEST_OUTSIDE_MIN_PX,
+      RESOURCE_SPAWNER_SAT_SMALLEST_OUTSIDE_RSAT_FRAC * rSat
+    );
+    dist = mainR - rSat + out;
+  } else if (i === biggestIdx) {
+    dist = mainR * RESOURCE_SPAWNER_SAT_DIST_BIGGEST_FRAC;
+  } else {
+    dist = mainR * RESOURCE_SPAWNER_SAT_DIST_MIDDLE_FRAC;
+  }
+  if (len < 1e-3) {
+    const a = -Math.PI / 4 + (i * Math.PI) / 2;
+    return { x: sp.cx + Math.cos(a) * dist, y: sp.cy + Math.sin(a) * dist };
+  }
+  const ux = dx / len;
+  const uy = dy / len;
+  return { x: sp.cx + ux * dist, y: sp.cy + uy * dist };
 }
 
 /** True if the entire bush footprint lies inside one hill main or bump disk (grass or rock). */
@@ -2898,6 +3255,484 @@ function generateChunkBushes(map) {
   return out;
 }
 
+function pointInAnyBeachExcludeRect(x, y) {
+  for (const b of iceExcludeBeachRectsInternal()) {
+    const bx = b[0];
+    const by = b[1];
+    const bw = b[2];
+    const bh = b[3];
+    if (x >= bx && x < bx + bw && y >= by && y < by + bh) return true;
+  }
+  return false;
+}
+
+/**
+ * Arctic transition strip (same geometry as beach / ice exclusion): last row of Arctic, first row
+ * south of Arctic (land in land columns, ocean in left/right ocean columns).
+ */
+function pointInArcticBorderForResourceSpawner(map, x, y) {
+  const ts = map.tileSize;
+  const tx = Math.floor(x / ts);
+  const ty = Math.floor(y / ts);
+  const ar = MAP_CONFIG.arcticRows;
+  const base = map.getBaseBiome(x, y);
+  if (base === BIOMES.ARCTIC) {
+    return ty === ar - 1;
+  }
+  if (base === BIOMES.LAND) {
+    return ty === ar;
+  }
+  if (base === BIOMES.OCEAN) {
+    return ty === ar && (tx < MAP_CONFIG.oceanLeftEnd || tx >= MAP_CONFIG.oceanRightStart);
+  }
+  return false;
+}
+
+function resourceSpawnerOnBeachOrArcticBorder(map, x, y) {
+  if (pointInAnyBeachExcludeRect(x, y)) return true;
+  return pointInArcticBorderForResourceSpawner(map, x, y);
+}
+
+function resourceSpawnerCoverageRadiusPx(sp) {
+  let m = sp.mainRadiusPx;
+  for (let i = 0; i < 4; i++) {
+    const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+    const r = resourceSpawnerSatelliteDrawBaseRadiusPx(sp, i);
+    const d = Math.hypot(c.x - sp.cx, c.y - sp.cy) + r;
+    if (d > m) m = d;
+  }
+  return m;
+}
+
+function resourceSpawnerSamplePoints(sp) {
+  const pts = [];
+  const mainR = sp.mainRadiusPx;
+  pts.push({ x: sp.cx, y: sp.cy });
+  for (let k = 0; k < 8; k++) {
+    const a = (k / 8) * Math.PI * 2;
+    pts.push({ x: sp.cx + Math.cos(a) * mainR * 0.92, y: sp.cy + Math.sin(a) * mainR * 0.92 });
+  }
+  for (let i = 0; i < 4; i++) {
+    const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+    const r = sp.radiiPx[i];
+    pts.push({ x: c.x, y: c.y });
+    for (let k = 0; k < 4; k++) {
+      const a = (k / 4) * Math.PI * 2;
+      pts.push({ x: c.x + Math.cos(a) * r * 0.9, y: c.y + Math.sin(a) * r * 0.9 });
+    }
+  }
+  return pts;
+}
+
+function buildResourceSpawnerLayout(rng, ts, cx, cy) {
+  const mainRadiusPx = (RESOURCE_SPAWNER_MAIN_DIAMETER_TILES / 2) * ts;
+  const d0 =
+    RESOURCE_SPAWNER_SATELLITE_D0_MIN_TILES +
+    rng() * (RESOURCE_SPAWNER_SATELLITE_D0_MAX_TILES - RESOURCE_SPAWNER_SATELLITE_D0_MIN_TILES);
+  const diamTiles = [0, 1, 2, 3].map((k) => d0 + k * RESOURCE_SPAWNER_SATELLITE_STEP_TILES);
+  const radiiPx = diamTiles.map((dt) => (dt * ts) / 2);
+  const R0 = radiiPx[0];
+  const R1 = radiiPx[1];
+  const R2 = radiiPx[2];
+  const hx =
+    (R0 + R1) * RESOURCE_SPAWNER_CLUSTER_TIGHTNESS * RESOURCE_SPAWNER_SATELLITE_ARM_SPREAD_MULT;
+  const vy =
+    (R0 + R2) * RESOURCE_SPAWNER_CLUSTER_TIGHTNESS * RESOURCE_SPAWNER_SATELLITE_ARM_SPREAD_MULT;
+  const shearFrac =
+    RESOURCE_SPAWNER_SHEAR_MIN_FRAC +
+    rng() * (RESOURCE_SPAWNER_SHEAR_MAX_FRAC - RESOURCE_SPAWNER_SHEAR_MIN_FRAC);
+  const shearPx = (rng() < 0.5 ? -1 : 1) * shearFrac * hx;
+  return {
+    cx,
+    cy,
+    mainRadiusPx,
+    hx,
+    vy,
+    shearPx,
+    radiiPx,
+    pulsePhase: rng() * Math.PI * 2
+  };
+}
+
+function resourceSpawnerFullyCoveredByHillOrRockDisk(map, sp) {
+  const radii = sp.radiiPx;
+  const mainR = sp.mainRadiusPx;
+  for (const hill of map.hills) {
+    const hb = hill.biome;
+    if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+    const pieces = [{ x: hill.x, y: hill.y, r: hill.radius }];
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      const b = bumps[bi];
+      pieces.push({ x: b.x, y: b.y, r: b.radius });
+    }
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      let maxD = Math.hypot(sp.cx - p.x, sp.cy - p.y) + mainR;
+      for (let i = 0; i < 4; i++) {
+        const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+        const d = Math.hypot(c.x - p.x, c.y - p.y) + radii[i];
+        if (d > maxD) maxD = d;
+      }
+      if (maxD <= p.r + 0.75) return true;
+    }
+  }
+  return false;
+}
+
+function resourceSpawnerDisksOverlapHillPiece(x1, y1, r1, px, py, pr, gapPx) {
+  const g = gapPx != null ? gapPx : RESOURCE_SPAWNER_HILL_CLEARANCE_PX;
+  const d = Math.hypot(x1 - px, y1 - py);
+  return d < r1 + pr + g - 1e-6;
+}
+
+/** True if the main disk or any satellite disk intersects a grass/rock hill body (with clearance). */
+function resourceSpawnerOverlapsHillOrRock(map, sp, gapPx) {
+  const g = gapPx != null ? gapPx : RESOURCE_SPAWNER_HILL_CLEARANCE_PX;
+  const mainR = sp.mainRadiusPx;
+  const radii = sp.radiiPx;
+  for (const hill of map.hills) {
+    const hb = hill.biome;
+    if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+    const pieces = [{ x: hill.x, y: hill.y, r: hill.radius }];
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      const b = bumps[bi];
+      pieces.push({ x: b.x, y: b.y, r: b.radius });
+    }
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      if (resourceSpawnerDisksOverlapHillPiece(sp.cx, sp.cy, mainR, p.x, p.y, p.r, g)) return true;
+      for (let i = 0; i < 4; i++) {
+        const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+        if (resourceSpawnerDisksOverlapHillPiece(c.x, c.y, radii[i], p.x, p.y, p.r, g)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function hillRepulsionUnitForResourceSpawner(map, sp, gapPx) {
+  const g = gapPx != null ? gapPx : RESOURCE_SPAWNER_HILL_CLEARANCE_PX;
+  let sx = 0;
+  let sy = 0;
+  const mainR = sp.mainRadiusPx;
+  const radii = sp.radiiPx;
+  for (const hill of map.hills) {
+    const hb = hill.biome;
+    if (hb !== BIOMES.OCEAN && hb !== BIOMES.LAND && hb !== BIOMES.MUD && hb !== BIOMES.ARCTIC) continue;
+    const pieces = [{ x: hill.x, y: hill.y, r: hill.radius }];
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      const b = bumps[bi];
+      pieces.push({ x: b.x, y: b.y, r: b.radius });
+    }
+    for (let pi = 0; pi < pieces.length; pi++) {
+      const p = pieces[pi];
+      let hit = false;
+      if (resourceSpawnerDisksOverlapHillPiece(sp.cx, sp.cy, mainR, p.x, p.y, p.r, g)) hit = true;
+      else {
+        for (let i = 0; i < 4; i++) {
+          const c = resourceSpawnerSatelliteCenterWorld(sp, i);
+          if (resourceSpawnerDisksOverlapHillPiece(c.x, c.y, radii[i], p.x, p.y, p.r, g)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (!hit) continue;
+      const dx = sp.cx - p.x;
+      const dy = sp.cy - p.y;
+      const len = Math.hypot(dx, dy);
+      const inv = len > 1e-4 ? 1 / len : 1;
+      sx += dx * inv;
+      sy += dy * inv;
+    }
+  }
+  const slen = Math.hypot(sx, sy);
+  if (slen < 1e-6) return { dx: 0, dy: 0 };
+  return { dx: sx / slen, dy: sy / slen };
+}
+
+function resourceSpawnerFootprintPaddingPx(sp) {
+  return resourceSpawnerCoverageRadiusPx(sp) * (1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA) + 8;
+}
+
+/** True if (x,y) lies in map pixel bounds (half-open on max edge to match tile indexing). */
+function resourceSpawnerPointInsideMap(map, x, y) {
+  return x >= 0 && y >= 0 && x < map.width && y < map.height;
+}
+
+/** True if spawner cluster center is far enough from map edges that pulse + footprint is not clipped. */
+function resourceSpawnerCenterWithinMapBounds(map, sp) {
+  const pad = resourceSpawnerFootprintPaddingPx(sp);
+  return sp.cx >= pad && sp.cx <= map.width - pad && sp.cy >= pad && sp.cy <= map.height - pad;
+}
+
+function clampResourceSpawnerCenter(cx, cy, sp, chunkBounds, map) {
+  const pad = resourceSpawnerFootprintPaddingPx(sp);
+  const minX = Math.max(pad, chunkBounds.minX + pad);
+  const maxX = Math.min(map.width - pad, chunkBounds.maxX - pad);
+  const minY = Math.max(pad, chunkBounds.minY + pad);
+  const maxY = Math.min(map.height - pad, chunkBounds.maxY - pad);
+  if (minX > maxX || minY > maxY) {
+    const minXb = Math.max(pad, chunkBounds.minX);
+    const maxXb = Math.min(map.width - pad, chunkBounds.maxX);
+    const minYb = Math.max(pad, chunkBounds.minY);
+    const maxYb = Math.min(map.height - pad, chunkBounds.maxY);
+    if (minXb > maxXb || minYb > maxYb) {
+      return {
+        cx: Math.min(map.width - pad, Math.max(pad, cx)),
+        cy: Math.min(map.height - pad, Math.max(pad, cy))
+      };
+    }
+    return { cx: Math.min(maxXb, Math.max(minXb, cx)), cy: Math.min(maxYb, Math.max(minYb, cy)) };
+  }
+  return { cx: Math.min(maxX, Math.max(minX, cx)), cy: Math.min(maxY, Math.max(minY, cy)) };
+}
+
+/**
+ * Slide (cx,cy) away from overlapping hills until placementValid(sp) passes or steps exhausted.
+ */
+function nudgeResourceSpawnerFromHills(map, sp, chunkBounds, rng, placementValid) {
+  const ts = map.tileSize;
+  const step = RESOURCE_SPAWNER_HILL_NUDGE_STEP_TILE_FRAC * ts;
+  const gap = RESOURCE_SPAWNER_HILL_CLEARANCE_PX;
+  for (let iter = 0; iter < RESOURCE_SPAWNER_HILL_NUDGE_MAX_STEPS; iter++) {
+    if (placementValid(sp) && !resourceSpawnerOverlapsHillOrRock(map, sp, gap)) return true;
+    let { dx, dy } = hillRepulsionUnitForResourceSpawner(map, sp, gap);
+    if (dx === 0 && dy === 0 && iter % 12 === 11) {
+      const a = rng() * Math.PI * 2;
+      dx = Math.cos(a);
+      dy = Math.sin(a);
+    }
+    let nx = sp.cx + dx * step;
+    let ny = sp.cy + dy * step;
+    let cl = clampResourceSpawnerCenter(nx, ny, sp, chunkBounds, map);
+    sp.cx = cl.cx;
+    sp.cy = cl.cy;
+  }
+  return placementValid(sp) && !resourceSpawnerOverlapsHillOrRock(map, sp, gap);
+}
+
+function berryResourceSpawnerTerrainFootprintOnlyValid(map, sp, allow) {
+  const pts = resourceSpawnerSamplePoints(sp);
+  for (let i = 0; i < pts.length; i++) {
+    if (!berryResourceSpawnerTerrainOk(map, pts[i].x, pts[i].y, allow)) return false;
+  }
+  return true;
+}
+
+function planktonResourceSpawnerTerrainFootprintOnlyValid(map, sp) {
+  const covR = resourceSpawnerCoverageRadiusPx(sp) * (1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA);
+  if (oceanDiskOverlapsLakeTileOrInnerCircle(map, sp.cx, sp.cy, covR)) return false;
+  const pts = resourceSpawnerSamplePoints(sp);
+  for (let i = 0; i < pts.length; i++) {
+    if (!planktonResourceSpawnerTerrainOk(map, pts[i].x, pts[i].y)) return false;
+  }
+  return true;
+}
+
+/**
+ * Berry spawner footprint: each point must sit on an allowed base biome (land and/or arctic flags from chunk tile counts).
+ */
+function landBerrySpawnerTileRowAllowed(ty) {
+  return ty <= MAP_TILES_H - 1 - RESOURCE_SPAWNER_BERRY_LAND_EXCLUDE_BOTTOM_TILE_ROWS;
+}
+
+function berryResourceSpawnerTerrainOk(map, x, y, allow) {
+  if (!resourceSpawnerPointInsideMap(map, x, y)) return false;
+  if (resourceSpawnerOnBeachOrArcticBorder(map, x, y)) return false;
+  if (pointInVolcanoForHills(map, x, y)) return false;
+  if (map.mudPointInRiverWaterZone(x, y)) return false;
+  if (pointInTerrainFeatureForHillCoverage(map, x, y)) return false;
+  const b = map.getBiome(x, y);
+  if (b === BIOMES.LAKE || b === BIOMES.LAVA) return false;
+  const base = map.getBaseBiome(x, y);
+  if (!((allow.land && base === BIOMES.LAND) || (allow.arctic && base === BIOMES.ARCTIC))) return false;
+  if (base === BIOMES.LAND) {
+    const ty = Math.floor(y / map.tileSize);
+    if (!landBerrySpawnerTileRowAllowed(ty)) return false;
+  }
+  return true;
+}
+
+function berryResourceSpawnerPlacementValid(map, sp, allow) {
+  if (!resourceSpawnerCenterWithinMapBounds(map, sp)) return false;
+  const pts = resourceSpawnerSamplePoints(sp);
+  for (let i = 0; i < pts.length; i++) {
+    if (!berryResourceSpawnerTerrainOk(map, pts[i].x, pts[i].y, allow)) return false;
+  }
+  if (resourceSpawnerFullyCoveredByHillOrRockDisk(map, sp)) return false;
+  if (resourceSpawnerOverlapsHillOrRock(map, sp)) return false;
+  return true;
+}
+
+/** Uniform random point in chunk axis-aligned bounds (world px). */
+function randomPointInChunkUniform(rng, bounds) {
+  const { minX, maxX, minY, maxY } = bounds;
+  return {
+    cx: minX + rng() * (maxX - minX),
+    cy: minY + rng() * (maxY - minY)
+  };
+}
+
+/**
+ * Berry spawner seed position: usually a random land/arctic tile in the chunk (with jitter) so
+ * mixed/coastal chunks are not dominated by ocean area; otherwise uniform in the chunk rect.
+ */
+function randomBerrySpawnerInitialCenter(map, rng, ch, berryAllow, ts) {
+  if (
+    (berryAllow.land || berryAllow.arctic) &&
+    rng() < RESOURCE_SPAWNER_BERRY_TILE_ANCHOR_BIAS
+  ) {
+    const wTiles = ch.tx1 - ch.tx0 + 1;
+    const hTiles = ch.ty1 - ch.ty0 + 1;
+    const jitter = ts * 0.45;
+    for (let t = 0; t < 64; t++) {
+      const tx = ch.tx0 + Math.floor(rng() * wTiles);
+      const ty = ch.ty0 + Math.floor(rng() * hTiles);
+      const tb = map.getTileBiome(tx, ty);
+      let okTile =
+        (berryAllow.land && tb === BIOMES.LAND) || (berryAllow.arctic && tb === BIOMES.ARCTIC);
+      if (okTile && tb === BIOMES.LAND && !landBerrySpawnerTileRowAllowed(ty)) okTile = false;
+      if (!okTile) continue;
+      return {
+        cx: (tx + 0.5) * ts + (rng() - 0.5) * jitter,
+        cy: (ty + 0.5) * ts + (rng() - 0.5) * jitter
+      };
+    }
+  }
+  return randomPointInChunkUniform(rng, ch.bounds);
+}
+
+function planktonResourceSpawnerTerrainOk(map, x, y) {
+  if (!resourceSpawnerPointInsideMap(map, x, y)) return false;
+  if (map.getBaseBiome(x, y) !== BIOMES.OCEAN) return false;
+  if (resourceSpawnerOnBeachOrArcticBorder(map, x, y)) return false;
+  if (pointInVolcanoForHills(map, x, y)) return false;
+  if (map.mudPointInRiverWaterZone(x, y)) return false;
+  const b = map.getBiome(x, y);
+  if (b === BIOMES.LAKE || b === BIOMES.LAVA || b === BIOMES.MUD) return false;
+  return true;
+}
+
+function planktonResourceSpawnerPlacementValid(map, sp) {
+  if (!resourceSpawnerCenterWithinMapBounds(map, sp)) return false;
+  const covR = resourceSpawnerCoverageRadiusPx(sp) * (1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA);
+  if (oceanDiskOverlapsLakeTileOrInnerCircle(map, sp.cx, sp.cy, covR)) return false;
+  const pts = resourceSpawnerSamplePoints(sp);
+  for (let i = 0; i < pts.length; i++) {
+    if (!planktonResourceSpawnerTerrainOk(map, pts[i].x, pts[i].y)) return false;
+  }
+  if (resourceSpawnerFullyCoveredByHillOrRockDisk(map, sp)) return false;
+  if (resourceSpawnerOverlapsHillOrRock(map, sp)) return false;
+  return true;
+}
+
+function resourceSpawnerChunkShouldAttemptSpawn(rng, primaryChance) {
+  return rng() < primaryChance;
+}
+
+/**
+ * Tier index 0..2. One rng() draw; land-dominant chunks favor tiers 1–2, ocean-dominant slightly favor tier 3,
+ * arctic (and ties) stay ~uniform.
+ */
+function resourceSpawnerTierIdxForChunkBiome(rng, dominantBiome) {
+  const u = rng();
+  if (dominantBiome === 'ocean') {
+    if (u < 0.31) return 0;
+    if (u < 0.62) return 1;
+    return 2;
+  }
+  if (dominantBiome === 'land') {
+    if (u < 0.37) return 0;
+    if (u < 0.74) return 1;
+    return 2;
+  }
+  return Math.floor(u * RESOURCE_SPAWNER_CHUNK_TIER_COUNT);
+}
+
+/** Tier 1–3 for minimap labels; matches first draw from generateResourceSpawners RNG when tier not set. */
+function resourceSpawnerTierForChunkDisplay(ch) {
+  if (ch.resourceSpawnerTier != null) return ch.resourceSpawnerTier;
+  const r = seededRandom(resourceSpawnerChunkRngSeed(ch.ci, ch.cj));
+  return resourceSpawnerTierIdxForChunkBiome(r, ch.dominantBiome) + 1;
+}
+
+function generateResourceSpawners(map) {
+  const chunks = map.worldChunks.length ? map.worldChunks : buildWorldChunks(map);
+  const ts = map.tileSize;
+  const berries = [];
+  const plankton = [];
+  for (const ch of chunks) {
+    const rng = seededRandom(resourceSpawnerChunkRngSeed(ch.ci, ch.cj));
+    const tierIdx = resourceSpawnerTierIdxForChunkBiome(rng, ch.dominantBiome);
+    ch.resourceSpawnerTier = tierIdx + 1;
+
+    if (chunkFullyCoveredByVolcano(map, ch)) continue;
+    const landN = ch.landTileCount || 0;
+    const arcticN = ch.arcticTileCount || 0;
+    const oceanN = ch.oceanTileCount != null ? ch.oceanTileCount : 0;
+    const terrestrialN = landN + arcticN;
+    const allowBerry = terrestrialN > 0;
+    const allowPlankton = oceanN > 0;
+
+    const spawnerSpawnChance = RESOURCE_SPAWNER_CHUNK_TIER_SPAWN_CHANCES[tierIdx];
+
+    if (allowBerry) {
+      if (resourceSpawnerChunkShouldAttemptSpawn(rng, spawnerSpawnChance)) {
+        const berryAllow =
+          landN > 0 && arcticN > 0
+            ? { land: false, arctic: true }
+            : { land: landN > 0, arctic: arcticN > 0 };
+        let placed = false;
+        for (let attempt = 0; attempt < RESOURCE_SPAWNER_BERRY_PLACE_ATTEMPTS && !placed; attempt++) {
+          const { cx, cy } = randomBerrySpawnerInitialCenter(map, rng, ch, berryAllow, ts);
+          const sp = buildResourceSpawnerLayout(rng, ts, cx, cy);
+          const cl0 = clampResourceSpawnerCenter(sp.cx, sp.cy, sp, ch.bounds, map);
+          sp.cx = cl0.cx;
+          sp.cy = cl0.cy;
+          if (!berryResourceSpawnerTerrainFootprintOnlyValid(map, sp, berryAllow)) continue;
+          if (
+            !nudgeResourceSpawnerFromHills(map, sp, ch.bounds, rng, (s) =>
+              berryResourceSpawnerPlacementValid(map, s, berryAllow)
+            )
+          ) {
+            continue;
+          }
+          berries.push(sp);
+          placed = true;
+        }
+      }
+    }
+
+    if (allowPlankton) {
+      if (resourceSpawnerChunkShouldAttemptSpawn(rng, spawnerSpawnChance)) {
+        let placed = false;
+        for (let attempt = 0; attempt < RESOURCE_SPAWNER_PLANKTON_PLACE_ATTEMPTS && !placed; attempt++) {
+          const { cx, cy } = randomPointInChunkUniform(rng, ch.bounds);
+          const sp = buildResourceSpawnerLayout(rng, ts, cx, cy);
+          const cl0 = clampResourceSpawnerCenter(sp.cx, sp.cy, sp, ch.bounds, map);
+          sp.cx = cl0.cx;
+          sp.cy = cl0.cy;
+          if (!planktonResourceSpawnerTerrainFootprintOnlyValid(map, sp)) continue;
+          if (
+            !nudgeResourceSpawnerFromHills(map, sp, ch.bounds, rng, (s) =>
+              planktonResourceSpawnerPlacementValid(map, s)
+            )
+          ) {
+            continue;
+          }
+          plankton.push(sp);
+          placed = true;
+        }
+      }
+    }
+  }
+  return { berries, plankton };
+}
+
 function generateChunkHills(map) {
   const chunks = buildWorldChunks(map);
   map.worldChunks = chunks;
@@ -2985,6 +3820,16 @@ function getWaterPelletWorldRadiusPx(tileSize, timeSec, pel) {
   return minR + (maxR - minR) * pulse;
 }
 
+/** Same pulse law as water pellets (min/max diameters stored on `pel`). */
+function getPlanktonWorldRadiusPx(tileSize, timeSec, pel) {
+  return getWaterPelletWorldRadiusPx(tileSize, timeSec, pel);
+}
+
+function assignPlanktonPelletPulseParams(pel) {
+  assignWaterPelletPulseParams(pel);
+  if (pel.pulseMaxDiamTiles > 0.75) pel.pulseMaxDiamTiles = 0.75;
+}
+
 /**
  * World rect (internal px) expanded from camera; used to limit spawn/regen to on-screen spots.
  */
@@ -3005,6 +3850,10 @@ function waterSpotCenterInViewBounds(ws, vb) {
   return (
     ws.x >= vb.left && ws.x <= vb.right && ws.y >= vb.top && ws.y <= vb.bottom
   );
+}
+
+function planktonSpawnerCenterInViewBounds(sp, vb) {
+  return sp && sp.cx >= vb.left && sp.cx <= vb.right && sp.cy >= vb.top && sp.cy <= vb.bottom;
 }
 
 /**
@@ -3079,10 +3928,91 @@ function createWaterPelletObject(map, spotIndex, nowMs) {
   return pel;
 }
 
+/**
+ * Ring around plankton spawner cluster (uses coverage radius like pond radius + layout tangent).
+ */
+function pickPlanktonRingTarget(map, sp, spawnerIndex, existingPellets) {
+  const ts = map.tileSize;
+  const R = resourceSpawnerCoverageRadiusPx(sp);
+  const rLayout = (PLANKTON_PELLET_LAYOUT_DIAM_TILES / 2) * ts;
+  const baseRing = R + rLayout - PLANKTON_PELLET_RING_INSET_PX;
+  const minSepPx = PLANKTON_PELLET_MIN_ARC_SEP_TILES * ts;
+  const cx = sp.cx;
+  const cy = sp.cy;
+  function tooCloseCandidate(c) {
+    const tx = c.targetX;
+    const ty = c.targetY;
+    const ang = c.angle;
+    const rd = c.ringDist;
+    for (let i = 0; i < existingPellets.length; i++) {
+      const p = existingPellets[i];
+      if (!p.active || !p.landed) continue;
+      if (p.spawnerIndex === spawnerIndex) {
+        const a = Math.atan2(p.targetY - cy, p.targetX - cx);
+        let d = Math.abs(ang - a);
+        if (d > Math.PI) d = Math.PI * 2 - d;
+        if (d * rd < minSepPx) return true;
+      } else if (Math.hypot(tx - p.targetX, ty - p.targetY) < minSepPx) {
+        return true;
+      }
+    }
+    return false;
+  }
+  function generateOnce() {
+    const angle = Math.random() * Math.PI * 2;
+    const radialExtra = Math.random() * PLANKTON_PELLET_RADIAL_JITTER_MAX_PX;
+    const ringDist = baseRing + radialExtra;
+    const targetX = cx + Math.cos(angle) * ringDist;
+    const targetY = cy + Math.sin(angle) * ringDist;
+    return { targetX, targetY, angle, ringDist };
+  }
+  let last = null;
+  for (let attempt = 0; attempt < PLANKTON_PELLET_MIN_DIST_RETRY_MAX; attempt++) {
+    const c = generateOnce();
+    if (!tooCloseCandidate(c)) {
+      return { targetX: c.targetX, targetY: c.targetY };
+    }
+    last = c;
+  }
+  if (last != null) {
+    return { targetX: last.targetX, targetY: last.targetY };
+  }
+  const g = generateOnce();
+  return { targetX: g.targetX, targetY: g.targetY };
+}
+
+function createPlanktonPelletObject(map, spawnerIndex, nowMs) {
+  const sp = map.planktonSpawners[spawnerIndex];
+  const pos = pickPlanktonRingTarget(map, sp, spawnerIndex, map.planktonSpawnerPellets);
+  const pel = {
+    spawnerIndex,
+    targetX: pos.targetX,
+    targetY: pos.targetY,
+    fromX: sp.cx,
+    fromY: sp.cy,
+    x: sp.cx,
+    y: sp.cy,
+    spawnStartMs: nowMs,
+    landed: false,
+    active: true,
+    drawAngleRad: Math.random() * Math.PI * 2
+  };
+  assignPlanktonPelletPulseParams(pel);
+  return pel;
+}
+
 function countPelletsForSpot(pellets, spotIndex) {
   let n = 0;
   for (let i = 0; i < pellets.length; i++) {
     if (pellets[i].spotIndex === spotIndex) n++;
+  }
+  return n;
+}
+
+function countPlanktonForSpawner(pellets, spawnerIndex) {
+  let n = 0;
+  for (let i = 0; i < pellets.length; i++) {
+    if (pellets[i].spawnerIndex === spawnerIndex) n++;
   }
   return n;
 }
@@ -3380,6 +4310,34 @@ function getBakedOceanInnerCircles(ts, landLeft, landRight, arcticBottom, mapHei
   return circles;
 }
 
+/**
+ * Fraction of pellet disk area overlapping the player sprite OBB (pivot-centered, halfW×halfH, rotated by angle).
+ * Estimated by uniform-ish grid on unit disk; points in square [-1,1]² filtered to u²+v²≤1.
+ */
+function waterPelletOverlapFracWithPlayerObb(pelX, pelY, r, pivotX, pivotY, angle, halfW, halfH, gridN) {
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  let inDisk = 0;
+  let inBoth = 0;
+  for (let ia = 0; ia < gridN; ia++) {
+    for (let ib = 0; ib < gridN; ib++) {
+      const u = ((ia + 0.5) / gridN) * 2 - 1;
+      const v = ((ib + 0.5) / gridN) * 2 - 1;
+      if (u * u + v * v > 1) continue;
+      inDisk++;
+      const wx = pelX + u * r;
+      const wy = pelY + v * r;
+      const dx = wx - pivotX;
+      const dy = wy - pivotY;
+      const lx = cos * dx + sin * dy;
+      const ly = -sin * dx + cos * dy;
+      if (Math.abs(lx) <= halfW && Math.abs(ly) <= halfH) inBoth++;
+    }
+  }
+  if (inDisk === 0) return 0;
+  return inBoth / inDisk;
+}
+
 class GameMap {
   constructor(width, height) {
     this.width = width;
@@ -3403,11 +4361,20 @@ class GameMap {
     /** FIFO: eaten pellets respawn one at a time, WATER_PELLET_REGEN_DELAY_MS apart. */
     this._waterPelletRegenQueue = [];
     this._waterPelletNextRegenMs = null;
+    this.planktonSpawnerPellets = [];
+    /** @type {number[]} max plankton per plankton spawner index */
+    this._planktonPelletSpawnerMax = [];
+    this._planktonPelletNextSpawnMs = null;
+    this._planktonPelletRegenQueue = [];
+    this._planktonPelletNextRegenMs = null;
     this.worldChunks = [];
     this.rocks = [];
     this.berryBushes = [];
     this.trees = [];
-    this.oceanPlanktonBushes = [];
+    /** Land/arctic berry spawners (single main disk + 4 satellites). */
+    this.berrySpawners = [];
+    /** Ocean plankton spawners (same shape; placement rules differ). */
+    this.planktonSpawners = [];
     this.oceanInnerCircles = [];
     this.islands = [];
     this.beachWidth = 60;
@@ -3535,13 +4502,16 @@ class GameMap {
     }
 
     this.mudPatches = generateMudPatches(this);
+    let hillsFromCache = false;
     const cachedHills = tryLoadHillsFromCache(this);
     if (cachedHills && cachedHills.length) {
       this.hills = cachedHills;
+      hillsFromCache = true;
     } else {
       this.hills = generateChunkHills(this);
       trySaveHillsToCache(this, this.hills);
     }
+    applyHillRockDiameterBoost(this);
     for (let hi = 0; hi < this.hills.length; hi++) {
       this.assignHillBiomeAtGeneration(this.hills[hi]);
     }
@@ -3558,6 +4528,28 @@ class GameMap {
     this._landRockContourGroups = buildLandRockContourGroups(this);
     this._buildHillSpatialIndex();
     this.berryBushes = generateChunkBushes(this);
+    if (hillsFromCache) {
+      const cachedSpawners = tryLoadResourceSpawnersFromCache(this);
+      if (cachedSpawners) {
+        this.berrySpawners = cachedSpawners.berries;
+        this.planktonSpawners = cachedSpawners.plankton;
+      } else {
+        const resourceSp = generateResourceSpawners(this);
+        this.berrySpawners = resourceSp.berries;
+        this.planktonSpawners = resourceSp.plankton;
+        trySaveResourceSpawnersToCache(this, this.berrySpawners, this.planktonSpawners);
+      }
+    } else {
+      const resourceSp = generateResourceSpawners(this);
+      this.berrySpawners = resourceSp.berries;
+      this.planktonSpawners = resourceSp.plankton;
+      trySaveResourceSpawnersToCache(this, this.berrySpawners, this.planktonSpawners);
+    }
+    this.planktonSpawnerPellets = [];
+    this.initPlanktonPelletSpawnState();
+    this.seedInitialPlanktonPellets();
+    this._planktonPelletRegenQueue = [];
+    this._planktonPelletNextRegenMs = null;
   }
 
   /**
@@ -3987,43 +4979,34 @@ class GameMap {
   }
 
   /**
-   * Keep the player from overlapping hills/rocks. Uses spriteMeta.collisionSamples (opaque pixels only) when
-   * provided; otherwise a coarse grid. Hill bodies are filled disks. Separation is applied smoothly over several passes.
+   * Keep the player from overlapping hills/rocks and resource spawner **main** disks (same as drawn solid
+   * circle + contour — not the semi-transparent satellite disks). Uses the same contour circle as draw.
    */
   resolvePlayerHillCollision(x, y, angle, spriteMeta) {
     const imgW = (spriteMeta && spriteMeta.imgW) || 352;
     const imgH = (spriteMeta && spriteMeta.imgH) || 491;
     const ts = this.tileSize;
-    const worldW = imgW * (ts / imgH);
-    const worldH = ts;
-    const halfW = worldW / 2;
-    const halfH = worldH / 2;
+    const cameraScale =
+      spriteMeta && typeof spriteMeta.cameraScale === 'number' && spriteMeta.cameraScale > 0
+        ? spriteMeta.cameraScale
+        : 1;
+    const CIRCLE_CENTER_X = 176;
+    const CIRCLE_CENTER_Y = 247;
+    const contourRadiusWorld = (imgW / 2) * (ts / imgH) + 5 / cameraScale;
+    const lxc = (CIRCLE_CENTER_X - imgW / 2) * (ts / imgH);
+    const lyc = (CIRCLE_CENTER_Y - imgH / 2) * (ts / imgH);
     const cos = Math.cos(angle);
     const sin = Math.sin(angle);
-    const GRID = 11;
     const eps = 0.2;
     const SMOOTH = 0.38;
     const MAX_PASSES = 18;
-
-    let samples = spriteMeta && Array.isArray(spriteMeta.collisionSamples) && spriteMeta.collisionSamples.length
-      ? spriteMeta.collisionSamples
-      : null;
-    if (!samples) {
-      samples = [];
-      for (let gx = 0; gx < GRID; gx++) {
-        for (let gy = 0; gy < GRID; gy++) {
-          samples.push({
-            lx: -halfW + ((gx + 0.5) / GRID) * worldW,
-            ly: -halfH + ((gy + 0.5) / GRID) * worldH
-          });
-        }
-      }
-    }
 
     let px = x;
     let py = y;
     const nearR = 900;
     for (let pass = 0; pass < MAX_PASSES; pass++) {
+      const cwx = px + cos * lxc - sin * lyc;
+      const cwy = py + sin * lxc + cos * lyc;
       const near = this._getHillsNearPoint(px, py, nearR);
       let totalDx = 0;
       let totalDy = 0;
@@ -4037,34 +5020,51 @@ class GameMap {
         }
         for (let bi = 0; bi < bodies.length; bi++) {
           const body = bodies[bi];
-          let bestPen = 0;
-          let bestDx = 0;
-          let bestDy = 0;
-          for (let si = 0; si < samples.length; si++) {
-            const { lx, ly } = samples[si];
-            const wx = px + cos * lx - sin * ly;
-            const wy = py + sin * lx + cos * ly;
-            const dx = wx - body.x;
-            const dy = wy - body.y;
-            const d = Math.hypot(dx, dy);
-            if (d >= body.r - 1e-9) continue;
-            const pen = body.r - d + eps;
-            if (pen > bestPen) {
-              bestPen = pen;
-              if (d < 1e-6) {
-                bestDx = pen;
-                bestDy = 0;
-              } else {
-                const inv = pen / d;
-                bestDx = dx * inv;
-                bestDy = dy * inv;
-              }
-            }
+          const dx = cwx - body.x;
+          const dy = cwy - body.y;
+          const d = Math.hypot(dx, dy);
+          const minSep = body.r + contourRadiusWorld + eps;
+          if (d >= minSep - 1e-9) continue;
+          const pen = minSep - d;
+          let bestDx;
+          let bestDy;
+          if (d < 1e-6) {
+            bestDx = pen;
+            bestDy = 0;
+          } else {
+            const inv = pen / d;
+            bestDx = dx * inv;
+            bestDy = dy * inv;
           }
-          if (bestPen > 0) {
-            totalDx += bestDx;
-            totalDy += bestDy;
+          totalDx += bestDx;
+          totalDy += bestDy;
+        }
+      }
+      const spawnerLists = [this.berrySpawners, this.planktonSpawners];
+      for (let li = 0; li < spawnerLists.length; li++) {
+        const list = spawnerLists[li];
+        if (!list || !list.length) continue;
+        for (let si = 0; si < list.length; si++) {
+          const sp = list[si];
+          const body = { x: sp.cx, y: sp.cy, r: sp.mainRadiusPx };
+          const dx = cwx - body.x;
+          const dy = cwy - body.y;
+          const d = Math.hypot(dx, dy);
+          const minSep = body.r + contourRadiusWorld + eps;
+          if (d >= minSep - 1e-9) continue;
+          const pen = minSep - d;
+          let bestDx;
+          let bestDy;
+          if (d < 1e-6) {
+            bestDx = pen;
+            bestDy = 0;
+          } else {
+            const inv = pen / d;
+            bestDx = dx * inv;
+            bestDy = dy * inv;
           }
+          totalDx += bestDx;
+          totalDy += bestDy;
         }
       }
       if (totalDx === 0 && totalDy === 0) break;
@@ -4108,6 +5108,45 @@ class GameMap {
           active: true
         };
         assignWaterPelletPulseParams(pel);
+        pellets.push(pel);
+      }
+    }
+  }
+
+  initPlanktonPelletSpawnState() {
+    const n = this.planktonSpawners.length;
+    this._planktonPelletSpawnerMax = new Array(n);
+    for (let i = 0; i < n; i++) {
+      this._planktonPelletSpawnerMax[i] =
+        PLANKTON_PELLET_MAX_PER_SPAWNER_MIN +
+        Math.floor(Math.random() * (PLANKTON_PELLET_MAX_PER_SPAWNER_MAX - PLANKTON_PELLET_MAX_PER_SPAWNER_MIN + 1));
+    }
+    this._planktonPelletNextSpawnMs = performance.now() + PLANKTON_PELLET_SPAWN_INTERVAL_MS;
+  }
+
+  seedInitialPlanktonPellets() {
+    const spawners = this.planktonSpawners;
+    const pellets = this.planktonSpawnerPellets;
+    for (let si = 0; si < spawners.length; si++) {
+      const cap = this._planktonPelletSpawnerMax[si];
+      if (cap === undefined || cap <= 0) continue;
+      const sp = spawners[si];
+      for (let k = 0; k < cap; k++) {
+        const pos = pickPlanktonRingTarget(this, sp, si, pellets);
+        const pel = {
+          spawnerIndex: si,
+          targetX: pos.targetX,
+          targetY: pos.targetY,
+          fromX: sp.cx,
+          fromY: sp.cy,
+          x: pos.targetX,
+          y: pos.targetY,
+          spawnStartMs: null,
+          landed: true,
+          active: true,
+          drawAngleRad: Math.random() * Math.PI * 2
+        };
+        assignPlanktonPelletPulseParams(pel);
         pellets.push(pel);
       }
     }
@@ -4202,7 +5241,8 @@ class GameMap {
   }
 
   /**
-   * Sprite opaque samples vs pellet circles (radius follows pulse). Awards FOOD_TYPES.water_pellet xp.
+   * Awards FOOD_TYPES.water_pellet xp when ≥ WATER_PELLET_MIN_OVERLAP_FRAC_OF_PELLET of the pellet disk
+   * overlaps the player sprite OBB (same halfW/halfH as rendering: imgW×imgH mapped to world with height ts).
    * @param {number} timeSec absolute time (s) for per-pellet pulse phase
    */
   consumeWaterSpotPelletsIfOverlapping(player, timeSec, spriteMeta, nowMs) {
@@ -4213,21 +5253,9 @@ class GameMap {
     const worldH = ts;
     const halfW = worldW / 2;
     const halfH = worldH / 2;
-    const grid = WATER_PELLET_PLAYER_SAMPLE_GRID;
-    const samples = [];
-    for (let gx = 0; gx < grid; gx++) {
-      for (let gy = 0; gy < grid; gy++) {
-        samples.push({
-          lx: -halfW + ((gx + 0.5) / grid) * worldW,
-          ly: -halfH + ((gy + 0.5) / grid) * worldH
-        });
-      }
-    }
     const px = player.x;
     const py = player.y;
     const angle = player.angle;
-    const cos = Math.cos(angle);
-    const sin = Math.sin(angle);
     const def = FOOD_TYPES.water_pellet;
     const xp = def ? def.xp : 5;
     const pellets = this.waterSpotPellets;
@@ -4235,6 +5263,8 @@ class GameMap {
     const bodyR = Math.hypot(halfW, halfH);
     const maxPelletR = (WATER_PELLET_LAYOUT_DIAM_TILES / 2) * ts;
     const maxReachSq = (bodyR + maxPelletR) * (bodyR + maxPelletR);
+    const gridN = WATER_PELLET_PLAYER_OBB_OVERLAP_GRID_N;
+    const minFrac = WATER_PELLET_MIN_OVERLAP_FRAC_OF_PELLET;
     for (let i = 0; i < pellets.length; i++) {
       const pel = pellets[i];
       if (!pel.active || !pel.landed) continue;
@@ -4242,20 +5272,18 @@ class GameMap {
       const dy = pel.y - py;
       if (dx * dx + dy * dy > maxReachSq) continue;
       const r = getWaterPelletWorldRadiusPx(ts, timeSec, pel);
-      const r2 = r * r;
-      let hit = false;
-      for (let si = 0; si < samples.length; si++) {
-        const { lx, ly } = samples[si];
-        const wx = px + cos * lx - sin * ly;
-        const wy = py + sin * lx + cos * ly;
-        const ox = wx - pel.x;
-        const oy = wy - pel.y;
-        if (ox * ox + oy * oy < r2) {
-          hit = true;
-          break;
-        }
-      }
-      if (hit) {
+      const overlapFrac = waterPelletOverlapFracWithPlayerObb(
+        pel.x,
+        pel.y,
+        r,
+        px,
+        py,
+        angle,
+        halfW,
+        halfH,
+        gridN
+      );
+      if (overlapFrac >= minFrac - 1e-6) {
         pel.active = false;
         const rq = this._waterPelletRegenQueue;
         const wasEmpty = rq.length === 0;
@@ -4269,7 +5297,194 @@ class GameMap {
     }
   }
 
-  draw(ctx, camera, time = 0, pelletTimeSec) {
+  updatePlanktonSpawnerPellets(nowMs, viewBounds) {
+    const pellets = this.planktonSpawnerPellets;
+    const flight = PLANKTON_PELLET_SPAWN_FLIGHT_MS;
+    const vb = viewBounds;
+    const spawners = this.planktonSpawners;
+    const spawnerVisible = (si) => {
+      if (vb == null) return true;
+      const sp = spawners[si];
+      return sp && planktonSpawnerCenterInViewBounds(sp, vb);
+    };
+    for (let i = 0; i < pellets.length; i++) {
+      const pel = pellets[i];
+      if (!pel.active) continue;
+      if (!pel.landed && pel.spawnStartMs != null) {
+        const t = Math.min(1, (nowMs - pel.spawnStartMs) / flight);
+        const e = 1 - Math.pow(1 - t, 3);
+        pel.x = pel.fromX + (pel.targetX - pel.fromX) * e;
+        pel.y = pel.fromY + (pel.targetY - pel.fromY) * e;
+        if (t >= 1) {
+          pel.landed = true;
+          pel.x = pel.targetX;
+          pel.y = pel.targetY;
+        }
+      }
+    }
+    const regenQ = this._planktonPelletRegenQueue;
+    if (
+      regenQ.length > 0 &&
+      this._planktonPelletNextRegenMs != null &&
+      nowMs >= this._planktonPelletNextRegenMs
+    ) {
+      const head = regenQ[0];
+      const siPeek = head ? head.spawnerIndex : -1;
+      const canRegenHead =
+        head && siPeek >= 0 && siPeek < spawners.length && spawnerVisible(siPeek);
+      if (canRegenHead) {
+        const pel = regenQ.shift();
+        if (pel) {
+          const si = pel.spawnerIndex;
+          if (si >= 0 && si < spawners.length) {
+            const sp = spawners[si];
+            const pos = pickPlanktonRingTarget(this, sp, si, this.planktonSpawnerPellets);
+            pel.targetX = pos.targetX;
+            pel.targetY = pos.targetY;
+            pel.fromX = sp.cx;
+            pel.fromY = sp.cy;
+            pel.x = sp.cx;
+            pel.y = sp.cy;
+            pel.spawnStartMs = nowMs;
+            pel.landed = false;
+            pel.active = true;
+            pel.drawAngleRad = Math.random() * Math.PI * 2;
+          }
+        }
+        if (regenQ.length > 0) {
+          this._planktonPelletNextRegenMs = nowMs + PLANKTON_PELLET_REGEN_DELAY_MS;
+        } else {
+          this._planktonPelletNextRegenMs = null;
+        }
+      } else {
+        this._planktonPelletNextRegenMs = nowMs + PLANKTON_PELLET_VIEW_REGEN_RETRY_MS;
+      }
+    }
+    if (
+      spawners.length > 0 &&
+      this._planktonPelletNextSpawnMs != null &&
+      nowMs >= this._planktonPelletNextSpawnMs
+    ) {
+      const maxArr = this._planktonPelletSpawnerMax;
+      for (let si = 0; si < spawners.length; si++) {
+        const cap = maxArr[si];
+        if (cap === undefined) continue;
+        if (!spawnerVisible(si)) continue;
+        if (countPlanktonForSpawner(pellets, si) < cap) {
+          pellets.push(createPlanktonPelletObject(this, si, nowMs));
+        }
+      }
+      this._planktonPelletNextSpawnMs = nowMs + PLANKTON_PELLET_SPAWN_INTERVAL_MS;
+    }
+  }
+
+  consumePlanktonSpawnerPelletsIfOverlapping(player, timeSec, spriteMeta, nowMs) {
+    const imgW = (spriteMeta && spriteMeta.imgW) || 352;
+    const imgH = (spriteMeta && spriteMeta.imgH) || 491;
+    const ts = this.tileSize;
+    const worldW = imgW * (ts / imgH);
+    const worldH = ts;
+    const halfW = worldW / 2;
+    const halfH = worldH / 2;
+    const px = player.x;
+    const py = player.y;
+    const angle = player.angle;
+    const def = FOOD_TYPES.plankton;
+    const xp = def ? def.xp : 5;
+    const pellets = this.planktonSpawnerPellets;
+    const nowEat = nowMs != null ? nowMs : performance.now();
+    const bodyR = Math.hypot(halfW, halfH);
+    const maxPelletR = (PLANKTON_PELLET_LAYOUT_DIAM_TILES / 2) * ts;
+    const maxReachSq = (bodyR + maxPelletR) * (bodyR + maxPelletR);
+    const gridN = PLANKTON_PELLET_PLAYER_OBB_OVERLAP_GRID_N;
+    const minFrac = PLANKTON_PELLET_MIN_OVERLAP_FRAC_OF_PELLET;
+    for (let i = 0; i < pellets.length; i++) {
+      const pel = pellets[i];
+      if (!pel.active || !pel.landed) continue;
+      const dx = pel.x - px;
+      const dy = pel.y - py;
+      if (dx * dx + dy * dy > maxReachSq) continue;
+      const r = getPlanktonWorldRadiusPx(ts, timeSec, pel);
+      const overlapFrac = waterPelletOverlapFracWithPlayerObb(
+        pel.x,
+        pel.y,
+        r,
+        px,
+        py,
+        angle,
+        halfW,
+        halfH,
+        gridN
+      );
+      if (overlapFrac >= minFrac - 1e-6) {
+        pel.active = false;
+        const rq = this._planktonPelletRegenQueue;
+        const wasEmpty = rq.length === 0;
+        rq.push(pel);
+        if (wasEmpty) {
+          this._planktonPelletNextRegenMs = nowEat + PLANKTON_PELLET_REGEN_DELAY_MS;
+        }
+        player.xp += xp;
+        if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
+      }
+    }
+  }
+
+  /**
+   * Decorative berry bushes only — call after Player.draw so bushes sit above the player sprite.
+   * Viewport math must match draw().
+   */
+  drawBerryBushesLayer(ctx, camera, time = 0) {
+    const scale = camera.scale;
+    const camX = Math.round(camera.x * 1e4) / 1e4;
+    const camY = Math.round(camera.y * 1e4) / 1e4;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const left = camX - screenW / 2 / scale;
+    const top = camY - screenH / 2 / scale;
+    const right = camX + screenW / 2 / scale;
+    const bottom = camY + screenH / 2 / scale;
+    const berryList = this.berryBushes;
+    if (!berryList || !berryList.length) return;
+    const tSpots = time * BUSH_PULSE_TSPOTS;
+    for (let bi = 0; bi < berryList.length; bi++) {
+      const bush = berryList[bi];
+      const centers = bushCircleCentersWorld(bush);
+      const pulseMax = 1 + BUSH_PULSE_DIAMETER_EXTRA;
+      let maxExtent = 0;
+      for (let ei = 0; ei < 4; ei++) {
+        const cc = centers[ei];
+        const d = Math.hypot(cc.x - bush.cx, cc.y - bush.cy) + bush.radiiPx[ei] * pulseMax;
+        if (d > maxExtent) maxExtent = d;
+      }
+      const bx0 = bush.cx - maxExtent;
+      const bx1 = bush.cx + maxExtent;
+      const by0 = bush.cy - maxExtent;
+      const by1 = bush.cy + maxExtent;
+      if (bx1 < left || bx0 > right || by1 < top || by0 > bottom) continue;
+      ctx.save();
+      ctx.fillStyle = BUSH_FILL_RGBA;
+      for (let ci = 0; ci < 4; ci++) {
+        const c = centers[ci];
+        const cr = bushRotateWorld90CCW(bush.cx, bush.cy, c.x, c.y);
+        const ph = BUSH_PULSE_PHASE_BY_CORNER[ci];
+        const pulse =
+          1 +
+          BUSH_PULSE_DIAMETER_EXTRA *
+            (0.5 + 0.5 * Math.sin(tSpots * BUSH_PULSE_SIN_SCALE + ph + bush.pulsePhase));
+        const rPx = bush.radiiPx[ci] * pulse;
+        const sx = (cr.x - camX) * scale + screenW / 2;
+        const sy = (cr.y - camY) * scale + screenH / 2;
+        const sr = rPx * scale;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+  }
+
+  draw(ctx, camera, time = 0, pelletTimeSec, drawHooks) {
     const pelletT = pelletTimeSec !== undefined ? pelletTimeSec : time;
     const scale = camera.scale;
     const camX = Math.round(camera.x * 1e4) / 1e4;
@@ -4360,41 +5575,24 @@ class GameMap {
       }
     }
 
-    // Tile grid: PNG strips on internal seams only (not map outer border), 4px screen width centered on edge.
-    // Use the same screen bounds as the tile rects (rowTop/colLeft + ceil bottom/right), not gridT/gridB — those
-    // use the continuous camera frustum and can differ by 1px from tile seams, which caused seam shimmer.
-    if (TileTextures.loaded) {
-      const gw = TILE_GRID_LINE_SCREEN_PX;
-      const gHalf = gw / 2;
-      const ySeg0 = rowTop[tyStart];
-      const ySeg1 = Math.ceil(((tyEnd + 1) * ts - camY) * scale + screenH / 2);
-      const xSeg0 = colLeft[txStart];
-      const xSeg1 = Math.ceil(((txEnd + 1) * ts - camX) * scale + screenW / 2);
-      const ySpan = ySeg1 - ySeg0;
-      const xSpan = xSeg1 - xSeg0;
-      const vImg = TileTextures.verticalGridLine;
-      const hImg = TileTextures.horizontalGridLine;
-      if (vImg && ySpan > 0) {
-        const iw = vImg.naturalWidth || vImg.width;
-        const ih = vImg.naturalHeight || vImg.height;
-        const tx0 = Math.max(1, gridTx0);
-        const tx1 = Math.min(this.tilesW - 1, gridTx1);
-        for (let tx = tx0; tx <= tx1; tx++) {
-          const vx = colLeft[tx] !== undefined ? colLeft[tx] : Math.floor((tx * ts - camX) * scale + screenW / 2);
-          ctx.drawImage(vImg, 0, 0, iw, ih, vx - gHalf, ySeg0, gw, ySpan);
-        }
-      }
-      if (hImg && xSpan > 0) {
-        const iw = hImg.naturalWidth || hImg.width;
-        const ih = hImg.naturalHeight || hImg.height;
-        const ty0 = Math.max(1, gridTy0);
-        const ty1 = Math.min(this.tilesH - 1, gridTy1);
-        for (let ty = ty0; ty <= ty1; ty++) {
-          const hy = rowTop[ty] !== undefined ? rowTop[ty] : Math.floor((ty * ts - camY) * scale + screenH / 2);
-          ctx.drawImage(hImg, 0, 0, iw, ih, xSeg0, hy - gHalf, xSpan, gw);
-        }
-      }
-    }
+    // Tile grid: one world-space path + stroke (same projection pattern as hills: world coords under translate/scale)
+    drawTileGridWorldLayer(
+      ctx,
+      camX,
+      camY,
+      scale,
+      screenW,
+      screenH,
+      ts,
+      gridL,
+      gridR,
+      gridT,
+      gridB,
+      gridTx0,
+      gridTx1,
+      gridTy0,
+      gridTy1
+    );
 
     ctx.imageSmoothingEnabled = prevSmoothing;
 
@@ -5128,6 +6326,269 @@ class GameMap {
     }
     ctx.restore();
 
+    // Plankton spawner pickups: same pulse as water pellets; sprite from center flight + random rotation.
+    const plankList = this.planktonSpawnerPellets;
+    const plankImg = TileTextures.planktonFood;
+    const plankFill = FOOD_TYPES && FOOD_TYPES.plankton ? FOOD_TYPES.plankton.color : '#FFA500';
+    const camMaxDraw = typeof CAMERA_MAX_SCALE !== 'undefined' ? CAMERA_MAX_SCALE : 3;
+    const plankZoomNorm = camMaxDraw / Math.max(scale, 0.05);
+    for (let pi = 0; pi < plankList.length; pi++) {
+      const pel = plankList[pi];
+      if (!pel.active) continue;
+      const pr = getPlanktonWorldRadiusPx(ts, pelletT, pel);
+      const worldCullR = pr * plankZoomNorm;
+      if (
+        pel.x + worldCullR < left ||
+        pel.x - worldCullR > right ||
+        pel.y + worldCullR < top ||
+        pel.y - worldCullR > bottom
+      ) {
+        continue;
+      }
+      const sx = (pel.x - camX) * scale + screenW / 2;
+      const sy = (pel.y - camY) * scale + screenH / 2;
+      /** On-screen radius matches fully zoomed-in scale at any camera zoom. */
+      const sr = pr * camMaxDraw;
+      const ang = pel.drawAngleRad != null ? pel.drawAngleRad : 0;
+      if (plankImg && plankImg.width > 0) {
+        ctx.save();
+        ctx.translate(sx, sy);
+        ctx.rotate(ang);
+        ctx.drawImage(plankImg, -sr, -sr, sr * 2, sr * 2);
+        ctx.restore();
+      } else {
+        ctx.save();
+        ctx.fillStyle = plankFill;
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Lava lakes + volcano small circles: before player so the sprite draws above lava; river/lake/volcano land layers were drawn earlier.
+    const lavaPhasePreHills = 0.5 + 0.5 * Math.sin(time * 0.6); // faster pulsation
+    const lavaBoundaryTexturePreHills =
+      TileTextures.volcanoTiles || TileTextures.volcanoTile1 || TileTextures.volcanoTile;
+    if (lavaBoundaryTexturePreHills) {
+      for (const lake of this.lavaLakes) {
+        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+        const blx = lake.x - boundaryR;
+        const bly = lake.y - boundaryR;
+        if (blx + boundaryR * 2 > left && blx < right && bly + boundaryR * 2 > top && bly < bottom) {
+          ctx.save();
+          const boundaryScreenX = (lake.x - camX) * scale + screenW / 2;
+          const boundaryScreenY = (lake.y - camY) * scale + screenH / 2;
+          const boundaryScreenR = boundaryR * scale;
+          const boundaryScreenLeft = (blx - camX) * scale + screenW / 2;
+          const boundaryScreenTop = (bly - camY) * scale + screenH / 2;
+          ctx.beginPath();
+          ctx.arc(boundaryScreenX, boundaryScreenY, boundaryScreenR, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.translate(boundaryScreenLeft, boundaryScreenTop);
+          ctx.scale(scale, scale);
+          ctx.fillStyle = ctx.createPattern(lavaBoundaryTexturePreHills, 'repeat');
+          ctx.fillRect(0, 0, boundaryR * 2, boundaryR * 2);
+          ctx.restore();
+        }
+      }
+    }
+    const tSpotsPreHills = time * 5.5; // faster lava pop pulsation
+    if (TileTextures.lavaTile) {
+      for (const lake of this.lavaLakes) {
+        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+        const lavaRadiusMin = boundaryR - 8; // volcano_tiles1 is 8px bigger than lava lake
+        const lavaRadiusMax = boundaryR + 8; // can expand slightly past volcano_tiles1 circumference
+        const lakeRadius = lavaRadiusMin + (lavaRadiusMax - lavaRadiusMin) * lavaPhasePreHills;
+        const lx = lake.x - lakeRadius;
+        const ly = lake.y - lakeRadius;
+        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
+          ctx.save();
+          const lakeScreenX = (lake.x - camX) * scale + screenW / 2;
+          const lakeScreenY = (lake.y - camY) * scale + screenH / 2;
+          const lakeScreenR = lakeRadius * scale;
+          const lakeScreenLeft = (lx - camX) * scale + screenW / 2;
+          const lakeScreenTop = (ly - camY) * scale + screenH / 2;
+          ctx.beginPath();
+          ctx.arc(lakeScreenX, lakeScreenY, lakeScreenR, 0, Math.PI * 2);
+          ctx.clip();
+          ctx.translate(lakeScreenLeft, lakeScreenTop);
+          ctx.scale(scale, scale);
+          ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
+          ctx.fillRect(0, 0, lakeRadius * 2, lakeRadius * 2);
+          ctx.restore();
+        }
+        if (lake.innerCircles && lake.innerCircles.length) {
+          for (const circle of lake.innerCircles) {
+            const circleBaseRadius = circle.w / 2;
+            const circleRadius = circleBaseRadius * (0.9 + 0.1 * lavaPhasePreHills);
+            const clx = circle.x - circleRadius;
+            const cly = circle.y - circleRadius;
+            if (clx + circleRadius * 2 > left && clx < right && cly + circleRadius * 2 > top && cly < bottom) {
+              ctx.save();
+              const circleScreenX = (circle.x - camX) * scale + screenW / 2;
+              const circleScreenY = (circle.y - camY) * scale + screenH / 2;
+              const circleScreenR = circleRadius * scale;
+              const circleScreenLeft = (clx - camX) * scale + screenW / 2;
+              const circleScreenTop = (cly - camY) * scale + screenH / 2;
+              ctx.beginPath();
+              ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
+              ctx.clip();
+              ctx.translate(circleScreenLeft, circleScreenTop);
+              ctx.scale(scale, scale);
+              ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
+              ctx.fillRect(0, 0, circleRadius * 2, circleRadius * 2);
+              ctx.restore();
+            }
+          }
+        }
+        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
+          const maxSpotSize = (lake.w / 2) * 0.35 * scale;
+          const lakeCx = (lake.x - camX) * scale + screenW / 2;
+          const lakeCy = (lake.y - camY) * scale + screenH / 2;
+          for (const s of lake.spots || []) {
+            const spotPulse = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(tSpotsPreHills * 0.9 + s.phase));
+            const spotSize = maxSpotSize * spotPulse;
+            const px = lakeCx + s.ox * (lake.w / 2) * scale;
+            const py = lakeCy + s.oy * (lake.h / 2) * scale;
+            if (TileTextures.lavaPop) {
+              ctx.drawImage(TileTextures.lavaPop, px - spotSize / 2, py - spotSize / 2, spotSize, spotSize);
+            } else {
+              const grad = ctx.createRadialGradient(px - spotSize / 2, py - spotSize / 2, 0, px, py, spotSize / 2);
+              grad.addColorStop(0, '#ffcc66');
+              grad.addColorStop(0.5, '#ff6b35');
+              grad.addColorStop(1, 'rgba(255,80,20,0.5)');
+              ctx.fillStyle = grad;
+              ctx.beginPath();
+              ctx.arc(px, py, spotSize / 2, 0, Math.PI * 2);
+              ctx.fill();
+            }
+          }
+        }
+      }
+    }
+    if (TileTextures.lavaTile) {
+      for (const lake of this.lavaLakes) {
+        if (!lake.edgeCircles || !lake.edgeCircles.length) continue;
+        for (const circle of lake.edgeCircles) {
+          const edgeR = 25; // 25px radius
+          const clx = circle.x - edgeR;
+          const cly = circle.y - edgeR;
+          if (clx + edgeR * 2 > left && clx < right && cly + edgeR * 2 > top && cly < bottom) {
+            ctx.save();
+            const circleScreenX = (circle.x - camX) * scale + screenW / 2;
+            const circleScreenY = (circle.y - camY) * scale + screenH / 2;
+            const circleScreenR = Math.max(4, edgeR * scale);
+            ctx.beginPath();
+            ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
+            ctx.clip();
+            const circleScreenLeft = (clx - camX) * scale + screenW / 2;
+            const circleScreenTop = (cly - camY) * scale + screenH / 2;
+            ctx.translate(circleScreenLeft, circleScreenTop);
+            ctx.scale(scale, scale);
+            ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
+            ctx.fillRect(0, 0, edgeR * 2, edgeR * 2);
+            ctx.restore();
+          }
+        }
+      }
+    }
+    const smallCircleTexturePreHills = TileTextures.volcanoTiles || TileTextures.volcanoTile;
+    const volcanoTileColorPreHills = '#8B7355';
+    for (const circle of this.volcanoSmallCircles) {
+      const lx = circle.x - circle.w / 2;
+      const ly = circle.y - circle.h / 2;
+      if (lx + circle.w > left && lx < right && ly + circle.h > top && ly < bottom) {
+        ctx.save();
+        const circleScreenX = (circle.x - camX) * scale + screenW / 2;
+        const circleScreenY = (circle.y - camY) * scale + screenH / 2;
+        const circleScreenR = Math.max(4, (circle.w / 2) * scale); // min 4px so visible when zoomed out
+        ctx.beginPath();
+        ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
+        if (smallCircleTexturePreHills) {
+          ctx.clip();
+          const circleScreenLeft = (lx - camX) * scale + screenW / 2;
+          const circleScreenTop = (ly - camY) * scale + screenH / 2;
+          ctx.translate(circleScreenLeft, circleScreenTop);
+          ctx.scale(scale, scale);
+          ctx.fillStyle = ctx.createPattern(smallCircleTexturePreHills, 'repeat');
+          ctx.fillRect(0, 0, circle.w, circle.h);
+        } else {
+          ctx.fillStyle = volcanoTileColorPreHills;
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    // Player: above lava (and other layers drawn earlier); resource spawners draw on top of player; hill/rock on top of all.
+    if (drawHooks && typeof drawHooks.drawPlayerBelowHills === 'function') {
+      drawHooks.drawPlayerBelowHills(ctx);
+    }
+
+    // Berry / plankton spawners: above player; main disk + contour; satellites are semi-transparent (no collision).
+    const drawResourceSpawnerList = (list, mainFill, satelliteRgba, contourStroke, contourW) => {
+      if (!list || !list.length) return;
+      const tSp = time * RESOURCE_SPAWNER_PULSE_TSPOTS;
+      for (let si = 0; si < list.length; si++) {
+        const sp = list[si];
+        const cullExtra = 1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA;
+        const cullR = resourceSpawnerCoverageRadiusPx(sp) * cullExtra;
+        if (
+          sp.cx + cullR < left ||
+          sp.cx - cullR > right ||
+          sp.cy + cullR < top ||
+          sp.cy - cullR > bottom
+        ) {
+          continue;
+        }
+        const mainSr = sp.mainRadiusPx * scale;
+        const circleScreenX = (sp.cx - camX) * scale + screenW / 2;
+        const circleScreenY = (sp.cy - camY) * scale + screenH / 2;
+        ctx.fillStyle = mainFill;
+        ctx.beginPath();
+        ctx.arc(circleScreenX, circleScreenY, mainSr, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.beginPath();
+        ctx.arc(circleScreenX, circleScreenY, mainSr, 0, Math.PI * 2);
+        ctx.strokeStyle = contourStroke;
+        ctx.lineWidth = contourW;
+        ctx.stroke();
+
+        ctx.fillStyle = satelliteRgba;
+        for (let ci = 0; ci < 4; ci++) {
+          const cr = resourceSpawnerSatelliteCenterWorld(sp, ci);
+          const ph = BUSH_PULSE_PHASE_BY_CORNER[ci];
+          const pulse =
+            1 +
+            RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA *
+              (0.5 +
+                0.5 * Math.sin(tSp * RESOURCE_SPAWNER_PULSE_SIN_SCALE + ph + sp.pulsePhase));
+          const rPx = resourceSpawnerSatelliteDrawBaseRadiusPx(sp, ci) * pulse;
+          const sx = (cr.x - camX) * scale + screenW / 2;
+          const sy = (cr.y - camY) * scale + screenH / 2;
+          const sr = rPx * scale;
+          ctx.beginPath();
+          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    };
+    drawResourceSpawnerList(
+      this.berrySpawners,
+      BERRY_SPAWNER_FILL,
+      BERRY_SPAWNER_SATELLITE_RGBA,
+      WATER_SPOT_CONTOUR_COLOR,
+      HILL_CONTOUR_WIDTH_PX
+    );
+    drawResourceSpawnerList(
+      this.planktonSpawners,
+      PLANKTON_SPAWNER_FILL,
+      PLANKTON_SPAWNER_SATELLITE_RGBA,
+      HILL_OCEAN_ROCK_CONTOUR_COLOR,
+      HILL_CONTOUR_WIDTH_PX
+    );
+
     // Hills: draw non-rock first, then rock overlays so rocks always appear on top.
     const hillsInView = this._getHillsForViewport(left, top, right, bottom);
     for (let hi = 0; hi < hillsInView.length; hi++) {
@@ -5196,216 +6657,19 @@ class GameMap {
       );
     }
 
-    // Decorative berry/nut bushes (above hills + hill contours)
-    const berryList = this.berryBushes;
-    if (berryList && berryList.length) {
-      const tSpots = time * BUSH_PULSE_TSPOTS;
-      for (let bi = 0; bi < berryList.length; bi++) {
-        const bush = berryList[bi];
-        const centers = bushCircleCentersWorld(bush);
-        const pulseMax = 1 + BUSH_PULSE_DIAMETER_EXTRA;
-        let maxExtent = 0;
-        for (let ei = 0; ei < 4; ei++) {
-          const cc = centers[ei];
-          const d = Math.hypot(cc.x - bush.cx, cc.y - bush.cy) + bush.radiiPx[ei] * pulseMax;
-          if (d > maxExtent) maxExtent = d;
-        }
-        const bx0 = bush.cx - maxExtent;
-        const bx1 = bush.cx + maxExtent;
-        const by0 = bush.cy - maxExtent;
-        const by1 = bush.cy + maxExtent;
-        if (bx1 < left || bx0 > right || by1 < top || by0 > bottom) continue;
-        ctx.save();
-        ctx.fillStyle = BUSH_FILL_RGBA;
-        for (let ci = 0; ci < 4; ci++) {
-          const c = centers[ci];
-          const cr = bushRotateWorld90CCW(bush.cx, bush.cy, c.x, c.y);
-          const ph = BUSH_PULSE_PHASE_BY_CORNER[ci];
-          const pulse =
-            1 +
-            BUSH_PULSE_DIAMETER_EXTRA *
-              (0.5 + 0.5 * Math.sin(tSpots * BUSH_PULSE_SIN_SCALE + ph + bush.pulsePhase));
-          const rPx = bush.radiiPx[ci] * pulse;
-          const sx = (cr.x - camX) * scale + screenW / 2;
-          const sy = (cr.y - camY) * scale + screenH / 2;
-          const sr = rPx * scale;
-          ctx.beginPath();
-          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-    }
-
-    // Lava lakes: volcano_tiles boundary circle below, lava on top (pulsation never fully covers boundary)
-    const lavaPhase = 0.5 + 0.5 * Math.sin(time * 0.6);  // faster pulsation
-    const lavaBoundaryTexture = TileTextures.volcanoTiles || TileTextures.volcanoTile1 || TileTextures.volcanoTile;
-    if (lavaBoundaryTexture) {
-      for (const lake of this.lavaLakes) {
-        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
-        const blx = lake.x - boundaryR;
-        const bly = lake.y - boundaryR;
-        if (blx + boundaryR * 2 > left && blx < right && bly + boundaryR * 2 > top && bly < bottom) {
-          ctx.save();
-          const boundaryScreenX = (lake.x - camX) * scale + screenW / 2;
-          const boundaryScreenY = (lake.y - camY) * scale + screenH / 2;
-          const boundaryScreenR = boundaryR * scale;
-          const boundaryScreenLeft = (blx - camX) * scale + screenW / 2;
-          const boundaryScreenTop = (bly - camY) * scale + screenH / 2;
-          ctx.beginPath();
-          ctx.arc(boundaryScreenX, boundaryScreenY, boundaryScreenR, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.translate(boundaryScreenLeft, boundaryScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = ctx.createPattern(lavaBoundaryTexture, 'repeat');
-          ctx.fillRect(0, 0, boundaryR * 2, boundaryR * 2);
-          ctx.restore();
-        }
-      }
-    }
-    const tSpots = time * 5.5;  // faster lava pop pulsation
-    if (TileTextures.lavaTile) {
-      for (const lake of this.lavaLakes) {
-        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
-        const lavaRadiusMin = boundaryR - 8;   // volcano_tiles1 is 8px bigger than lava lake
-        const lavaRadiusMax = boundaryR + 8;   // can expand slightly past volcano_tiles1 circumference
-        const lakeRadius = lavaRadiusMin + (lavaRadiusMax - lavaRadiusMin) * lavaPhase;
-        const lx = lake.x - lakeRadius;
-        const ly = lake.y - lakeRadius;
-        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
-          ctx.save();
-          const lakeScreenX = (lake.x - camX) * scale + screenW / 2;
-          const lakeScreenY = (lake.y - camY) * scale + screenH / 2;
-          const lakeScreenR = lakeRadius * scale;
-          const lakeScreenLeft = (lx - camX) * scale + screenW / 2;
-          const lakeScreenTop = (ly - camY) * scale + screenH / 2;
-          ctx.beginPath();
-          ctx.arc(lakeScreenX, lakeScreenY, lakeScreenR, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.translate(lakeScreenLeft, lakeScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
-          ctx.fillRect(0, 0, lakeRadius * 2, lakeRadius * 2);
-          ctx.restore();
-        }
-        // 4 smaller lava circles inside main circle (pulsate with same phase)
-        if (lake.innerCircles && lake.innerCircles.length) {
-          for (const circle of lake.innerCircles) {
-            const circleBaseRadius = circle.w / 2;
-            const circleRadius = circleBaseRadius * (0.9 + 0.1 * lavaPhase);
-            const clx = circle.x - circleRadius;
-            const cly = circle.y - circleRadius;
-            if (clx + circleRadius * 2 > left && clx < right && cly + circleRadius * 2 > top && cly < bottom) {
-              ctx.save();
-              const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-              const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-              const circleScreenR = circleRadius * scale;
-              const circleScreenLeft = (clx - camX) * scale + screenW / 2;
-              const circleScreenTop = (cly - camY) * scale + screenH / 2;
-              ctx.beginPath();
-              ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-              ctx.clip();
-              ctx.translate(circleScreenLeft, circleScreenTop);
-              ctx.scale(scale, scale);
-              ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
-              ctx.fillRect(0, 0, circleRadius * 2, circleRadius * 2);
-              ctx.restore();
-            }
-          }
-        }
-        // Lava pops: drawn after main lava and inner circles
-        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
-          const maxSpotSize = (lake.w / 2) * 0.35 * scale;
-          const lakeCx = (lake.x - camX) * scale + screenW / 2;
-          const lakeCy = (lake.y - camY) * scale + screenH / 2;
-          for (const s of (lake.spots || [])) {
-            const spotPulse = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(tSpots * 0.9 + s.phase));
-            const spotSize = maxSpotSize * spotPulse;
-            const px = lakeCx + s.ox * (lake.w / 2) * scale;
-            const py = lakeCy + s.oy * (lake.h / 2) * scale;
-            if (TileTextures.lavaPop) {
-              ctx.drawImage(TileTextures.lavaPop, px - spotSize / 2, py - spotSize / 2, spotSize, spotSize);
-            } else {
-              const grad = ctx.createRadialGradient(px - spotSize / 2, py - spotSize / 2, 0, px, py, spotSize / 2);
-              grad.addColorStop(0, '#ffcc66');
-              grad.addColorStop(0.5, '#ff6b35');
-              grad.addColorStop(1, 'rgba(255,80,20,0.5)');
-              ctx.fillStyle = grad;
-              ctx.beginPath();
-              ctx.arc(px, py, spotSize / 2, 0, Math.PI * 2);
-              ctx.fill();
-            }
-          }
-        }
-      }
-    }
-    // Lava edge circles: 25px radius, fixed size (no pulse)
-    if (TileTextures.lavaTile) {
-      for (const lake of this.lavaLakes) {
-        if (!lake.edgeCircles || !lake.edgeCircles.length) continue;
-        for (const circle of lake.edgeCircles) {
-          const edgeR = 25;  // 25px radius
-          const clx = circle.x - edgeR;
-          const cly = circle.y - edgeR;
-          if (clx + edgeR * 2 > left && clx < right && cly + edgeR * 2 > top && cly < bottom) {
-            ctx.save();
-            const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-            const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-            const circleScreenR = Math.max(4, edgeR * scale);
-            ctx.beginPath();
-            ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-            ctx.clip();
-            const circleScreenLeft = (clx - camX) * scale + screenW / 2;
-            const circleScreenTop = (cly - camY) * scale + screenH / 2;
-            ctx.translate(circleScreenLeft, circleScreenTop);
-            ctx.scale(scale, scale);
-            ctx.fillStyle = ctx.createPattern(TileTextures.lavaTile, 'repeat');
-            ctx.fillRect(0, 0, edgeR * 2, edgeR * 2);
-            ctx.restore();
-          }
-        }
-      }
-    }
-
-    // Small circles: 1/4 tile diameter, outside volcano & big circles - draw last so not covered
-    const smallCircleTexture = TileTextures.volcanoTiles || TileTextures.volcanoTile;
-    const volcanoTileColor = '#8B7355';
-    for (const circle of this.volcanoSmallCircles) {
-      const lx = circle.x - circle.w / 2;
-      const ly = circle.y - circle.h / 2;
-      if (lx + circle.w > left && lx < right && ly + circle.h > top && ly < bottom) {
-        ctx.save();
-        const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-        const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-        const circleScreenR = Math.max(4, (circle.w / 2) * scale);  // min 4px so visible when zoomed out
-        ctx.beginPath();
-        ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-        if (smallCircleTexture) {
-          ctx.clip();
-          const circleScreenLeft = (lx - camX) * scale + screenW / 2;
-          const circleScreenTop = (ly - camY) * scale + screenH / 2;
-          ctx.translate(circleScreenLeft, circleScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = ctx.createPattern(smallCircleTexture, 'repeat');
-          ctx.fillRect(0, 0, circle.w, circle.h);
-        } else {
-          ctx.fillStyle = volcanoTileColor;
-          ctx.fill();
-        }
-        ctx.restore();
-      }
-    }
+    // Berry bushes: drawn in drawBerryBushesLayer (game.js) after map.draw.
   }
 
-  drawMinimap(ctx, playerX, playerY, showChunkBorders, buildStaticOnly) {
+  drawMinimap(ctx, playerX, playerY, showChunkBorders, showChunkTiers, buildStaticOnly) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
     const scaleX = w / this.width;
     const scaleY = h / this.height;
     const ts = this.tileSize;
+    const tiersOn = !!showChunkTiers;
     if (!buildStaticOnly) {
       this._minimapStaticCache = this._minimapStaticCache || {};
-      const cacheKey = showChunkBorders ? 'borders-on' : 'borders-off';
+      const cacheKey = `${showChunkBorders ? 'borders-on' : 'borders-off'}-${tiersOn ? 'tiers-on' : 'tiers-off'}`;
       let cache = this._minimapStaticCache[cacheKey];
       if (!cache || cache.width !== w || cache.height !== h) {
         cache = document.createElement('canvas');
@@ -5413,7 +6677,7 @@ class GameMap {
         cache.height = h;
         const cctx = cache.getContext('2d');
         if (cctx) {
-          this.drawMinimap(cctx, playerX, playerY, showChunkBorders, true);
+          this.drawMinimap(cctx, playerX, playerY, showChunkBorders, showChunkTiers, true);
           this._minimapStaticCache[cacheKey] = cache;
         } else {
           cache = null;
@@ -5642,14 +6906,23 @@ class GameMap {
         ctx.restore();
       }
     }
-    // TEMPORARY: berry bush locations (bright dots; remove when debugging is done)
-    const berryMm = this.berryBushes;
-    if (berryMm && berryMm.length) {
-      ctx.fillStyle = BUSH_MINIMAP_DOT_COLOR;
-      for (let bmi = 0; bmi < berryMm.length; bmi++) {
-        const bb = berryMm[bmi];
+    const berrySpMm = this.berrySpawners;
+    if (berrySpMm && berrySpMm.length) {
+      ctx.fillStyle = BERRY_SPAWNER_MINIMAP_DOT_COLOR;
+      for (let si = 0; si < berrySpMm.length; si++) {
+        const s = berrySpMm[si];
         ctx.beginPath();
-        ctx.arc(bb.cx * scaleX, bb.cy * scaleY, 3, 0, Math.PI * 2);
+        ctx.arc(s.cx * scaleX, s.cy * scaleY, RESOURCE_SPAWNER_MINIMAP_DOT_RADIUS, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    const plankSpMm = this.planktonSpawners;
+    if (plankSpMm && plankSpMm.length) {
+      ctx.fillStyle = PLANKTON_SPAWNER_MINIMAP_DOT_COLOR;
+      for (let pi = 0; pi < plankSpMm.length; pi++) {
+        const s = plankSpMm[pi];
+        ctx.beginPath();
+        ctx.arc(s.cx * scaleX, s.cy * scaleY, RESOURCE_SPAWNER_MINIMAP_DOT_RADIUS, 0, Math.PI * 2);
         ctx.fill();
       }
     }
@@ -5673,6 +6946,28 @@ class GameMap {
         ctx.stroke();
       }
       ctx.restore();
+    }
+    if (tiersOn) {
+      const chunksTier = this.worldChunks;
+      if (chunksTier && chunksTier.length) {
+        ctx.save();
+        ctx.font = 'bold 11px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        for (let ti = 0; ti < chunksTier.length; ti++) {
+          const ch = chunksTier[ti];
+          const b = ch.bounds;
+          const mcx = ((b.minX + b.maxX) / 2) * scaleX;
+          const mcy = ((b.minY + b.maxY) / 2) * scaleY;
+          const label = String(resourceSpawnerTierForChunkDisplay(ch));
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = 'rgba(0,0,0,0.88)';
+          ctx.strokeText(label, mcx, mcy);
+          ctx.fillStyle = '#ffffff';
+          ctx.fillText(label, mcx, mcy);
+        }
+        ctx.restore();
+      }
     }
     if (!buildStaticOnly) {
       ctx.fillStyle = '#fff';
