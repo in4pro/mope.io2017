@@ -87,7 +87,6 @@ const TileTextures = {
   volcanoTile1: null,
   volcanoTiles: null,
   lavaTile: null,
-  lavaPop: null,
   lakeFloorTile: null,
   lakeTile: null,
   islandTile: null,
@@ -141,7 +140,6 @@ const TileTextures = {
         loadImg('volcano_tile.png'),
         loadImg('volcano_tiles.png'),
         loadImg('lava_tile.png'),
-        loadImg('lava_pop.png'),
         loadImg('lake_floor_tile.png'),
         loadImg('island_tile.png'),
         loadImg('beach_tile.png'),
@@ -154,7 +152,7 @@ const TileTextures = {
         loadImg('arctic_hill.png'),
         loadImg('rock.png'),
         loadImg('food/plankton.png')
-      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lp, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes, planktonRes]) => {
+      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes, planktonRes]) => {
         this.lakeTile = ltRes.status === 'fulfilled' ? ltRes.value : null;
         this.upperRiver = ur.status === 'fulfilled' ? ur.value : null;
         this.lowerRiver = lr.status === 'fulfilled' ? lr.value : null;
@@ -164,7 +162,6 @@ const TileTextures = {
         this.volcanoTile = vt.status === 'fulfilled' ? vt.value : null;
         this.volcanoTiles = vts.status === 'fulfilled' ? vts.value : null;
         this.lavaTile = ll.status === 'fulfilled' ? ll.value : null;
-        this.lavaPop = lp.status === 'fulfilled' ? lp.value : null;
         this.lakeFloorTile = lft && lft.status === 'fulfilled' ? lft.value : null;
         this.islandTile = islandTileRes && islandTileRes.status === 'fulfilled' ? islandTileRes.value : null;
         this.beachTile = beachTileRes && beachTileRes.status === 'fulfilled' ? beachTileRes.value : null;
@@ -253,6 +250,8 @@ const BIOME_COLORS = {
 
 /** volcano_tile1 disc diameter in tiles (lava ring + decorative circles scale from this). */
 const VOLCANO_TILE1_DIAMETER_TILES = 32.5;
+/** Solid lava pop spots (replaces lava_pop.png): #ff8800, same pulse as former PNG draw. */
+const LAVA_POP_FILL = '#ff8800';
 
 /** Concentric solid discs at volcano center (world px); drawn largest first, smallest on top. */
 /** Scaled from 6-tile base: all diameters × (7/6). */
@@ -1474,7 +1473,7 @@ const HILL_CLUSTER_CHUNK_EDGE_WEIGHT = 10;
 /** Lake island circles on minimap: same base as main map (3 tiles + 10 px), scaled up for visibility. */
 const ISLAND_MINIMAP_RADIUS_SCALE = 1.25;
 /** Small puddles; lake_tile fill + contour; minimap uses hill radius scale. Centers baked below (always used if external layout missing). */
-const WATER_SPOT_DIAMETER_TILES = 4.75;
+const WATER_SPOT_DIAMETER_TILES = 4;
 const WATER_SPOT_CONTOUR_COLOR = '#08992e';
 const WATER_SPOT_CONTOUR_LINE_WIDTH = 3;
 /** Ring layout: use largest possible pulse diameter (tiles). */
@@ -4519,11 +4518,6 @@ class GameMap {
       this.worldChunks = buildWorldChunks(this);
     }
     this.waterSpots = generateWaterSpots(this);
-    this.waterSpotPellets = [];
-    this.initWaterPelletSpawnState();
-    this.seedInitialWaterPellets();
-    this._waterPelletRegenQueue = [];
-    this._waterPelletNextRegenMs = null;
     this._oceanContourGroups = buildOceanContourGroups(this);
     this._landRockContourGroups = buildLandRockContourGroups(this);
     this._buildHillSpatialIndex();
@@ -4546,10 +4540,7 @@ class GameMap {
       trySaveResourceSpawnersToCache(this, this.berrySpawners, this.planktonSpawners);
     }
     this.planktonSpawnerPellets = [];
-    this.initPlanktonPelletSpawnState();
-    this.seedInitialPlanktonPellets();
-    this._planktonPelletRegenQueue = [];
-    this._planktonPelletNextRegenMs = null;
+    if (typeof FoodSystem !== 'undefined') FoodSystem.init(this);
   }
 
   /**
@@ -4983,18 +4974,12 @@ class GameMap {
    * circle + contour — not the semi-transparent satellite disks). Uses the same contour circle as draw.
    */
   resolvePlayerHillCollision(x, y, angle, spriteMeta) {
-    const imgW = (spriteMeta && spriteMeta.imgW) || 352;
-    const imgH = (spriteMeta && spriteMeta.imgH) || 491;
+    const imgW = (spriteMeta && spriteMeta.imgW) || MOUSE_SPRITE_REF_WIDTH;
+    const imgH = (spriteMeta && spriteMeta.imgH) || MOUSE_SPRITE_REF_HEIGHT;
     const ts = this.tileSize;
-    const cameraScale =
-      spriteMeta && typeof spriteMeta.cameraScale === 'number' && spriteMeta.cameraScale > 0
-        ? spriteMeta.cameraScale
-        : 1;
-    const CIRCLE_CENTER_X = 176;
-    const CIRCLE_CENTER_Y = 247;
-    const contourRadiusWorld = (imgW / 2) * (ts / imgH) + 5 / cameraScale;
-    const lxc = (CIRCLE_CENTER_X - imgW / 2) * (ts / imgH);
-    const lyc = (CIRCLE_CENTER_Y - imgH / 2) * (ts / imgH);
+    const contourRadiusWorld = (MOUSE_CONTOUR_DIAMETER_PX / 2) * (ts / imgH);
+    const lxc = 0;
+    const lyc = 0;
     const cos = Math.cos(angle);
     const sin = Math.sin(angle);
     const eps = 0.2;
@@ -5246,8 +5231,8 @@ class GameMap {
    * @param {number} timeSec absolute time (s) for per-pellet pulse phase
    */
   consumeWaterSpotPelletsIfOverlapping(player, timeSec, spriteMeta, nowMs) {
-    const imgW = (spriteMeta && spriteMeta.imgW) || 352;
-    const imgH = (spriteMeta && spriteMeta.imgH) || 491;
+    const imgW = (spriteMeta && spriteMeta.imgW) || MOUSE_SPRITE_REF_WIDTH;
+    const imgH = (spriteMeta && spriteMeta.imgH) || MOUSE_SPRITE_REF_HEIGHT;
     const ts = this.tileSize;
     const worldW = imgW * (ts / imgH);
     const worldH = ts;
@@ -5379,8 +5364,8 @@ class GameMap {
   }
 
   consumePlanktonSpawnerPelletsIfOverlapping(player, timeSec, spriteMeta, nowMs) {
-    const imgW = (spriteMeta && spriteMeta.imgW) || 352;
-    const imgH = (spriteMeta && spriteMeta.imgH) || 491;
+    const imgW = (spriteMeta && spriteMeta.imgW) || MOUSE_SPRITE_REF_WIDTH;
+    const imgH = (spriteMeta && spriteMeta.imgH) || MOUSE_SPRITE_REF_HEIGHT;
     const ts = this.tileSize;
     const worldW = imgW * (ts / imgH);
     const worldH = ts;
@@ -6297,73 +6282,9 @@ class GameMap {
       }
     }
 
-    // Water spot pellets: below hills (drawn before hill bodies). Arc fill+stroke only (no clip).
-    const pelletCullR = (WATER_PELLET_LAYOUT_DIAM_TILES / 2) * ts + WATER_PELLET_RADIAL_JITTER_MAX_PX;
-    const pelletsDraw = this.waterSpotPellets;
-    ctx.save();
-    ctx.fillStyle = WATER_PELLET_FILL_COLOR;
-    ctx.strokeStyle = WATER_PELLET_CONTOUR_COLOR;
-    ctx.lineWidth = WATER_PELLET_CONTOUR_PX;
-    for (let pi = 0; pi < pelletsDraw.length; pi++) {
-      const pel = pelletsDraw[pi];
-      if (!pel.active) continue;
-      if (
-        pel.x + pelletCullR < left ||
-        pel.x - pelletCullR > right ||
-        pel.y + pelletCullR < top ||
-        pel.y - pelletCullR > bottom
-      ) {
-        continue;
-      }
-      const pr = getWaterPelletWorldRadiusPx(ts, pelletT, pel);
-      const sx = (pel.x - camX) * scale + screenW / 2;
-      const sy = (pel.y - camY) * scale + screenH / 2;
-      const sr = pr * scale;
-      ctx.beginPath();
-      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // Plankton spawner pickups: same pulse as water pellets; sprite from center flight + random rotation.
-    const plankList = this.planktonSpawnerPellets;
-    const plankImg = TileTextures.planktonFood;
-    const plankFill = FOOD_TYPES && FOOD_TYPES.plankton ? FOOD_TYPES.plankton.color : '#FFA500';
-    const camMaxDraw = typeof CAMERA_MAX_SCALE !== 'undefined' ? CAMERA_MAX_SCALE : 3;
-    const plankZoomNorm = camMaxDraw / Math.max(scale, 0.05);
-    for (let pi = 0; pi < plankList.length; pi++) {
-      const pel = plankList[pi];
-      if (!pel.active) continue;
-      const pr = getPlanktonWorldRadiusPx(ts, pelletT, pel);
-      const worldCullR = pr * plankZoomNorm;
-      if (
-        pel.x + worldCullR < left ||
-        pel.x - worldCullR > right ||
-        pel.y + worldCullR < top ||
-        pel.y - worldCullR > bottom
-      ) {
-        continue;
-      }
-      const sx = (pel.x - camX) * scale + screenW / 2;
-      const sy = (pel.y - camY) * scale + screenH / 2;
-      /** On-screen radius matches fully zoomed-in scale at any camera zoom. */
-      const sr = pr * camMaxDraw;
-      const ang = pel.drawAngleRad != null ? pel.drawAngleRad : 0;
-      if (plankImg && plankImg.width > 0) {
-        ctx.save();
-        ctx.translate(sx, sy);
-        ctx.rotate(ang);
-        ctx.drawImage(plankImg, -sr, -sr, sr * 2, sr * 2);
-        ctx.restore();
-      } else {
-        ctx.save();
-        ctx.fillStyle = plankFill;
-        ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx.fill();
-        ctx.restore();
-      }
+    // Land food sprites (water drops, berries, mushrooms, etc.) — below hills.
+    if (typeof FoodSystem !== 'undefined') {
+      FoodSystem.draw(ctx, this, camera, pelletT, left, top, right, bottom);
     }
 
     // Lava lakes + volcano small circles: before player so the sprite draws above lava; river/lake/volcano land layers were drawn earlier.
@@ -6451,18 +6372,10 @@ class GameMap {
             const spotSize = maxSpotSize * spotPulse;
             const px = lakeCx + s.ox * (lake.w / 2) * scale;
             const py = lakeCy + s.oy * (lake.h / 2) * scale;
-            if (TileTextures.lavaPop) {
-              ctx.drawImage(TileTextures.lavaPop, px - spotSize / 2, py - spotSize / 2, spotSize, spotSize);
-            } else {
-              const grad = ctx.createRadialGradient(px - spotSize / 2, py - spotSize / 2, 0, px, py, spotSize / 2);
-              grad.addColorStop(0, '#ffcc66');
-              grad.addColorStop(0.5, '#ff6b35');
-              grad.addColorStop(1, 'rgba(255,80,20,0.5)');
-              ctx.fillStyle = grad;
-              ctx.beginPath();
-              ctx.arc(px, py, spotSize / 2, 0, Math.PI * 2);
-              ctx.fill();
-            }
+            ctx.fillStyle = LAVA_POP_FILL;
+            ctx.beginPath();
+            ctx.arc(px, py, spotSize / 2, 0, Math.PI * 2);
+            ctx.fill();
           }
         }
       }
@@ -6657,10 +6570,17 @@ class GameMap {
       );
     }
 
+    if (typeof FoodSystem !== 'undefined') {
+      FoodSystem.drawFruitTrees(ctx, this, camera, pelletT, left, top, right, bottom);
+      FoodSystem.drawMushroomBushes(ctx, this, camera, pelletT, left, top, right, bottom, {
+        underBerryBushOnly: true
+      });
+    }
+
     // Berry bushes: drawn in drawBerryBushesLayer (game.js) after map.draw.
   }
 
-  drawMinimap(ctx, playerX, playerY, showChunkBorders, showChunkTiers, buildStaticOnly) {
+  drawMinimap(ctx, playerX, playerY, showChunkBorders, showChunkTiers, buildStaticOnly, showFruitTrees) {
     const w = ctx.canvas.width;
     const h = ctx.canvas.height;
     const scaleX = w / this.width;
@@ -6677,7 +6597,7 @@ class GameMap {
         cache.height = h;
         const cctx = cache.getContext('2d');
         if (cctx) {
-          this.drawMinimap(cctx, playerX, playerY, showChunkBorders, showChunkTiers, true);
+          this.drawMinimap(cctx, playerX, playerY, showChunkBorders, showChunkTiers, true, false);
           this._minimapStaticCache[cacheKey] = cache;
         } else {
           cache = null;
@@ -6685,6 +6605,7 @@ class GameMap {
       }
       if (cache) {
         ctx.drawImage(cache, 0, 0, w, h);
+        if (showFruitTrees) this._drawMinimapFruitTrees(ctx, scaleX, scaleY);
         ctx.fillStyle = '#fff';
         ctx.beginPath();
         ctx.arc(playerX * scaleX, playerY * scaleY, 3 * (1 - 0.0667), 0, Math.PI * 2);
@@ -6970,9 +6891,25 @@ class GameMap {
       }
     }
     if (!buildStaticOnly) {
+      if (showFruitTrees) this._drawMinimapFruitTrees(ctx, scaleX, scaleY);
       ctx.fillStyle = '#fff';
       ctx.beginPath();
       ctx.arc(playerX * scaleX, playerY * scaleY, 3 * (1 - 0.0667), 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  /** Banana fruit trees = yellow, coconut = brown (see /show ft). */
+  _drawMinimapFruitTrees(ctx, scaleX, scaleY) {
+    const trees = this.fruitTrees;
+    if (!trees || !trees.length) return;
+    for (let i = 0; i < trees.length; i++) {
+      const tree = trees[i];
+      const hill = this.hills[tree.hillIndex];
+      if (!hill) continue;
+      ctx.fillStyle = tree.fruitKind === 'coconut' ? '#8B4513' : '#FFD700';
+      ctx.beginPath();
+      ctx.arc(hill.x * scaleX, hill.y * scaleY, 4, 0, Math.PI * 2);
       ctx.fill();
     }
   }

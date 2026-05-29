@@ -20,6 +20,13 @@ if (!ctx) {
   throw new Error('getContext 2d failed');
 }
 const minimapCanvas = document.getElementById('minimap');
+const fpsCounterEl = document.getElementById('fps-counter');
+/** How often the on-screen FPS label is refreshed (ms). */
+const FPS_UPDATE_INTERVAL_MS = 1000;
+const fpsState = {
+  frameCount: 0,
+  windowStart: 0
+};
 const TEMP_DISABLE_MINIMAP = false;
 if (minimapCanvas && TEMP_DISABLE_MINIMAP) {
   minimapCanvas.style.display = 'none';
@@ -71,7 +78,7 @@ const PlayerSprite = {
       this.collisionSamples = null;
       if (callback) callback();
     };
-    img.src = 'animals/land/mouse_tier1.png';
+    img.src = MOUSE_SPRITE_PATH;
   },
   _buildCollisionSamplesFromImage(img) {
     const w = this.imgWidth;
@@ -150,6 +157,8 @@ const game = {
   showMinimapChunkBorders: false,
   /** When true, minimap draws resource-spawner tier (1–3) on each chunk (see /st, /ht). */
   showMinimapChunkTiers: false,
+  /** When true, minimap marks fruit trees: banana=yellow, coconut=brown (see /show ft, /hide ft). */
+  showMinimapFruitTrees: false,
 };
 
 // Player class
@@ -331,12 +340,23 @@ class Player {
     }
 
     const hillResolved = game.map.resolvePlayerHillCollision(this.x, this.y, this.angle, {
-      imgW: PlayerSprite.imgWidth || 352,
-      imgH: PlayerSprite.imgHeight || 491,
+      imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
+      imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
       cameraScale: game.camera.scale
     });
-    this.x = hillResolved.x;
-    this.y = hillResolved.y;
+    const mushResolved = FoodSystem.resolvePlayerMushroomBushCollision(
+      game.map,
+      hillResolved.x,
+      hillResolved.y,
+      this.angle,
+      {
+        imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
+        imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
+        cameraScale: game.camera.scale
+      }
+    );
+    this.x = mushResolved.x;
+    this.y = mushResolved.y;
 
     // Bounds
     this.x = Math.max(this.size, Math.min(game.map.width - this.size, this.x));
@@ -347,13 +367,11 @@ class Player {
     this.water = 100;
   }
 
-  // World position of the mouse center (white circle) – offset from pivot by sprite CIRCLE_CENTER
+  // World position of the mouse body center (contour circle center) – offset from pivot
   getCenter() {
-    const imgW = PlayerSprite.imgWidth || 352;
-    const imgH = PlayerSprite.imgHeight || 491;
-    const CIRCLE_CENTER_X = 176;
-    const CIRCLE_CENTER_Y = 247;
-    const offsetWorld = (CIRCLE_CENTER_Y - imgH / 2) * (TILE_SIZE / imgH);
+    const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+    const circleCenterY = imgH / 2;
+    const offsetWorld = (circleCenterY - imgH / 2) * (TILE_SIZE / imgH);
     return {
       x: this.x - Math.sin(this.angle) * offsetWorld,
       y: this.y + Math.cos(this.angle) * offsetWorld
@@ -367,20 +385,17 @@ class Player {
   draw(ctx, camera) {
     const sx = (this.x - camera.x) * camera.scale + ctx.canvas.width / 2;
     const sy = (this.y - camera.y) * camera.scale + ctx.canvas.height / 2;
-    const imgW = PlayerSprite.imgWidth || 352;
-    const imgH = PlayerSprite.imgHeight || 491;
-    const CIRCLE_CENTER_X = 176;
-    const CIRCLE_CENTER_Y = 247;
+    const imgW = PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
+    const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
     const tileOnScreen = TILE_SIZE * camera.scale;
     const scale = tileOnScreen / imgH;
     const MOUSE_W = imgW * scale;
     const MOUSE_H = tileOnScreen;
-    const mouseCircleRadius = (imgW / 2) * scale;
-    const contourRadius = mouseCircleRadius + 5;
+    const contourRadius = (MOUSE_CONTOUR_DIAMETER_PX / 2) * scale;
     const imgOffsetX = -(imgW / 2) * scale;
     const imgOffsetY = -(imgH / 2) * scale;
-    const contourCx = (CIRCLE_CENTER_X - imgW / 2) * scale;
-    const contourCy = (CIRCLE_CENTER_Y - imgH / 2) * scale;
+    const contourCx = 0;
+    const contourCy = 0;
 
     ctx.save();
     ctx.globalAlpha = 1;
@@ -776,6 +791,14 @@ function executeCommand(cmd) {
     game.showMinimapChunkTiers = false;
     return;
   }
+  if (name === '/show' && parts[1] && parts[1].toLowerCase() === 'ft') {
+    game.showMinimapFruitTrees = true;
+    return;
+  }
+  if (name === '/hide' && parts[1] && parts[1].toLowerCase() === 'ft') {
+    game.showMinimapFruitTrees = false;
+    return;
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -791,7 +814,7 @@ document.addEventListener('keydown', e => {
 
 if (chatInput) {
   const defaultPlaceholder =
-    'Commands: /tp x y, /pos, /sb (chunk grid), /hb (hide grid), /st (chunk tiers), /ht (hide tiers)';
+    'Commands: /tp x y, /pos, /sb, /hb, /st, /ht, /show ft, /hide ft';
   chatInput.setAttribute('data-default-placeholder', chatInput.placeholder || defaultPlaceholder);
   chatInput.addEventListener('keydown', e => {
     if (e.code === 'Enter') {
@@ -836,6 +859,19 @@ function updateUI() {
   }
 }
 
+function updateFpsCounter() {
+  if (!fpsCounterEl) return;
+  const now = performance.now();
+  if (fpsState.windowStart === 0) fpsState.windowStart = now;
+  fpsState.frameCount++;
+  const elapsed = now - fpsState.windowStart;
+  if (elapsed < FPS_UPDATE_INTERVAL_MS) return;
+  const fps = Math.round((fpsState.frameCount * 1000) / elapsed);
+  fpsCounterEl.textContent = fps + ' FPS';
+  fpsState.frameCount = 0;
+  fpsState.windowStart = now;
+}
+
 // Main loop
 function gameLoop(timestamp) {
   if (!game.ready || !game.map) {
@@ -851,6 +887,7 @@ function gameLoop(timestamp) {
       ctx.textAlign = 'center';
       ctx.fillText('Error: ' + game.initError, canvas.width / 2, canvas.height / 2 + 40);
     }
+    updateFpsCounter();
     requestAnimationFrame(gameLoop);
     return;
   }
@@ -882,38 +919,16 @@ function gameLoop(timestamp) {
       game.camera.scale = getDefaultScale();
       game.cameraScaleInitialized = true;
     }
-    const waterPelletViewBounds = getWaterPelletViewBounds(
-      game.camera,
-      canvas.width,
-      canvas.height,
-      WATER_PELLET_VIEW_MARGIN_PX
-    );
-    game.map.updateWaterSpotPellets(nowMs, waterPelletViewBounds);
-    game.map.consumeWaterSpotPelletsIfOverlapping(
+    const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
+    const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
+    FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player.x, game.player.y);
+    FoodSystem.consumeOverlapping(
+      game.map,
       game.player,
       timeSec,
       {
-        imgW: PlayerSprite.imgWidth || 352,
-        imgH: PlayerSprite.imgHeight || 491,
-        collisionSamples: PlayerSprite.collisionSamples
-      },
-      nowMs
-    );
-    const planktonViewBounds = getWaterPelletViewBounds(
-      game.camera,
-      canvas.width,
-      canvas.height,
-      typeof PLANKTON_PELLET_VIEW_MARGIN_PX !== 'undefined'
-        ? PLANKTON_PELLET_VIEW_MARGIN_PX
-        : WATER_PELLET_VIEW_MARGIN_PX
-    );
-    game.map.updatePlanktonSpawnerPellets(nowMs, planktonViewBounds);
-    game.map.consumePlanktonSpawnerPelletsIfOverlapping(
-      game.player,
-      timeSec,
-      {
-        imgW: PlayerSprite.imgWidth || 352,
-        imgH: PlayerSprite.imgHeight || 491,
+        imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
+        imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
         collisionSamples: PlayerSprite.collisionSamples
       },
       nowMs
@@ -931,6 +946,10 @@ function gameLoop(timestamp) {
       drawPlayerBelowHills: (c) => game.player.draw(c, game.camera)
     });
     game.map.drawBerryBushesLayer(ctx, game.camera, timeSec);
+    if (typeof FoodSystem !== 'undefined') {
+      FoodSystem.drawMushroomBushesAboveBerryLayer(ctx, game.map, game.camera, timeSec);
+      FoodSystem.drawTreeFruit(ctx, game.map, game.camera, timeSec);
+    }
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
     if (game.floatingMessage && performance.now() < game.floatingMessage.until) {
       const msg = game.floatingMessage;
@@ -964,7 +983,9 @@ function gameLoop(timestamp) {
           center.x,
           center.y,
           game.showMinimapChunkBorders,
-          game.showMinimapChunkTiers
+          game.showMinimapChunkTiers,
+          false,
+          game.showMinimapFruitTrees
         );
       }
     }
@@ -976,6 +997,7 @@ function gameLoop(timestamp) {
     ctx.fillText('Draw error: ' + (err.message || err), 20, 40);
   }
   updateUI();
+  updateFpsCounter();
 
   requestAnimationFrame(gameLoop);
 }

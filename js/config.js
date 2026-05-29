@@ -104,6 +104,11 @@ const FOOD_TYPES = {
 // Oceans: 70 tiles wide (tx 0-69 and 230-299); lake_tile vertical strips at tx 70 and 229; land tx 71-228
 // Arctic: 35 rows at top; land/arctic boundary at user y = 215; horizontal lake_tile at y = 215 (internal layout matches draw)
 const TILE_SIZE = 100;
+/** Player mouse sprite (500×500); contour overlay diameter in sprite pixel space. */
+const MOUSE_SPRITE_PATH = 'animals/land/mouse.png';
+const MOUSE_SPRITE_REF_WIDTH = 500;
+const MOUSE_SPRITE_REF_HEIGHT = 500;
+const MOUSE_CONTOUR_DIAMETER_PX = 390;
 /** Max camera zoom-in (world units per screen px); must match game zoom cap. Plankton sprite uses this for consistent on-screen size. */
 const CAMERA_MAX_SCALE = 3;
 const MAP_TILES_W = 300;
