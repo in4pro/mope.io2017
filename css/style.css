@@ -6,7 +6,7 @@
 
 body {
   background: #1a1a2e;
-  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-family: 'Liberation Serif', serif;
   overflow: hidden;
   display: flex;
   flex-direction: column;
@@ -57,7 +57,7 @@ body {
 #fps-counter {
   color: #fff;
   font-size: 12px;
-  font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+  font-family: 'Liberation Serif', serif;
   text-align: right;
   margin-top: 4px;
   white-space: nowrap;
@@ -65,13 +65,84 @@ body {
   text-shadow: 0 1px 2px rgba(0, 0, 0, 0.8);
 }
 
-/* XP bar, water bar, and "YOU" text - explicitly hidden */
-#xp-bar, #water-bar, #player-label, .xp-bar, .water-bar, .player-name, [data-ui="xp"], [data-ui="water"], [data-ui="you"] {
+/* Bottom HUD: water + XP bars (Mope.io style) */
+#hud-bottom {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  pointer-events: none;
+  z-index: 20;
+}
+
+.hud-bar {
+  position: relative;
+  overflow: hidden;
+}
+
+.hud-bar-water {
+  transform: translateY(-13px);
+}
+
+.hud-bar-xp {
+  transform: translateY(-5px);
+}
+
+.hud-bar-track {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.hud-bar-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  z-index: 1;
+}
+
+.hud-bar-fill-water {
+  background: #4a6ed1;
+}
+
+.hud-bar-lava .hud-bar-fill-water {
+  background: #ff6b35;
+}
+
+.hud-bar-fill-xp {
+  background: #f7b54d;
+}
+
+.hud-bar-label {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: #fff;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: clamp(15px, 2.1vh, 21px);
+  font-weight: 400;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.hud-bar-xp .hud-bar-label {
+  font-size: clamp(14px, 2vh, 20px);
+}
+
+/* Legacy HUD selectors — keep hidden */
+#player-label, .player-name, [data-ui="you"] {
   display: none !important;
   visibility: hidden !important;
 }
 
-/* Top-left HUD: water drop, upgrade text, death message - hidden */
 #hud-status, #hud-left, .hud-status, .hud-message, .status-text {
   display: none !important;
   visibility: hidden !important;

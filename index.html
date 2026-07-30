@@ -11,6 +11,18 @@
     <canvas id="game-canvas"></canvas>
     
     <div id="ui-overlay">
+      <div id="hud-bottom">
+        <div id="water-bar" class="hud-bar hud-bar-water">
+          <div class="hud-bar-track"></div>
+          <div class="hud-bar-fill hud-bar-fill-water"></div>
+          <span class="hud-bar-label" id="water-bar-label">WATER</span>
+        </div>
+        <div id="xp-bar" class="hud-bar hud-bar-xp">
+          <div class="hud-bar-track"></div>
+          <div class="hud-bar-fill hud-bar-fill-xp"></div>
+          <span class="hud-bar-label" id="xp-bar-label"></span>
+        </div>
+      </div>
       <div id="hud-status" style="display:none"></div>
       <div id="minimap-container">
         <canvas id="minimap"></canvas>
@@ -26,8 +38,9 @@
   <script src="js/config.js"></script>
   <script src="js/textures.js"></script>
   <script src="js/hills-minimap-layout.js"></script>
-  <script src="js/map.js"></script>
+  <script src="js/map-perf.js"></script>
+  <script src="js/map.js?v=20260728d"></script>
   <script src="js/food-system.js"></script>
-  <script src="js/game.js"></script>
+  <script src="js/game.js?v=20260728d"></script>
 </body>
 </html>

@@ -17,7 +17,8 @@ const TIERS = [
   { min: 200000, max: 500000, name: 'Tier 13' },
   { min: 500000, max: 1000000, name: 'Tier 14' },
   { min: 1000000, max: 10000000, name: 'Tier 15' },
-  { min: 10000000, max: Infinity, name: 'Tier 16' }
+  { min: 10000000, max: 20000000, name: 'Tier 16' },
+  { min: 20000000, max: Infinity, name: 'Tier 17' }
 ];
 
 // Land animals with tier and upgrade options
@@ -44,42 +45,42 @@ const LAND_ANIMALS = {
   dragon: { tier: 15, xp: 1000000, speed: 1.5, color: '#DC143C', size: 70, ability: 'fire' }
 };
 
-// Ocean animals
+// Ocean animals — base size / POV match land counterpart on the same tier (see animals.md)
 const OCEAN_ANIMALS = {
-  shrimp: { tier: 1, xp: 0, speed: 1, color: '#FF7F50', size: 10, ability: 'sprint_injured' },
+  shrimp: { tier: 1, xp: 0, speed: 1, color: '#FF7F50', size: 12, ability: 'sprint_injured' },
   trout: { tier: 2, xp: 50, speed: 1.15, color: '#4682B4', size: 14, ability: 'sprint' },
-  crab: { tier: 3, xp: 200, speed: 1.1, color: '#DC143C', size: 16, ability: 'shell' },
-  seahorse: { tier: 4, xp: 450, speed: 1.25, color: '#FF69B4', size: 18, ability: 'boost' },
-  squid: { tier: 5, xp: 1000, speed: 1.2, color: '#4B0082', size: 22, ability: 'ink' },
-  jellyfish: { tier: 6, xp: 2100, speed: 1.1, color: '#E6E6FA', size: 24, ability: 'sting' },
+  crab: { tier: 3, xp: 200, speed: 1.1, color: '#DC143C', size: 18, ability: 'shell' },
+  seahorse: { tier: 4, xp: 450, speed: 1.25, color: '#FF69B4', size: 20, ability: 'boost' },
+  squid: { tier: 5, xp: 1000, speed: 1.2, color: '#4B0082', size: 24, ability: 'ink' },
+  jellyfish: { tier: 6, xp: 2100, speed: 1.1, color: '#E6E6FA', size: 22, ability: 'sting' },
   turtle: { tier: 7, xp: 4200, speed: 1.1, color: '#228B22', size: 28, ability: 'shell' },
-  stingray: { tier: 8, xp: 7900, speed: 1.3, color: '#2F4F4F', size: 32, ability: 'shock' },
-  pufferfish: { tier: 9, xp: 15000, speed: 1.2, color: '#FFD700', size: 30, ability: 'puff' },
-  swordfish: { tier: 10, xp: 28500, speed: 1.45, color: '#87CEEB', size: 38, ability: 'charge' },
-  octopus: { tier: 11, xp: 54000, speed: 1.35, color: '#8B4513', size: 42, ability: 'disguise' },
-  shark: { tier: 12, xp: 105000, speed: 1.5, color: '#708090', size: 48, ability: 'dive' },
-  killerwhale: { tier: 13, xp: 200000, speed: 1.4, color: '#000000', size: 52, ability: 'wave' },
-  bluewhale: { tier: 14, xp: 500000, speed: 1.3, color: '#4169E1', size: 62, ability: 'tail_slap' },
-  kraken: { tier: 15, xp: 1000000, speed: 1.45, color: '#2F4F4F', size: 68, ability: 'whirlpool' }
+  stingray: { tier: 8, xp: 7900, speed: 1.3, color: '#2F4F4F', size: 30, ability: 'shock' },
+  pufferfish: { tier: 9, xp: 15000, speed: 1.2, color: '#FFD700', size: 34, ability: 'puff' },
+  swordfish: { tier: 10, xp: 28500, speed: 1.45, color: '#87CEEB', size: 42, ability: 'charge' },
+  octopus: { tier: 11, xp: 54000, speed: 1.35, color: '#8B4513', size: 46, ability: 'disguise' },
+  shark: { tier: 12, xp: 105000, speed: 1.5, color: '#708090', size: 50, ability: 'dive' },
+  killer_whale: { tier: 13, xp: 200000, speed: 1.4, color: '#000000', size: 54, ability: 'wave' },
+  blue_whale: { tier: 14, xp: 500000, speed: 1.3, color: '#4169E1', size: 60, ability: 'tail_slap' },
+  kraken: { tier: 15, xp: 1000000, speed: 1.45, color: '#2F4F4F', size: 70, ability: 'whirlpool' }
 };
 
-// Arctic animals
+// Arctic animals — base size / POV match land counterpart on the same tier (see animals.md)
 const ARCTIC_ANIMALS = {
   chipmunk: { tier: 1, xp: 0, speed: 1, color: '#8B4513', size: 12, ability: 'climb' },
-  arctichare: { tier: 2, xp: 50, speed: 1.1, color: '#F5F5F5', size: 14, ability: 'burrow' },
+  arctic_hare: { tier: 2, xp: 50, speed: 1.1, color: '#F5F5F5', size: 14, ability: 'burrow' },
   penguin: { tier: 3, xp: 200, speed: 1.2, color: '#2F4F4F', size: 18, ability: 'slide' },
-  seal: { tier: 4, xp: 450, speed: 1.25, color: '#A9A9A9', size: 22, ability: 'slide' },
-  reindeer: { tier: 5, xp: 1000, speed: 1.3, color: '#8B4513', size: 26, ability: 'snow' },
-  arcticfox: { tier: 6, xp: 2100, speed: 1.35, color: '#E6E6FA', size: 24, ability: 'pull_hole' },
-  muskox: { tier: 7, xp: 4200, speed: 1.4, color: '#4A4A4A', size: 30, ability: 'dash' },
-  walrus: { tier: 8, xp: 7900, speed: 1.3, color: '#808080', size: 36, ability: 'slide' },
-  snowleopard: { tier: 9, xp: 15000, speed: 1.45, color: '#E6E6FA', size: 34, ability: 'boost' },
-  wolf: { tier: 10, xp: 28500, speed: 1.4, color: '#C0C0C0', size: 40, ability: 'roar' },
-  polarbear: { tier: 11, xp: 54000, speed: 1.35, color: '#F5F5F5', size: 46, ability: 'claw' },
-  wolverine: { tier: 12, xp: 105000, speed: 1.4, color: '#2F4F4F', size: 42, ability: 'roar' },
-  sabertooth: { tier: 13, xp: 200000, speed: 1.45, color: '#D2691E', size: 48, ability: 'double_claw' },
-  mammoth: { tier: 14, xp: 500000, speed: 1.3, color: '#8B7355', size: 58, ability: 'snowball' },
-  yeti: { tier: 15, xp: 1000000, speed: 1.5, color: '#F0F8FF', size: 66, ability: 'freeze' }
+  seal: { tier: 4, xp: 450, speed: 1.25, color: '#A9A9A9', size: 20, ability: 'slide' },
+  reindeer: { tier: 5, xp: 1000, speed: 1.3, color: '#8B4513', size: 24, ability: 'snow' },
+  arctic_fox: { tier: 6, xp: 2100, speed: 1.35, color: '#E6E6FA', size: 22, ability: 'pull_hole' },
+  muskox: { tier: 7, xp: 4200, speed: 1.4, color: '#4A4A4A', size: 28, ability: 'dash' },
+  wolf: { tier: 8, xp: 7900, speed: 1.4, color: '#C0C0C0', size: 30, ability: 'roar' },
+  snow_leopard: { tier: 9, xp: 15000, speed: 1.45, color: '#E6E6FA', size: 30, ability: 'boost' },
+  walrus: { tier: 10, xp: 28500, speed: 1.3, color: '#808080', size: 42, ability: 'slide' },
+  polar_bear: { tier: 11, xp: 54000, speed: 1.35, color: '#F5F5F5', size: 42, ability: 'claw' },
+  wolverine: { tier: 12, xp: 105000, speed: 1.4, color: '#2F4F4F', size: 50, ability: 'roar' },
+  sabertooth_tiger: { tier: 13, xp: 200000, speed: 1.45, color: '#D2691E', size: 54, ability: 'double_claw' },
+  mammoth: { tier: 14, xp: 500000, speed: 1.3, color: '#8B7355', size: 60, ability: 'snowball' },
+  yeti: { tier: 15, xp: 1000000, speed: 1.5, color: '#F0F8FF', size: 70, ability: 'freeze' }
 };
 
 // Food definitions
@@ -98,6 +99,77 @@ const FOOD_TYPES = {
   meat_large: { xp: 80, color: '#800000', size: 14 }
 };
 
+/** Minimum tier required to consume each food (all foods cap at tier 16). See animals.md. */
+const FOOD_MIN_TIER = {
+  water_drop: 1,
+  berry: 1,
+  plankton: 1,
+  carrot: 2,
+  mushroom_brown: 3,
+  blackberry: 3,
+  seaweed: 3,
+  lilypad: 5,
+  cloudberry: 5,
+  mushroom_red: 6,
+  kelp: 6,
+  starfish: 6,
+  watermelon_slice: 6,
+  pear: 7,
+  arctic_nut: 7,
+  mushroom_bush: 7,
+  banana: 9,
+  coconut: 9,
+  clam: 9,
+  watermelon: 9,
+  conch: 11
+};
+
+/** Map food item `kind` → FOOD_MIN_TIER key (arctic/island variants share land keys). */
+const FOOD_KIND_TO_CONSUMPTION_KEY = {
+  water_drop: 'water_drop',
+  berry: 'berry',
+  land_berry: 'berry',
+  plankton: 'plankton',
+  carrot: 'carrot',
+  mushroom_brown: 'mushroom_brown',
+  arctic_mushroom_brown: 'mushroom_brown',
+  blackberry: 'blackberry',
+  island_blackberry: 'blackberry',
+  arctic_blackberry: 'blackberry',
+  seaweed: 'seaweed',
+  lilypad: 'lilypad',
+  arctic_cloudberry: 'cloudberry',
+  mushroom_red: 'mushroom_red',
+  arctic_mushroom_red: 'mushroom_red',
+  kelp: 'kelp',
+  starfish: 'starfish',
+  watermelon_slice: 'watermelon_slice',
+  pear: 'pear',
+  island_pear: 'pear',
+  arctic_pear: 'pear',
+  arctic_nut: 'arctic_nut',
+  banana: 'banana',
+  coconut: 'coconut',
+  clam: 'clam',
+  watermelon: 'watermelon',
+  conch: 'conch'
+};
+
+function foodConsumptionKeyForKind(kind) {
+  return FOOD_KIND_TO_CONSUMPTION_KEY[kind] || kind;
+}
+
+function foodCanConsumeByTier(kind, tier) {
+  const key = foodConsumptionKeyForKind(kind);
+  const minTier = FOOD_MIN_TIER[key];
+  if (minTier == null) return true;
+  return tier >= minTier && tier <= 16;
+}
+
+function foodEdibleImagePath(basePath) {
+  return basePath.replace(/\.png$/i, '_edible.png');
+}
+
 // Map config - tile-based: 300x250 tiles, 100px each
 // TILE COORDINATES: bottom-left (0,0), top-right (299,249). Center (150,125). x right, y up.
 // PIXEL COORDINATES: (0,0)=bottom-left, (29999,24999)=top-right.
@@ -108,7 +180,141 @@ const TILE_SIZE = 100;
 const MOUSE_SPRITE_PATH = 'animals/land/mouse.png';
 const MOUSE_SPRITE_REF_WIDTH = 500;
 const MOUSE_SPRITE_REF_HEIGHT = 500;
-const MOUSE_CONTOUR_DIAMETER_PX = 390;
+/** Body circle diameter on 500×500 sprite; scales proportionally with image size (334 → 33.4 at 50×50). */
+const PLAYER_BODY_DIAMETER_REF_PX = 334;
+/** Ring lip beyond body at 500×500 ref (diameter px); thickness is half in world space. */
+const PLAYER_CONTOUR_DIAMETER_OFFSET_PX = 10;
+/** Pulse adds this many diameter px at peak (500×500 ref). */
+const PLAYER_CONTOUR_DIAMETER_PULSE_PX = 4;
+const MOUSE_CONTOUR_PULSE_HZ = 0.5;
+/** Ring thickness in world px: mouse–pig (tier ≤3) vs mole and above. */
+const PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD = 5;
+const PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD = 7;
+const PIG_ANIMAL_TIER = 3;
+/** Pulse adds this much world px to ring thickness at peak (0 = fixed 5 px ring). */
+const PLAYER_CONTOUR_RING_PULSE_WORLD = 0;
+/** @deprecated */
+const MOUSE_CONTOUR_DIAMETER_MIN_PX =
+  PLAYER_BODY_DIAMETER_REF_PX + PLAYER_CONTOUR_DIAMETER_OFFSET_PX;
+const MOUSE_CONTOUR_DIAMETER_MAX_PX =
+  MOUSE_CONTOUR_DIAMETER_MIN_PX + PLAYER_CONTOUR_DIAMETER_PULSE_PX;
+
+function computePlayerContourPulseT(timeSec) {
+  const t = timeSec != null ? timeSec : performance.now() / 1000;
+  return 0.5 + 0.5 * Math.sin(t * Math.PI * 2 * MOUSE_CONTOUR_PULSE_HZ - Math.PI / 2);
+}
+
+function getPlayerSpriteRadiusPx(animal) {
+  if (typeof PlayerSprite !== 'undefined' && PlayerSprite.getSpriteRadiusPx) {
+    return PlayerSprite.getSpriteRadiusPx(animal);
+  }
+  return MOUSE_SPRITE_REF_HEIGHT / 2;
+}
+
+function getPlayerSpriteImageHeight(animal) {
+  if (typeof PlayerSprite !== 'undefined') {
+    const img = PlayerSprite.getImage(animal);
+    if (img) return img.naturalHeight || img.height;
+  }
+  return MOUSE_SPRITE_REF_HEIGHT;
+}
+
+/** Body circle diameter in sprite pixel space; 334 px at 500×500, scales with img height. */
+function getPlayerBodyDiameterSpritePx(animal, imgHeight) {
+  const h =
+    imgHeight > 0 ? imgHeight : getPlayerSpriteImageHeight(animal) || MOUSE_SPRITE_REF_HEIGHT;
+  return (PLAYER_BODY_DIAMETER_REF_PX * h) / MOUSE_SPRITE_REF_HEIGHT;
+}
+
+function getPlayerDrawScaleWorld(visualTileScale, imgHeight) {
+  const imgH = imgHeight > 0 ? imgHeight : MOUSE_SPRITE_REF_HEIGHT;
+  const tiles = visualTileScale != null ? visualTileScale : 1;
+  return (TILE_SIZE * tiles) / imgH;
+}
+
+function getPlayerBodyRadiusWorld(animal, visualTileScale, imgHeight) {
+  const bodyDiam = getPlayerBodyDiameterSpritePx(animal, imgHeight);
+  const drawScaleWorld = getPlayerDrawScaleWorld(visualTileScale, imgHeight);
+  return (bodyDiam / 2) * drawScaleWorld;
+}
+
+function getPlayerContourRingThicknessWorld(timeSec, animal) {
+  const pulse = computePlayerContourPulseT(timeSec);
+  const tier = animal ? getAnimalConfigTier(animal) : 1;
+  const base =
+    tier > PIG_ANIMAL_TIER
+      ? PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD
+      : PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD;
+  return base + PLAYER_CONTOUR_RING_PULSE_WORLD * pulse;
+}
+
+function getPlayerContourRingThicknessScreenPx(animal, timeSec) {
+  const tier = animal ? getAnimalConfigTier(animal) : 1;
+  return tier > PIG_ANIMAL_TIER
+    ? PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD
+    : PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD;
+}
+
+function getPlayerContourOuterRadiusWorld(animal, visualTileScale, imgHeight, timeSec) {
+  return (
+    getPlayerBodyRadiusWorld(animal, visualTileScale, imgHeight) +
+    getPlayerContourRingThicknessWorld(timeSec, animal)
+  );
+}
+
+function getPlayerContourMaxDiameterSpritePx(animal, imgHeight) {
+  const imgH = imgHeight > 0 ? imgHeight : MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = computePlayerVisualTileScale(animal, 0);
+  const innerR = getPlayerBodyDiameterSpritePx(animal, imgH) / 2;
+  const drawScaleWorld = getPlayerDrawScaleWorld(visualTiles, imgH);
+  const maxThicknessSprite =
+    getPlayerContourRingThicknessWorld(0, animal) / drawScaleWorld;
+  return (innerR + maxThicknessSprite) * 2;
+}
+
+function computePlayerContourRadiusWorld(
+  animal,
+  xp,
+  tileSize,
+  timeSec,
+  visualTileScale
+) {
+  const imgH = getPlayerSpriteImageHeight(animal);
+  const tiles =
+    visualTileScale != null ? visualTileScale : computePlayerVisualTileScale(animal, xp);
+  return getPlayerContourOuterRadiusWorld(animal, tiles, imgH, timeSec);
+}
+
+function computePlayerBodyRadiusScreenPx(animal, visualTileScale, imgHeight, cameraScale) {
+  const scale = cameraScale > 0 ? cameraScale : 1;
+  return getPlayerBodyRadiusWorld(animal, visualTileScale, imgHeight) * scale;
+}
+
+function computePlayerContourRingThicknessScreenPx(timeSec, cameraScale, animal) {
+  const scale = cameraScale > 0 ? cameraScale : 1;
+  return getPlayerContourRingThicknessWorld(timeSec, animal) * scale;
+}
+
+/** Outer contour radius in screen px (matches Player.draw ring). */
+function computePlayerContourRadiusScreenPx(animal, visualTileScale, imgHeight, cameraScale, timeSec) {
+  const inner = computePlayerBodyRadiusScreenPx(animal, visualTileScale, imgHeight, cameraScale);
+  const thickness = computePlayerContourRingThicknessScreenPx(timeSec, cameraScale, animal);
+  return inner + thickness;
+}
+
+/** Draw green body ring in screen px (upgrade brackets, etc.). */
+function drawPlayerContourRingScreen(ctx, cx, cy, animal, imgDisplayPx, color) {
+  const bodyDiam =
+    PLAYER_BODY_DIAMETER_REF_PX * (imgDisplayPx / MOUSE_SPRITE_REF_HEIGHT);
+  const innerR = bodyDiam / 2;
+  const thickness = getPlayerContourRingThicknessScreenPx(animal, 0);
+  const outerR = innerR + thickness;
+  ctx.fillStyle = color || '#09992f';
+  ctx.beginPath();
+  ctx.arc(cx, cy, outerR, 0, Math.PI * 2);
+  ctx.arc(cx, cy, innerR, 0, Math.PI * 2, true);
+  ctx.fill('evenodd');
+}
 /** Max camera zoom-in (world units per screen px); must match game zoom cap. Plankton sprite uses this for consistent on-screen size. */
 const CAMERA_MAX_SCALE = 3;
 const MAP_TILES_W = 300;
@@ -159,7 +365,233 @@ function getTier(xp) {
 }
 
 function formatXP(xp) {
-  if (xp >= 1000000) return (xp / 1000000).toFixed(2) + 'm';
-  if (xp >= 1000) return (xp / 1000).toFixed(1) + 'K';
+  if (xp >= 1000000) return (xp / 1000000).toFixed(2).replace(/\.?0+$/, '') + 'M';
+  if (xp >= 1000) return (xp / 1000).toFixed(1).replace(/\.0$/, '') + 'K';
   return Math.floor(xp).toString();
+}
+
+/** +1 size per this much total XP, capped (see animals.md). */
+const ANIMAL_SIZE_XP_DIVISOR = 30000;
+const ANIMAL_SIZE_XP_BONUS_CAP = 10;
+
+/** Baseline visual size in tiles (tier-1 reference). */
+const MOUSE_VISUAL_TILES_MIN = 0.96;
+const MOUSE_VISUAL_TILES_MAX = 1.6;
+const MOUSE_VISUAL_TILES_GROWTH_RATIO = MOUSE_VISUAL_TILES_MAX / MOUSE_VISUAL_TILES_MIN;
+
+/** Zebra baseline max; each tier after zebra adds +0.02 tiles to max (through hippo). */
+const ZEBRA_VISUAL_TILES_MAX = 3.12;
+const VISUAL_TILES_MAX_STEP_AFTER_ZEBRA = 0.02;
+
+/** Per-animal visual tile bounds while on that tier. Others scale from base size × baseline. */
+const ANIMAL_VISUAL_TILES = {
+  mouse: { min: 0.96, max: 1.6 },
+  rabbit: { min: 0.96, max: 1.84 },
+  pig: { min: 1.44, max: 3.06 },
+  mole: { min: 1.6, max: 3.02 },
+  deer: { min: 2.4, max: 2.94 },
+  fox: { min: 2.44, max: 3.06 },
+  zebra: { min: 2.24, max: ZEBRA_VISUAL_TILES_MAX },
+  cheetah: { min: 2.4, max: ZEBRA_VISUAL_TILES_MAX + VISUAL_TILES_MAX_STEP_AFTER_ZEBRA },
+  gorilla: { min: 2.6, max: 3.34 },
+  lion: { min: 2.6, max: 3.34 },
+  bear: { min: 2.64, max: 3.5 },
+  crocodile: { min: 2.8, max: 3.42 },
+  rhino: { min: 2.84, max: 3.72 },
+  cobra: { min: 2.7, max: 3.72 },
+  hippo: { min: 2.88, max: 3.8 },
+  boa: { min: 2.8, max: 3.8 },
+  spider: { min: 2.08, max: 3.8 },
+  elephant: { min: 4.84, max: 6.65 },
+  dragon: { min: 3.96, max: 5.77 },
+  black_dragon: { min: 4.0, max: 5.81 },
+  shrimp: { min: 0.96, max: 1.6 },
+  trout: { min: 0.96, max: 1.84 },
+  crab: { min: 1.44, max: 3.06 },
+  seahorse: { min: 1.6, max: 3.02 },
+  squid: { min: 2.4, max: 2.94 },
+  jellyfish: { min: 1.44, max: 3.14 },
+  turtle: { min: 2.24, max: 3.14 },
+  stingray: { min: 2.4, max: ZEBRA_VISUAL_TILES_MAX + VISUAL_TILES_MAX_STEP_AFTER_ZEBRA },
+  pufferfish: { min: 1.8, max: 3.34 },
+  swordfish: { min: 2.64, max: 3.38 },
+  octopus: { min: 2.8, max: 3.42 },
+  shark: { min: 2.6, max: 3.46 },
+  killer_whale: { min: 2.72, max: 3.92 },
+  blue_whale: { min: 4.84, max: 6.65 },
+  kraken: { min: 3.96, max: 5.77 },
+  chipmunk: { min: 0.96, max: 1.6 },
+  arctic_hare: { min: 0.96, max: 1.84 },
+  penguin: { min: 1.44, max: 3.06 },
+  seal: { min: 1.6, max: 3.02 },
+  reindeer: { min: 2.4, max: 2.94 },
+  arctic_fox: { min: 2.44, max: 3.06 },
+  muskox: { min: 2.24, max: 3.12 },
+  wolf: { min: 2.4, max: 3.14 },
+  snow_leopard: { min: 2.4, max: 3.14 },
+  walrus: { min: 2.64, max: 3.5 },
+  polar_bear: { min: 2.64, max: 3.5 },
+  wolverine: { min: 2.6, max: 3.46 },
+  sabertooth_tiger: { min: 2.72, max: 3.92 },
+  mammoth: { min: 4.84, max: 6.65 },
+  yeti: { min: 3.8, max: 5.61 }
+};
+
+const VISUAL_TILES_STEP_AFTER_GORILLA = 0.04;
+const VISUAL_TILES_GORILLA_CHAIN = [];
+const VISUAL_TILES_GORILLA_CHAIN_OFFSET = 7;
+
+function getGorillaVisualTileBounds() {
+  const scale = getAnimalBaseSize('gorilla') / MOUSE_BASE_SIZE;
+  const min = scale * MOUSE_VISUAL_TILES_MIN;
+  return { min, max: min * MOUSE_VISUAL_TILES_GROWTH_RATIO };
+}
+
+/** Ease-in power curve: ~40% of min→max size at tier midpoint (0.5^p = 0.40). */
+const TIER_VISUAL_GROWTH_EASE_POWER = Math.log(0.4) / Math.log(0.5);
+
+function tierVisualGrowthEase(t) {
+  t = Math.max(0, Math.min(1, t));
+  return Math.pow(t, TIER_VISUAL_GROWTH_EASE_POWER);
+}
+
+function computeTierVisualTileScale(xp, tierMinXp, tierMaxXp, minTiles, maxTiles) {
+  const span = tierMaxXp - tierMinXp;
+  if (span <= 0) return xp >= tierMinXp ? maxTiles : minTiles;
+  const t = (xp - tierMinXp) / span;
+  const eased = tierVisualGrowthEase(Math.max(0, Math.min(1, t)));
+  return minTiles + (maxTiles - minTiles) * eased;
+}
+
+function getTierVisualXpBounds(tier) {
+  const idx = Math.max(0, Math.min(TIERS.length - 1, tier - 1));
+  const tierMinXp = TIERS[idx].min;
+  if (tier >= TIERS.length) {
+    return { tierMinXp, tierMaxXp: tierMinXp };
+  }
+  return { tierMinXp, tierMaxXp: TIERS[tier].min - 1 };
+}
+
+function getAnimalVisualTileBounds(animal) {
+  const explicit = ANIMAL_VISUAL_TILES[animal];
+  if (explicit) return explicit;
+  const chainIdx = VISUAL_TILES_GORILLA_CHAIN.indexOf(animal);
+  if (chainIdx >= 0) {
+    const g = getGorillaVisualTileBounds();
+    const d = (VISUAL_TILES_GORILLA_CHAIN_OFFSET + chainIdx) * VISUAL_TILES_STEP_AFTER_GORILLA;
+    return { min: g.min + d, max: g.max + d };
+  }
+  const baseSize = getAnimalBaseSize(animal);
+  const scale = baseSize / MOUSE_BASE_SIZE;
+  const min = scale * MOUSE_VISUAL_TILES_MIN;
+  const max = min * MOUSE_VISUAL_TILES_GROWTH_RATIO;
+  return { min, max };
+}
+
+/** On-screen / world sprite extent in tiles (eased growth within current animal tier). */
+function getAnimalConfigTier(animal) {
+  if (animal === 'black_dragon') return 16;
+  const def = LAND_ANIMALS[animal] || OCEAN_ANIMALS[animal] || ARCTIC_ANIMALS[animal];
+  return def ? def.tier : 1;
+}
+
+/** Cap XP used for size/POV growth until the player picks the next tier upgrade. */
+function getEffectiveXpForAnimalTier(animal, xp) {
+  const animalTier = getAnimalConfigTier(animal);
+  if (animalTier >= TIERS.length) return xp;
+  return Math.min(xp, TIERS[animalTier].min - 1);
+}
+
+function computePlayerVisualTileScale(animal, xp) {
+  const effectiveXp = getEffectiveXpForAnimalTier(animal, xp);
+  const tier = getAnimalConfigTier(animal);
+  const { tierMinXp, tierMaxXp } = getTierVisualXpBounds(tier);
+  const bounds = getAnimalVisualTileBounds(animal);
+  return computeTierVisualTileScale(effectiveXp, tierMinXp, tierMaxXp, bounds.min, bounds.max);
+}
+
+/** Exponential lerp rate for visual growth toward XP target (matches camera follow). */
+const PLAYER_VISUAL_GROW_LERP = 8;
+
+function getPlayerVisualTileScale(player) {
+  if (player.visualTileScale != null) return player.visualTileScale;
+  return computePlayerVisualTileScale(
+    player.animal,
+    getEffectiveXpForAnimalTier(player.animal, player.xp)
+  );
+}
+
+function getAnimalDef(animal) {
+  const key = animal === 'black_dragon' ? 'dragon' : animal;
+  return LAND_ANIMALS[key] || OCEAN_ANIMALS[key] || ARCTIC_ANIMALS[key] || null;
+}
+
+function getAnimalBaseSize(animal) {
+  const def = getAnimalDef(animal);
+  return def ? def.size : MOUSE_BASE_SIZE;
+}
+
+/** Stat/collision size from base size and total XP. */
+function computeAnimalSize(baseSize, xp) {
+  return baseSize + Math.min(xp / ANIMAL_SIZE_XP_DIVISOR, ANIMAL_SIZE_XP_BONUS_CAP);
+}
+
+function computePlayerSize(animal, xp) {
+  return computeAnimalSize(getAnimalBaseSize(animal), xp);
+}
+
+/** Mouse baseline stat size. */
+const MOUSE_BASE_SIZE = 12;
+
+/** Default camera POV in tiles: fast growth tiers 1–5, fox tier 6 slightly tighter, then to 30×18 at dragon. */
+const POV_TILES_W_MIN = 18;
+const POV_TILES_H_MIN = 10.75;
+const POV_TILES_W_TIER5 = 26;
+const POV_TILES_H_TIER5 = 14.625;
+const POV_TILES_W_TIER6 = 25.5;
+const POV_TILES_H_TIER6 = 15.75;
+const POV_TILES_W_MAX = 30;
+const POV_TILES_H_MAX = 18;
+const POV_TIER_MIN = 1;
+const POV_TIER_FAST_GROWTH_MAX = 5;
+const POV_TIER_FOX = 6;
+const POV_TIER_MAX = 15;
+const POV_LERP_MS = 650;
+
+function povTierEase(t) {
+  t = Math.max(0, Math.min(1, t));
+  return t * t * (3 - 2 * t);
+}
+
+function getTierPovTiles(tier) {
+  const clampedTier = Math.max(POV_TIER_MIN, Math.min(tier, POV_TIER_MAX));
+  if (clampedTier <= POV_TIER_FAST_GROWTH_MAX) {
+    const span = POV_TIER_FAST_GROWTH_MAX - POV_TIER_MIN;
+    const t = span > 0 ? (clampedTier - POV_TIER_MIN) / span : 0;
+    const e = povTierEase(t);
+    return {
+      w: POV_TILES_W_MIN + (POV_TILES_W_TIER5 - POV_TILES_W_MIN) * e,
+      h: POV_TILES_H_MIN + (POV_TILES_H_TIER5 - POV_TILES_H_MIN) * e
+    };
+  }
+  if (clampedTier <= POV_TIER_FOX) {
+    const span = POV_TIER_FOX - POV_TIER_FAST_GROWTH_MAX;
+    const t = span > 0 ? (clampedTier - POV_TIER_FAST_GROWTH_MAX) / span : 0;
+    const e = povTierEase(t);
+    return {
+      w: POV_TILES_W_TIER5 + (POV_TILES_W_TIER6 - POV_TILES_W_TIER5) * e,
+      h: POV_TILES_H_TIER5 + (POV_TILES_H_TIER6 - POV_TILES_H_TIER5) * e
+    };
+  }
+  const span = POV_TIER_MAX - POV_TIER_FOX;
+  const t = span > 0 ? (clampedTier - POV_TIER_FOX) / span : 0;
+  const e = povTierEase(t);
+  return {
+    w: POV_TILES_W_TIER6 + (POV_TILES_W_MAX - POV_TILES_W_TIER6) * e,
+    h: POV_TILES_H_TIER6 + (POV_TILES_H_MAX - POV_TILES_H_TIER6) * e
+  };
+}
+
+function getTierDefaultPovTiles(tier) {
+  return getTierPovTiles(tier);
 }
