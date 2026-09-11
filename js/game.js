@@ -21,6 +21,8 @@ if (!canvas) {
   document.body.innerHTML = '<div style="color:#fff;padding:20px;font-family:sans-serif">Error: game-canvas element not found. Check that index.html is loaded correctly.</div>';
   throw new Error('game-canvas not found');
 }
+const useTerrainCache =
+  typeof LayerRenderer !== 'undefined' && LayerRenderer.enabled;
 const ctx = canvas.getContext('2d');
 if (!ctx) {
   document.body.innerHTML = '<div style="color:#fff;padding:20px;font-family:sans-serif">Error: Could not get 2D canvas context. Try a different browser.</div>';
@@ -64,6 +66,15 @@ function resize() {
   const h = Math.max(100, window.innerHeight || 100);
   canvas.width = w;
   canvas.height = h;
+  if (useTerrainCache) {
+    LayerRenderer.resize(w, h);
+  }
+  const container = document.getElementById('game-container');
+  if (container) {
+    container.style.position = 'relative';
+    container.style.width = w + 'px';
+    container.style.height = h + 'px';
+  }
   if (minimapCanvas) {
     minimapCanvas.width = MAP_TILES_W;
     minimapCanvas.height = MAP_TILES_H;
@@ -374,12 +385,58 @@ function updateCameraPovLerp(nowMs) {
   }
 }
 
+function startCameraPositionLerp(fromX, fromY, toX, toY, durationMs) {
+  const dx = toX - fromX;
+  const dy = toY - fromY;
+  if (Math.hypot(dx, dy) < TILE_SIZE * 0.5) {
+    game.camera.x = toX;
+    game.camera.y = toY;
+    game.camera.posLerp = null;
+    return;
+  }
+  game.camera.x = fromX;
+  game.camera.y = fromY;
+  const baseDur = durationMs != null ? durationMs : (typeof CAMERA_POS_LERP_MS !== 'undefined' ? CAMERA_POS_LERP_MS : 480);
+  game.camera.posLerp = {
+    fromX,
+    fromY,
+    toX,
+    toY,
+    startMs: performance.now(),
+    durationMs: baseDur
+  };
+}
+
+function updateCameraPositionLerp(nowMs) {
+  const lerp = game.camera.posLerp;
+  if (!lerp) return false;
+  lerp.toX = game.player.x;
+  lerp.toY = game.player.y;
+  const duration = lerp.durationMs != null ? lerp.durationMs : (typeof CAMERA_POS_LERP_MS !== 'undefined' ? CAMERA_POS_LERP_MS : 480);
+  const t = Math.min(1, (nowMs - lerp.startMs) / duration);
+  const eased = 1 - Math.pow(1 - t, 3);
+  game.camera.x = lerp.fromX + (lerp.toX - lerp.fromX) * eased;
+  game.camera.y = lerp.fromY + (lerp.toY - lerp.fromY) * eased;
+  if (t >= 1) {
+    game.camera.x = game.player.x;
+    game.camera.y = game.player.y;
+    game.camera.posLerp = null;
+    return true;
+  }
+  return false;
+}
+
+/** Render camera — must match player position when the sprite is center-locked. */
+function getRenderCamera(camera) {
+  return camera;
+}
+
 // Game state
 const game = {
   map: null,
   player: null,
   particles: [],
-  camera: { x: 0, y: 0, scale: 1, povLerp: null },
+  camera: { x: 0, y: 0, scale: 1, povLerp: null, posLerp: null },
   keys: {},
   mouse: { x: 0, y: 0, worldX: 0, worldY: 0 },
   mouseLeftHeld: false,
@@ -397,24 +454,37 @@ const game = {
   showMinimapFruitTrees: false,
   /** When true, marks land + arctic berry bushes on the minimap (see /sbush, /hbush). */
   showMinimapBushLabels: false,
+  /** Death spectate: roaming camera + delayed respawn upgrade. */
+  death: null,
+  _deathCountdownActive: false,
   /** Animated HUD fill display values (see updateUI). */
   hud: {
     water: { value: 100, from: 100, target: 100, startMs: null },
     xpFill: { value: 0, from: 0, target: 0, startMs: null }
   },
   lastDevXpBoostMs: 0,
-  lastDevXpHoldMs: 0
+  lastDevXpHoldMs: 0,
+  lastSpitWaterMs: 0,
+  lastLowTierPassiveXpMs: 0
 };
 
 const HUD_FILL_ANIM_MS = 480;
+const HUD_WATER_DRAIN_ANIM_MS = 180;
+const HUD_LAND_SPIKE_ANIM_MS = 320;
+const HUD_LAND_REFILL_ANIM_MS = 320;
+const SPIT_WATER_HUD_ANIM_MS = 360;
+const HUD_WATER_STEP_ANIM_THRESHOLD = 0.5;
 const DEV_XP_BOOST_COOLDOWN_MS = 500;
 const DEV_XP_HOLD_COOLDOWN_MS = 500;
+const LOW_TIER_PASSIVE_XP_INTERVAL_MS = 5000;
+const LOW_TIER_PASSIVE_XP_MAX_TIER = 3;
 
 function easeInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
 
-function hudAnimateChannel(channel, target, nowMs) {
+function hudAnimateChannel(channel, target, nowMs, durationMs) {
+  const dur = durationMs != null ? durationMs : HUD_FILL_ANIM_MS;
   if (channel.target !== target) {
     channel.from = channel.value;
     channel.target = target;
@@ -424,30 +494,83 @@ function hudAnimateChannel(channel, target, nowMs) {
     channel.value = target;
     return channel.value;
   }
-  const t = Math.min(1, (nowMs - channel.startMs) / HUD_FILL_ANIM_MS);
+  const t = Math.min(1, (nowMs - channel.startMs) / dur);
   if (t >= 1) {
     channel.value = channel.target;
     channel.startMs = null;
+    channel._animMs = null;
+    if (channel._waterDropHudAnim) {
+      channel._waterDropHudAnim = false;
+      playerEndWaterDropDepletionPause(game.player);
+    }
+    if (channel._spitWaterHudAnim) {
+      playerEndSpitWaterHudHandoff(game.player);
+    } else {
+      channel._spitWaterHudAnim = false;
+    }
+    channel._dashWaterAnim = false;
     return channel.value;
   }
   channel.value = channel.from + (channel.target - channel.from) * easeInOutCubic(t);
   return channel.value;
 }
 
-/** XP progress within current tier (0–1) toward the next tier threshold. Max tier stays full. */
-function getXpBarFillRatio(xp) {
-  const tier = getTier(xp);
-  if (tier >= TIERS.length) return 1;
-  const tierMin = TIERS[tier - 1].min;
-  const tierMax = TIERS[tier].min;
-  if (tierMax <= tierMin) return 1;
-  return Math.max(0, Math.min(1, (xp - tierMin) / (tierMax - tierMin)));
+/** Smooth water HUD: XP-style ease on steps (spit/eat/dash); soft follow during passive drain. */
+function hudUpdateWaterDisplay(channel, target, nowMs) {
+  if (channel.startMs != null) {
+    return hudAnimateChannel(channel, channel.target, nowMs, channel._animMs);
+  }
+  const gap = Math.abs(target - channel.value);
+  if (gap >= HUD_WATER_STEP_ANIM_THRESHOLD) {
+    channel._animMs = gap >= 5 ? HUD_FILL_ANIM_MS : HUD_WATER_DRAIN_ANIM_MS;
+    return hudAnimateChannel(channel, target, nowMs, channel._animMs);
+  }
+  const prevMs = channel._prevNowMs != null ? channel._prevNowMs : nowMs;
+  const dt = Math.min(0.05, (nowMs - prevMs) / 1000);
+  channel._prevNowMs = nowMs;
+  channel.target = target;
+  if (dt <= 0) return channel.value;
+  const rising = target > channel.value;
+  const followRate = rising ? 3.2 : 5;
+  const blend = 1 - Math.exp(-followRate * dt);
+  channel.value += (target - channel.value) * blend;
+  if (Math.abs(channel.value - target) < 0.02) channel.value = target;
+  channel.from = channel.value;
+  return channel.value;
 }
 
-function getNextTierXpThreshold(xp) {
-  const tier = getTier(xp);
-  if (tier >= TIERS.length) return null;
-  return TIERS[tier].min;
+/** XP progress for the player's current animal tier (0–1). Stays full while upgrade is pending. */
+function getXpBarFillRatio(xp, animal) {
+  const animalTier =
+    animal != null && typeof getAnimalTier === 'function'
+      ? getAnimalTier(animal)
+      : getTier(xp);
+  if (animalTier >= TIERS.length) return 1;
+  const tierMin = TIERS[animalTier - 1].min;
+  const nextThreshold = TIERS[animalTier].min;
+  if (nextThreshold <= tierMin) return 1;
+  if (xp >= nextThreshold) return 1;
+  return Math.max(0, Math.min(1, (xp - tierMin) / (nextThreshold - tierMin)));
+}
+
+function getXpBarFillRatioForPlayer(player) {
+  if (!player) return 0;
+  return getXpBarFillRatio(player.xp, player.animal);
+}
+
+/** Next-animal XP threshold for the player's current animal (not XP tier). */
+function getNextTierXpThreshold(xp, animal) {
+  const animalTier =
+    animal != null && typeof getAnimalTier === 'function'
+      ? getAnimalTier(animal)
+      : getTier(xp);
+  if (animalTier >= TIERS.length) return null;
+  return TIERS[animalTier].min;
+}
+
+function getNextTierXpThresholdForPlayer(player) {
+  if (!player) return null;
+  return getNextTierXpThreshold(player.xp, player.animal);
 }
 
 /** XP span from current tier floor to next tier threshold. */
@@ -481,6 +604,464 @@ function formatHudXp(xp) {
 const DASH_DURATION_SEC = 1;
 const DASH_RAMP_UP_SEC = 0.3;
 const DASH_PEAK_SPEED_TILES = 2.4;
+/** Water bar: passive drain/refill rates (% per second). */
+const WATER_DRAIN_PER_SEC = 100 / 240;
+const WATER_LAND_SPIKE_INTERVAL_SEC = 2;
+const WATER_LAND_SPIKE_AMOUNT = 1.3;
+const WATER_LAND_REFILL_SPIKE_INTERVAL_SEC = 0.22;
+const WATER_LAND_REFILL_SPIKE_AMOUNT = 1.3;
+const WATER_LAND_MUD_REFILL_SPIKE_INTERVAL_SEC = 0.34;
+const WATER_LAND_MUD_REFILL_SPIKE_AMOUNT = 0.85;
+/** Land water-spot refill rate (spike amount / interval) — healing stones use healMult× this. */
+const WATER_SOURCE_REFILL_PER_SEC = WATER_LAND_REFILL_SPIKE_AMOUNT / WATER_LAND_REFILL_SPIKE_INTERVAL_SEC;
+const DASH_WATER_SPIKE_AMOUNT = 1.5;
+/** Dash water drains over this window (shorter than full dash, longer than instant). */
+const DASH_WATER_DRAIN_SEC = 0.28;
+const DASH_WATER_LOSS_PER_SEC = DASH_WATER_SPIKE_AMOUNT / DASH_WATER_DRAIN_SEC;
+const DASH_WATER_HUD_ANIM_MS = DASH_WATER_DRAIN_SEC * 1000;
+/** Extra pause after a dash before the next dash can start (water spike spacing). */
+const DASH_WATER_COOLDOWN_SEC = 0.3;
+/** In water/mud, land animals refill just above continuous dash water loss. */
+const WATER_REFILL_PER_SEC = DASH_WATER_LOSS_PER_SEC * 1.1;
+const WATER_MUD_REFILL_PER_SEC = DASH_WATER_LOSS_PER_SEC * 0.72;
+const WATER_OCEAN_LAND_DRAIN_PER_SEC = 100 / 12;
+const WATER_OCEAN_REFILL_PER_SEC = 100 / 10;
+const WATER_OCEAN_MUD_REFILL_PER_SEC = 100 / 20;
+const WATER_DROP_DELTA = 5;
+const WATER_SPIT_COST = 5;
+const WATER_LOW_THRESHOLD = 20;
+const WATER_DASH_MIN = 15;
+const SPIT_WATER_TRAVEL_TILES = 4;
+const SPIT_WATER_FLIGHT_MS = 420;
+/** Soft stop after the drop has traveled its flight distance. */
+const SPIT_WATER_DECEL_MS = 140;
+/** Minimum ms between spit attempts (prevents double-spit on a single tap). */
+const SPIT_WATER_COOLDOWN_MS = 180;
+const LOW_WATER_INDICATOR_BELOW_OFFSET_PX = 6;
+const LOW_WATER_INDICATOR_COLOR = '#4a6ed1';
+const LOW_WATER_INDICATOR_RADIUS_PX = 10;
+/** Healing-stone contact aura: ring outside green contour + tint over animal sprite. */
+const HEALING_STONE_AURA_RING_COLOR = '#80046d';
+const HEALING_STONE_AURA_MASK_RGBA = 'rgba(128, 4, 109, 0.14)';
+const HEALING_STONE_AURA_FADE_SEC = 0.5;
+const SPIT_WATER_PICKUP_DELAY_MS = 450;
+/** Tier ≥ 7 mushroom bush: match tier < 7 food-drag top speed (1 − FOOD_PLAYER_SLOW_RAM). */
+const MUSHROOM_BUSH_EDIBLE_DRAG_KEEP = 0.76;
+const MUSHROOM_BUSH_EDIBLE_ENVELOPE_DOWN_RATE = 22;
+const MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE = 9;
+
+/** World health bar (above player). Empty track matches HUD water/XP bars. */
+const HEALTH_BAR_TRACK_RGBA = 'rgba(0, 0, 0, 0.38)';
+const HEALTH_BAR_FILL_RGBA = 'rgb(22, 215, 41)';
+/** Length = this fraction of the inner body-circle diameter. */
+const HEALTH_BAR_INNER_DIAM_FRAC = 0.6;
+/** Thickness / length: thicker for tiny animals, thinner for huge ones. */
+const HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL = 0.42;
+const HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE = 0.14;
+const HEALTH_BAR_THICKNESS_SIZE_MIN_TILES = 0.96;
+const HEALTH_BAR_THICKNESS_SIZE_MAX_TILES = 4.84;
+const HEALTH_BAR_ABOVE_GAP_SCREEN_PX = 20;
+
+function getHealthBarHeightToLength(player) {
+  const tiles = Math.max(
+    HEALTH_BAR_THICKNESS_SIZE_MIN_TILES,
+    Math.min(
+      HEALTH_BAR_THICKNESS_SIZE_MAX_TILES,
+      player
+        ? typeof getPlayerEffectiveVisualTileScale === 'function'
+          ? getPlayerEffectiveVisualTileScale(player)
+          : player.visualTileScale || HEALTH_BAR_THICKNESS_SIZE_MIN_TILES
+        : HEALTH_BAR_THICKNESS_SIZE_MIN_TILES
+    )
+  );
+  const u =
+    (tiles - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES) /
+    (HEALTH_BAR_THICKNESS_SIZE_MAX_TILES - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES);
+  return (
+    HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL +
+    (HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE - HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL) * u
+  );
+}
+const HEALTH_BAR_FADE_OUT_MS = 420;
+/** Fill + first-reveal fade share this duration so they play together. */
+const HEALTH_BAR_FILL_ANIM_MS = 480;
+const HEALTH_BAR_FADE_IN_MS = HEALTH_BAR_FILL_ANIM_MS;
+const HEALTH_MAX_LERP_RATE = 2.4;
+const HEALTH_SIZE_LERP_RATE = 7;
+/** Full-bar regen time. Ocean-on-land water empties in 12s; health fills slower. */
+const HEALTH_REGEN_FULL_SEC = 24;
+/** At ~0 HP, image is 3/4 of full-health size for current XP/tier progress. */
+const HEALTH_SIZE_MIN_MULT = 0.75;
+/** Lava / no-water: fixed HP per second-tick pulse. */
+const LAVA_DAMAGE_INTERVAL_MS = 1000;
+const HEALTH_DAMAGE_PER_TICK = 10 / 9;
+const LAVA_DAMAGE_DRAIN_MS = 420;
+
+const DEATH_XP_KEEP_FRAC = 0.3;
+const DEATH_UPGRADE_DELAY_MS = 2000;
+/** Slow roaming spectate camera (tiles/sec). */
+const DEATH_CAMERA_SPEED_TILES = 0.95;
+const DEATH_CAMERA_SPEED_EASE = 1.6;
+const DEATH_CAMERA_TURN_RATE = 2.1;
+/** Death: shrink in size, then vanish linearly over a few ms. */
+const DEATH_SHRINK_MS = 220;
+const DEATH_DISAPPEAR_MS = 50;
+const DEATH_SHRINK_END_MULT = 0.28;
+
+/**
+ * Continuous animal-tier progress (1 … 17) using XP within the current animal tier.
+ * Used so max HP / thirst duration rise smoothly between discrete tiers.
+ */
+function getPlayerHealthTierProgress(player) {
+  if (!player) return 1;
+  const tier = Math.max(1, getAnimalTier(player.animal) || 1);
+  if (tier >= TIERS.length) return TIERS.length;
+  const floorXp = TIERS[tier - 1].min;
+  const nextXp = TIERS[tier].min;
+  if (!(nextXp > floorXp) || !Number.isFinite(nextXp)) return tier;
+  const effXp =
+    typeof getEffectiveXpForAnimalTier === 'function'
+      ? getEffectiveXpForAnimalTier(player.animal, player.xp)
+      : player.xp;
+  const u = Math.max(0, Math.min(1, (effXp - floorXp) / (nextXp - floorXp)));
+  return tier + u;
+}
+
+/**
+ * Max HP curve. Anchors: t1=5, t7=10, t15=20, t16=30.
+ * Other tiers interpolate between those anchors (smooth within-tier XP too).
+ */
+function samplePlayerHealthStat(tierProgress) {
+  const t = Math.max(1, Math.min(17, tierProgress));
+  if (t <= 7) {
+    return 5 + (t - 1) * (5 / 6);
+  }
+  if (t <= 15) {
+    return 10 + (t - 7) * (10 / 8);
+  }
+  if (t <= 16) {
+    return 20 + (t - 15) * 10;
+  }
+  return 30;
+}
+
+function getPlayerMaxHealthTarget(player) {
+  return samplePlayerHealthStat(getPlayerHealthTierProgress(player));
+}
+
+function playerHasNoWaterHealthDrain(player) {
+  return !!(
+    player &&
+    playerUsesWaterSystem(player) &&
+    player.water <= 0 &&
+    !player._waterDepletionPaused
+  );
+}
+
+function playerTakesLavaDamage(player, map) {
+  if (!player || !map) return false;
+  if (typeof playerIsDragonTier === 'function' && playerIsDragonTier(player.animal)) return false;
+  if (player.invulnerable > 0) return false;
+  return typeof map.isLava === 'function' ? map.isLava(player.x, player.y) : false;
+}
+
+function getHealthDamageChunk(player) {
+  if (!player || !(player.health > 0)) return 0;
+  return Math.min(player.health, HEALTH_DAMAGE_PER_TICK);
+}
+
+function playerStartLavaDamagePulse(player) {
+  if (!player || player.maxHealth <= 0 || player._died) return;
+  const chunk = getHealthDamageChunk(player);
+  if (!(chunk > 0)) return;
+  const maxH = player.maxHealth;
+  const startRatio = Math.max(0, Math.min(1, player.health / maxH));
+  const endRatio = Math.max(0, Math.min(1, (player.health - chunk) / maxH));
+  player._lavaDrainRemaining = chunk;
+  player._lavaDrainRate = chunk / (LAVA_DAMAGE_DRAIN_MS / 1000);
+
+  const now = performance.now();
+  const revealing =
+    !player._healthBarShown ||
+    player._healthBarAlpha == null ||
+    player._healthBarAlpha < 0.15;
+  const ch = ensurePlayerHealthHud(player);
+  if (revealing || playerIsFullyHealed(player)) {
+    ch.value = startRatio;
+    ch.from = startRatio;
+  } else {
+    ch.from = ch.value;
+  }
+  ch.target = endRatio;
+  ch.startMs = now;
+  ch._animMs = LAVA_DAMAGE_DRAIN_MS;
+  ch._lockTargetUntilMs = now + LAVA_DAMAGE_DRAIN_MS;
+  if (playerIsOnHealingStone(player)) {
+    ch._lockTargetUntilMs = null;
+    ch.startMs = null;
+    ch._animMs = null;
+  } else {
+    playerNotifyHealthDamage(player, chunk);
+  }
+}
+
+function playerNotifyHealthDamage(player, amount) {
+  if (!player || !(amount > 0)) return;
+  const now = performance.now();
+  const wasHidden = !player._healthBarShown;
+  const revealing =
+    wasHidden ||
+    player._healthBarAlpha == null ||
+    player._healthBarAlpha < 0.15;
+
+  player._healthBarShown = true;
+  player._lastHealthDamageMs = now;
+
+  /** Only kick fade+first-chunk once when the bar appears from hidden/full. */
+  if (!revealing) return;
+  if (player._healthBarFadeInStartMs != null && !wasHidden) return;
+
+  player._healthBarFadeInStartMs = now;
+  const ch = ensurePlayerHealthHud(player);
+  if (ch._lockTargetUntilMs != null && now < ch._lockTargetUntilMs) {
+    /** Lava (or other) already queued a chunk anim — keep it, just align fade. */
+    if (ch._animMs > 0) {
+      player._healthBarFadeInDurationMs = ch._animMs;
+    }
+    return;
+  }
+  const fullRatio = 1;
+  ch.value = fullRatio;
+  ch.from = fullRatio;
+  ch.target =
+    player.maxHealth > 0 ? Math.max(0, Math.min(1, player.health / player.maxHealth)) : 0;
+  ch.startMs = now;
+  ch._animMs = HEALTH_BAR_FILL_ANIM_MS;
+  player._healthBarFadeInDurationMs = HEALTH_BAR_FADE_IN_MS;
+}
+
+function playerIsFullyHealed(player) {
+  if (!player || !(player.maxHealth > 0)) return true;
+  return player.health >= player.maxHealth - 0.02;
+}
+
+function getHealthBarAlpha(player, nowMs) {
+  if (!player) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  const fullyHealed = playerIsFullyHealed(player);
+
+  if (!player._healthBarShown && fullyHealed && player._lastHealthDamageMs == null) {
+    return 0;
+  }
+
+  /** Stay visible while damaged; only fade out once fully healed. */
+  if (!fullyHealed) {
+    player._healthBarShown = true;
+    player._healthBarFadeOutStartMs = null;
+    const fadeInStart = player._healthBarFadeInStartMs;
+    const fadeInMs =
+      player._healthBarFadeInDurationMs > 0
+        ? player._healthBarFadeInDurationMs
+        : HEALTH_BAR_FADE_IN_MS;
+    if (fadeInStart != null && now < fadeInStart + fadeInMs) {
+      return Math.max(0, Math.min(1, (now - fadeInStart) / fadeInMs));
+    }
+    return 1;
+  }
+
+  if (!player._healthBarShown) return 0;
+  if (player._healthBarFadeOutStartMs == null) {
+    player._healthBarFadeOutStartMs = now;
+  }
+  const fadeT = (now - player._healthBarFadeOutStartMs) / HEALTH_BAR_FADE_OUT_MS;
+  if (fadeT >= 1) {
+    player._healthBarShown = false;
+    player._healthBarFadeOutStartMs = null;
+    player._lastHealthDamageMs = null;
+    player._healthBarFadeInStartMs = null;
+    player._healthBarFadeInDurationMs = null;
+    return 0;
+  }
+  return 1 - fadeT;
+}
+
+function getPlayerHealthSizeMultTarget(player) {
+  if (!player || !(player.maxHealth > 0)) return 1;
+  const ratio = Math.max(0, Math.min(1, player.health / player.maxHealth));
+  /** Linear: full HP → 1× XP size; ~0 HP → 3/4 of that same XP size. */
+  return HEALTH_SIZE_MIN_MULT + (1 - HEALTH_SIZE_MIN_MULT) * ratio;
+}
+
+function getPlayerEffectiveVisualTileScale(player) {
+  if (!player) return 1;
+  if (typeof getPlayerVisualTileScale === 'function') {
+    return getPlayerVisualTileScale(player);
+  }
+  const base = player.visualTileScale != null ? player.visualTileScale : 1;
+  const mult = player._healthSizeMult != null ? player._healthSizeMult : 1;
+  return base * mult;
+}
+
+function ensurePlayerHealthHud(player) {
+  if (!player._healthHud) {
+    const ratio =
+      player.maxHealth > 0 ? Math.max(0, Math.min(1, player.health / player.maxHealth)) : 1;
+    player._healthHud = { value: ratio, from: ratio, target: ratio, startMs: null };
+  }
+  return player._healthHud;
+}
+
+function playerIsHealthRegening(player) {
+  if (!player || player._died || !(player.maxHealth > 0)) return false;
+  if (player.health >= player.maxHealth - 0.02) return false;
+  if (playerIsOnHealingStone(player)) return true;
+  if (player._lavaDrainRemaining > 0) return false;
+  if (playerTakesLavaDamage(player, game.map)) return false;
+  if (playerHasNoWaterHealthDrain(player)) return false;
+  return true;
+}
+
+/** Smooth fill display (XP-style ease) toward current health ratio. */
+function updatePlayerHealthBarFill(player, nowMs) {
+  const ch = ensurePlayerHealthHud(player);
+  const target =
+    player.maxHealth > 0 ? Math.max(0, Math.min(1, player.health / player.maxHealth)) : 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  /** Healing stone: always track HP 1:1 (even during burn chunk drains). */
+  if (playerIsOnHealingStone(player) && player.health < player.maxHealth - 0.02) {
+    ch._lockTargetUntilMs = null;
+    ch.value = target;
+    ch.from = target;
+    ch.target = target;
+    ch.startMs = null;
+    ch._animMs = null;
+    return ch.value;
+  }
+  const locked = ch._lockTargetUntilMs != null && now < ch._lockTargetUntilMs;
+  /** Regen tracks HP 1:1 like ocean-on-land water, not a chunk ease. */
+  if (!locked && playerIsHealthRegening(player)) {
+    ch.value = target;
+    ch.from = target;
+    ch.target = target;
+    ch.startMs = null;
+    ch._animMs = null;
+    return ch.value;
+  }
+  if (!locked && Math.abs(ch.target - target) > 1e-6) {
+    ch.from = ch.value;
+    ch.target = target;
+    ch.startMs = now;
+    ch._animMs = HEALTH_BAR_FILL_ANIM_MS;
+  }
+  if (ch.startMs == null) {
+    ch.value = locked ? ch.target : target;
+    return ch.value;
+  }
+  const animMs = ch._animMs > 0 ? ch._animMs : HEALTH_BAR_FILL_ANIM_MS;
+  const t = Math.min(1, (now - ch.startMs) / animMs);
+  if (t >= 1) {
+    ch.value = ch.target;
+    ch.startMs = null;
+    ch._animMs = null;
+    if (ch._lockTargetUntilMs != null && now >= ch._lockTargetUntilMs) {
+      ch._lockTargetUntilMs = null;
+    }
+    return ch.value;
+  }
+  ch.value = ch.from + (ch.target - ch.from) * easeInOutCubic(t);
+  return ch.value;
+}
+
+/** Ramp healing-stone aura opacity while touching; fade out after contact ends. */
+function updateHealingStoneAuraAlpha(player, touching, dt) {
+  if (!player) return;
+  const step = dt != null && dt > 0 ? dt : 1 / 60;
+  const rate = step / HEALING_STONE_AURA_FADE_SEC;
+  let alpha = player._healingStoneAuraAlpha != null ? player._healingStoneAuraAlpha : 0;
+  if (touching) alpha = Math.min(1, alpha + rate);
+  else alpha = Math.max(0, alpha - rate);
+  player._healingStoneAuraAlpha = alpha;
+}
+
+function drawHealingStoneContactAuraRing(ctx, greenOuterRadius, ringThickness, alpha) {
+  if (alpha <= 0.001) return;
+  const auraOuterRadius = greenOuterRadius + ringThickness;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.fillStyle = HEALING_STONE_AURA_RING_COLOR;
+  ctx.beginPath();
+  ctx.arc(0, 0, auraOuterRadius, 0, Math.PI * 2);
+  ctx.arc(0, 0, greenOuterRadius, 0, Math.PI * 2, true);
+  ctx.fill('evenodd');
+  ctx.restore();
+}
+
+function drawHealingStoneContactAuraMask(
+  ctx,
+  greenOuterRadius,
+  ringThickness,
+  imgOffsetX,
+  imgOffsetY,
+  drawW,
+  drawH,
+  alpha
+) {
+  if (alpha <= 0.001) return;
+  const auraOuterRadius = greenOuterRadius + ringThickness;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.beginPath();
+  ctx.arc(0, 0, auraOuterRadius, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.rect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.clip();
+  ctx.fillStyle = HEALING_STONE_AURA_MASK_RGBA;
+  ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.restore();
+}
+
+function drawPlayerHealthBar(ctx, player, camera, timeSec) {
+  if (!player || player._died || isDeathSpectating()) return;
+  const now = performance.now();
+  const alpha = getHealthBarAlpha(player, now);
+  /** Keep fill anim in sync even on the first fade frame (alpha may be ~0). */
+  const fillRatio = updatePlayerHealthBarFill(player, now);
+  if (alpha <= 0.001 || player.maxHealth <= 0) return;
+  const sx = (player.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (player.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const img = typeof PlayerSprite !== 'undefined' ? PlayerSprite.getImage(player.animal) : null;
+  const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const innerR =
+    typeof computePlayerBodyRadiusScreenPx === 'function'
+      ? computePlayerBodyRadiusScreenPx(player.animal, visualTiles, imgH, camera.scale)
+      : getPlayerBodyRadiusWorld(player.animal, visualTiles, imgH) * camera.scale;
+  const outerR =
+    typeof computePlayerContourRadiusScreenPx === 'function'
+      ? computePlayerContourRadiusScreenPx(
+          player.animal,
+          visualTiles,
+          imgH,
+          camera.scale,
+          timeSec
+        )
+      : innerR + 5;
+  const barW = Math.max(8, innerR * 2 * HEALTH_BAR_INNER_DIAM_FRAC);
+  const barH = Math.max(4, barW * getHealthBarHeightToLength(player));
+  const barX = sx - barW / 2;
+  const barY = sy - outerR - barH - HEALTH_BAR_ABOVE_GAP_SCREEN_PX;
+
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = HEALTH_BAR_TRACK_RGBA;
+  ctx.fillRect(barX, barY, barW, barH);
+  if (fillRatio > 0) {
+    ctx.fillStyle = HEALTH_BAR_FILL_RGBA;
+    ctx.fillRect(barX, barY, barW * fillRatio, barH);
+  }
+  ctx.restore();
+}
 
 function playerDashRiverCurrent(map, x, y, dashDirX, dashDirY) {
   const full = map.getRiverCurrent(x, y, false);
@@ -506,6 +1087,307 @@ function playerIsDashActive(player) {
   return !!(player && player._dashPeakSpeed > 0);
 }
 
+/** True while dash is still consuming its one-time water spike (refill blocked until this ends). */
+function playerIsDashWaterDraining(player) {
+  return playerIsDashActive(player) && player._dashWaterRemaining > 0;
+}
+
+function playerUsesWaterSystem(player) {
+  return !!(player && player.animal !== 'black_dragon');
+}
+
+function playerIsInWaterSource(map, player) {
+  return playerWaterSourceKind(map, player) === 'water';
+}
+
+function playerIsCrabOrTurtle(player) {
+  return !!(player && (player.animal === 'crab' || player.animal === 'turtle'));
+}
+
+function playerCrabOrTurtleOnLandFeature(map, player) {
+  return playerIsCrabOrTurtle(player) && map.isPointOnHillOrRock(player.x, player.y, true);
+}
+
+/** True on lakes, rivers, ocean inner circles, etc. — not dry ocean-column land tiles. */
+function playerPointInWaterSource(map, x, y) {
+  if (map.isOnLakeIsland(x, y)) return false;
+  if (map.isInWaterSpot(x, y)) return true;
+  if (map.isLava(x, y)) return false;
+  if (map.isInRiver(x, y)) return true;
+  if (map.isInLakeTileRectWorld(x, y)) return true;
+  if (map.isInOceanInnerCircleLakeTile(x, y)) return true;
+  for (const lake of map.lakes || []) {
+    if (Math.hypot(x - lake.x, y - lake.y) < lake.radius) return true;
+    if (lake.innerCircles) {
+      for (const c of lake.innerCircles) {
+        if (Math.hypot(x - c.x, y - c.y) < c.w / 2) return true;
+      }
+    }
+  }
+  return false;
+}
+
+function playerOnHillOrRock(map, player) {
+  return !!(map && player && map.isPointOnHillOrRock(player.x, player.y, true));
+}
+
+function playerInOceanBiome(map, player) {
+  return !!(map && player && map.getBaseBiome(player.x, player.y) === BIOMES.OCEAN);
+}
+
+/** @returns {'water'|'mud'|null} */
+function playerWaterSourceKind(map, player) {
+  if (!map || !player) return null;
+  const x = player.x;
+  const y = player.y;
+  if (map.isOnLakeIsland(x, y)) return null;
+  if (playerCrabOrTurtleOnLandFeature(map, player)) return null;
+  if (map.getBiomeCached(x, y) === BIOMES.MUD) return 'mud';
+  if (playerPointInWaterSource(map, x, y)) return 'water';
+  return null;
+}
+
+/** Refill sources — ocean animals also hydrate on dry ocean-column tiles (e.g. near plankton). */
+function playerWaterRefillKind(map, player) {
+  if (!map || !player) return null;
+  const kind = playerWaterSourceKind(map, player);
+  if (kind) return kind;
+  if (
+    player.biome === 'ocean' &&
+    !playerIsCrabOrTurtle(player) &&
+    playerInOceanBiome(map, player) &&
+    !playerOnHillOrRock(map, player)
+  ) {
+    return 'water';
+  }
+  return null;
+}
+
+function playerWaterRefillRate(map, player) {
+  const kind = playerWaterRefillKind(map, player);
+  if (!kind || playerIsDashWaterDraining(player)) return 0;
+  if (playerUsesLandWaterDrainRate(player, map)) return 0;
+  if (player.biome === 'ocean') {
+    if (kind === 'mud') return WATER_OCEAN_MUD_REFILL_PER_SEC;
+    return WATER_OCEAN_REFILL_PER_SEC;
+  }
+  return 0;
+}
+
+function playerUsesLandWaterRefillSpikes(player, map) {
+  if (!playerWaterSourceKind(map, player)) return false;
+  if (playerIsDashWaterDraining(player)) return false;
+  return playerUsesLandWaterDrainRate(player, map);
+}
+
+/** Ocean animals on land drain fast; crab/turtle always use land drain rate. */
+function playerUsesLandWaterDrainRate(player, map) {
+  if (player.biome !== 'ocean') return true;
+  if (playerIsCrabOrTurtle(player)) return true;
+  return false;
+}
+
+function playerWaterDrainRate(map, player) {
+  if (playerWaterSourceKind(map, player)) return 0;
+  if (playerUsesLandWaterDrainRate(player, map)) return 0;
+  return WATER_OCEAN_LAND_DRAIN_PER_SEC;
+}
+
+function playerIsOnHealingStone(player) {
+  return !!(player && player._healingStoneHealMult > 1);
+}
+
+function playerHealingStoneBlocksWaterDrain(player) {
+  return playerIsOnHealingStone(player);
+}
+
+function playerUsesLandWaterSpikeDrain(player, map) {
+  if (playerHealingStoneBlocksWaterDrain(player)) return false;
+  if (playerIsWaterDepletionPaused(player)) return false;
+  if (!playerUsesLandWaterDrainRate(player, map)) return false;
+  if (playerWaterSourceKind(map, player)) return false;
+  if (playerIsDashActive(player)) return false;
+  if (playerInOceanBiome(map, player) && !playerOnHillOrRock(map, player)) return false;
+  return true;
+}
+
+function playerIsSpitWaterHudAnimActive() {
+  const ch = game.hud.water;
+  return !!(ch._spitWaterHudAnim && ch.startMs != null);
+}
+
+function playerUsesOceanContinuousDrain(player, map) {
+  if (playerHealingStoneBlocksWaterDrain(player)) return false;
+  if (playerIsSpitWaterHudAnimActive()) return false;
+  if (playerIsWaterDepletionPaused(player)) return false;
+  if (playerWaterSourceKind(map, player)) return false;
+  if (playerUsesLandWaterDrainRate(player, map)) return false;
+  if (playerInOceanBiome(map, player) && !playerOnHillOrRock(map, player)) return false;
+  if (playerIsDashWaterDraining(player)) return false;
+  return true;
+}
+
+/** Ocean animals (except crab/turtle): HUD tracks water 1:1 during continuous drain/refill. */
+function playerUsesOceanSmoothWaterHud(player, map) {
+  if (playerIsSpitWaterHudAnimActive()) return false;
+  if (!player || player.biome !== 'ocean' || playerIsCrabOrTurtle(player)) return false;
+  if (playerWaterRefillKind(map, player)) return true;
+  return playerUsesOceanContinuousDrain(player, map);
+}
+
+function hudSetWaterDisplayInstant(channel, value) {
+  channel.value = value;
+  channel.target = value;
+  channel.from = value;
+  channel.startMs = null;
+  channel._prevNowMs = null;
+}
+
+function fillPlayerWaterInstant() {
+  if (!game.player || !playerUsesWaterSystem(game.player)) return;
+  game.player.water = 100;
+  game.player._waterDepletionPaused = false;
+  hudSetWaterDisplayInstant(game.hud.water, 100);
+}
+
+function playerIsLowWaterSlowed(player) {
+  return playerUsesWaterSystem(player) && player.water <= WATER_DASH_MIN;
+}
+
+function startDashWaterHudAnim(player) {
+  const ch = game.hud.water;
+  ch.from = ch.value;
+  ch.target = Math.max(0, player.water - DASH_WATER_SPIKE_AMOUNT);
+  ch.startMs = performance.now();
+  ch._animMs = DASH_WATER_HUD_ANIM_MS;
+  ch._dashWaterAnim = true;
+}
+
+function playerMouthWorldPos(player) {
+  const imgH = getPlayerSpriteImageHeight(player.animal);
+  const bodyR = getPlayerBodyRadiusWorld(
+    player.animal,
+    getPlayerEffectiveVisualTileScale(player),
+    imgH
+  );
+  const dirX = Math.cos(player.angle + Math.PI / 2);
+  const dirY = Math.sin(player.angle + Math.PI / 2);
+  const mouthDist = bodyR * 1.22;
+  return {
+    x: player.x + dirX * mouthDist,
+    y: player.y + dirY * mouthDist,
+    dirX,
+    dirY
+  };
+}
+
+function playerCanDash(player) {
+  if (!player) return false;
+  if (playerIsDashActive(player)) return false;
+  if (player._dashRechargeUntilMs && performance.now() < player._dashRechargeUntilMs) return false;
+  if (playerIsIceSliding(player, game.map)) return false;
+  if (playerUsesWaterSystem(player) && player.water <= WATER_DASH_MIN) return false;
+  return true;
+}
+
+function playerEndWaterDropDepletionPause(player) {
+  if (!player) return;
+  player._waterDepletionPaused = false;
+  player._landWaterSpikeNextMs = performance.now();
+}
+
+function playerIsWaterDepletionPaused(player) {
+  if (!player || !player._waterDepletionPaused) return false;
+  const ch = game.hud.water;
+  if (ch._waterDropHudAnim && ch.startMs != null) return true;
+  playerEndWaterDropDepletionPause(player);
+  return false;
+}
+
+function playerApplyWaterDropGain(player, amount) {
+  if (!player || !playerUsesWaterSystem(player) || amount <= 0) return;
+  player.water = Math.max(0, Math.min(100, player.water + amount));
+  player._waterDepletionPaused = true;
+  player._landWaterSpikeNextMs = null;
+  const ch = game.hud.water;
+  ch.from = ch.value;
+  ch.target = player.water;
+  ch.startMs = performance.now();
+  const gap = Math.abs(ch.target - ch.from);
+  ch._animMs = gap >= 5 ? HUD_FILL_ANIM_MS : HUD_WATER_DRAIN_ANIM_MS;
+  ch._waterDropHudAnim = true;
+  ch._dashWaterAnim = false;
+}
+
+function playerAddWater(player, amount) {
+  playerApplyWaterDropGain(player, amount);
+}
+
+function applyLandWaterSpike(player) {
+  player.water = Math.max(0, player.water - WATER_LAND_SPIKE_AMOUNT);
+  const ch = game.hud.water;
+  ch.from = ch.value;
+  ch.target = player.water;
+  ch.startMs = performance.now();
+  ch._animMs = HUD_LAND_SPIKE_ANIM_MS;
+  ch._dashWaterAnim = false;
+}
+
+function applyLandWaterRefillSpike(player) {
+  if (player.water >= 100) return;
+  const kind = game.map ? playerWaterRefillKind(game.map, player) : null;
+  const amount =
+    kind === 'mud' ? WATER_LAND_MUD_REFILL_SPIKE_AMOUNT : WATER_LAND_REFILL_SPIKE_AMOUNT;
+  player.water = Math.min(100, player.water + amount);
+  const ch = game.hud.water;
+  ch.from = ch.value;
+  ch.target = player.water;
+  ch.startMs = performance.now();
+  ch._animMs = HUD_LAND_REFILL_ANIM_MS;
+  ch._dashWaterAnim = false;
+}
+
+function playerUsesOceanSpitSmoothHud(player) {
+  return !!(player && player.biome === 'ocean' && !playerIsCrabOrTurtle(player));
+}
+
+function applySpitWaterHudAnim(player) {
+  const ch = game.hud.water;
+  ch.from = ch.value;
+  ch.target = player.water;
+  ch.startMs = performance.now();
+  ch._animMs = SPIT_WATER_HUD_ANIM_MS;
+  ch._spitWaterHudAnim = true;
+  ch._dashWaterAnim = false;
+  ch._waterDropHudAnim = false;
+  ch._prevNowMs = null;
+}
+
+function playerEndSpitWaterHudHandoff(player) {
+  if (!player) return;
+  const ch = game.hud.water;
+  const w = player.water;
+  ch.value = w;
+  ch.target = w;
+  ch.from = w;
+  ch.startMs = null;
+  ch._animMs = null;
+  ch._spitWaterHudAnim = false;
+  ch._prevNowMs = null;
+}
+
+function tryPlayerSpitWater(player) {
+  if (!player || !playerUsesWaterSystem(player)) return false;
+  if (playerIsInWaterSource(game.map, player)) return false;
+  if (player.water <= WATER_LOW_THRESHOLD) return false;
+  if (player.water < WATER_SPIT_COST) return false;
+  if (!game.map || typeof FoodSystem === 'undefined') return false;
+  player.water = Math.max(0, player.water - WATER_SPIT_COST);
+  applySpitWaterHudAnim(player);
+  FoodSystem.spawnPlayerSpitWaterDrop(game.map, player, performance.now());
+  return true;
+}
+
 // Player class
 class Player {
   constructor() {
@@ -527,16 +1409,39 @@ class Player {
     this.landAccelX = 0;
     this.landAccelY = 0;
     this._foodDragMult = 1;
+    this._mushroomBushEnvelopePhase = null;
+    this._mushroomBushSpeedMult = 1;
+    this._mushroomBushEnvelopeKeep = MUSHROOM_BUSH_EDIBLE_DRAG_KEEP;
+    this._mushroomBushHitSpeedCap = 0;
     this._dashMoveBlend = 0;
     this._dashElapsed = 0;
     this._dashPeakSpeed = 0;
     this._dashDirX = 0;
     this._dashDirY = 0;
+    this._dashWaterRemaining = 0;
+    this._dashRechargeUntilMs = 0;
+    this._landWaterSpikeNextMs = null;
+    this._landWaterRefillSpikeNextMs = null;
+    this._waterDepletionPaused = false;
     this.angle = 0;
     this.xp = 0;
     this.water = 100;
-    this.health = 100;
-    this.maxHealth = 100;
+    this.health = 5;
+    this.maxHealth = 5;
+    this._healthHud = { value: 1, from: 1, target: 1, startMs: null };
+    this._lastHealthDamageMs = null;
+    this._healthBarFadeInStartMs = null;
+    this._healthBarFadeInDurationMs = null;
+    this._healthBarFadeOutStartMs = null;
+    this._healthBarShown = false;
+    this._healthBarAlpha = 0;
+    this._healthSizeMult = 1;
+    this._deathDrawAlpha = 1;
+    this._lavaDamageNextMs = null;
+    this._thirstDamageNextMs = null;
+    this._lavaDrainRemaining = 0;
+    this._lavaDrainRate = 0;
+    this._died = false;
     this.animal = 'mouse';
     this.biome = 'land';
     this.size = 12;
@@ -553,8 +1458,11 @@ class Player {
     this.lastHitTime = 0;
     this.movedTowardCursor = false;
     this.currentMoveSpeed = 0;
+    this._riverCurrentHillBlocked = false;
     this.visualTileScale = computePlayerVisualTileScale('mouse', 0);
     this.updateFromAnimal();
+    this.maxHealth = getPlayerMaxHealthTarget(this);
+    this.health = this.maxHealth;
   }
 
   getTargetVisualTileScale() {
@@ -597,18 +1505,21 @@ class Player {
   }
 
   getTier() {
+    return getAnimalTier(this.animal);
+  }
+
+  getXpTier() {
     return getTier(this.xp);
   }
 
   getXPForNextTier() {
-    const tier = this.getTier();
+    const tier = this.getXpTier();
     if (tier >= TIERS.length) return Infinity;
     return TIERS[tier].max;
   }
 
   dash() {
-    if (playerIsDashActive(this)) return;
-    if (playerIsIceSliding(this, game.map)) return;
+    if (!playerCanDash(this)) return;
     const targetX = game.mouseInitialized ? game.mouse.worldX : this.x;
     const targetY = game.mouseInitialized ? game.mouse.worldY : this.y;
     const dx = targetX - this.x;
@@ -636,7 +1547,251 @@ class Player {
       this._dashDirX = nx;
       this._dashDirY = ny;
       this._dashMoveBlend = 0;
+      if (playerUsesWaterSystem(this)) {
+        this._dashWaterRemaining = DASH_WATER_SPIKE_AMOUNT;
+        startDashWaterHudAnim(this);
+      }
     }
+  }
+
+  updateWater(dt) {
+    if (!playerUsesWaterSystem(this) || !game.map) return;
+
+    if (playerIsDashActive(this) && this._dashWaterRemaining > 0) {
+      const loss = Math.min(DASH_WATER_LOSS_PER_SEC * dt, this._dashWaterRemaining);
+      this.water = Math.max(0, this.water - loss);
+      this._dashWaterRemaining -= loss;
+    }
+
+    if (playerIsOnHealingStone(this)) {
+      this._landWaterSpikeNextMs = null;
+      this._landWaterRefillSpikeNextMs = null;
+      if (this.water >= 100) {
+        this.water = 100;
+        this._healingStoneWaterRefillActive = false;
+      } else if (!playerIsDashWaterDraining(this) && !playerIsWaterDepletionPaused(this)) {
+        const rate = WATER_SOURCE_REFILL_PER_SEC * this._healingStoneHealMult;
+        this.water = Math.min(100, this.water + rate * dt);
+        this._healingStoneWaterRefillActive = true;
+      } else {
+        this._healingStoneWaterRefillActive = false;
+      }
+      return;
+    }
+
+    this._healingStoneWaterRefillActive = false;
+
+    const refillKind = playerWaterRefillKind(game.map, this);
+    const dashWaterDraining = playerIsDashWaterDraining(this);
+
+    if (refillKind && !dashWaterDraining) {
+      this._landWaterSpikeNextMs = null;
+      if (playerUsesLandWaterRefillSpikes(this, game.map)) {
+        const nowMs = performance.now();
+        const spikeIntervalSec =
+          refillKind === 'mud'
+            ? WATER_LAND_MUD_REFILL_SPIKE_INTERVAL_SEC
+            : WATER_LAND_REFILL_SPIKE_INTERVAL_SEC;
+        if (this._landWaterRefillSpikeNextMs == null) {
+          this._landWaterRefillSpikeNextMs = nowMs;
+        }
+        while (nowMs >= this._landWaterRefillSpikeNextMs && this.water < 100) {
+          this._landWaterRefillSpikeNextMs += spikeIntervalSec * 1000;
+          applyLandWaterRefillSpike(this);
+        }
+      } else {
+        this._landWaterRefillSpikeNextMs = null;
+        const refillRate = playerWaterRefillRate(game.map, this);
+        if (refillRate > 0 && this.water < 100) {
+          this.water = Math.min(100, this.water + refillRate * dt);
+        }
+      }
+    } else {
+      if (dashWaterDraining) {
+        this._landWaterRefillSpikeNextMs = null;
+      }
+      if (!playerWaterSourceKind(game.map, this)) {
+        if (playerUsesOceanContinuousDrain(this, game.map)) {
+          this.water = Math.max(0, this.water - WATER_OCEAN_LAND_DRAIN_PER_SEC * dt);
+        } else if (playerUsesLandWaterSpikeDrain(this, game.map)) {
+          const nowMs = performance.now();
+          if (this._landWaterSpikeNextMs == null) {
+            this._landWaterSpikeNextMs = nowMs + WATER_LAND_SPIKE_INTERVAL_SEC * 1000;
+          }
+          while (nowMs >= this._landWaterSpikeNextMs) {
+            this._landWaterSpikeNextMs += WATER_LAND_SPIKE_INTERVAL_SEC * 1000;
+            applyLandWaterSpike(this);
+          }
+        } else {
+          this._landWaterSpikeNextMs = null;
+        }
+      }
+    }
+  }
+
+  updateHealth(dt) {
+    if (this._died) return;
+    const prevHealth = this.health;
+    const targetMax = getPlayerMaxHealthTarget(this);
+    const prevMax = this.maxHealth;
+    const blend = 1 - Math.exp(-HEALTH_MAX_LERP_RATE * dt);
+    this.maxHealth += (targetMax - this.maxHealth) * blend;
+    if (Math.abs(this.maxHealth - targetMax) < 0.001) this.maxHealth = targetMax;
+
+    const dMax = this.maxHealth - prevMax;
+    if (dMax > 0) this.health += dMax;
+
+    const noWater = playerHasNoWaterHealthDrain(this);
+    const inLava = playerTakesLavaDamage(this, game.map);
+    const nowMs = performance.now();
+
+    if (inLava) {
+      this._thirstDamageNextMs = null;
+      if (this._lavaDamageNextMs == null) {
+        this._lavaDamageNextMs = nowMs;
+      }
+      if (nowMs >= this._lavaDamageNextMs) {
+        while (this._lavaDamageNextMs <= nowMs) {
+          this._lavaDamageNextMs += LAVA_DAMAGE_INTERVAL_MS;
+        }
+        playerStartLavaDamagePulse(this);
+      }
+    } else if (noWater) {
+      this._lavaDamageNextMs = null;
+      if (this._thirstDamageNextMs == null) {
+        this._thirstDamageNextMs = nowMs;
+      }
+      if (nowMs >= this._thirstDamageNextMs) {
+        while (this._thirstDamageNextMs <= nowMs) {
+          this._thirstDamageNextMs += LAVA_DAMAGE_INTERVAL_MS;
+        }
+        playerStartLavaDamagePulse(this);
+      }
+    } else {
+      this._lavaDamageNextMs = null;
+      this._thirstDamageNextMs = null;
+      this._lavaDrainRemaining = 0;
+      this._lavaDrainRate = 0;
+      if (this._healthHud) this._healthHud._lockTargetUntilMs = null;
+    }
+
+    if (this._lavaDrainRemaining > 0 && this._lavaDrainRate > 0) {
+      const step = Math.min(this._lavaDrainRemaining, this._lavaDrainRate * dt);
+      this.health -= step;
+      this._lavaDrainRemaining -= step;
+      if (this._lavaDrainRemaining <= 1e-6) {
+        this._lavaDrainRemaining = 0;
+        this._lavaDrainRate = 0;
+      }
+    }
+
+    this.health = Math.max(0, Math.min(this.maxHealth, this.health));
+    const lost = prevHealth - this.health;
+    const healMult = this._healingStoneHealMult > 1 ? this._healingStoneHealMult : 1;
+    const onHealingStone = healMult > 1;
+    const canNormalRegen =
+      !inLava && !noWater && !(this._lavaDrainRemaining > 0) && this.health < this.maxHealth;
+    if (lost > 1e-4) {
+      playerNotifyHealthDamage(this, lost);
+    }
+    if (onHealingStone && this.health < this.maxHealth) {
+      this.health = Math.min(
+        this.maxHealth,
+        this.health + (this.maxHealth / HEALTH_REGEN_FULL_SEC) * dt * healMult
+      );
+    } else if (canNormalRegen && lost <= 1e-4) {
+      this.health = Math.min(
+        this.maxHealth,
+        this.health + (this.maxHealth / HEALTH_REGEN_FULL_SEC) * dt
+      );
+    }
+
+    /** Skip normal health-size lerp while the death shrink/fade owns the scale. */
+    if (!this._died) {
+      const sizeTarget = getPlayerHealthSizeMultTarget(this);
+      const sizeBlend = 1 - Math.exp(-HEALTH_SIZE_LERP_RATE * dt);
+      this._healthSizeMult += (sizeTarget - (this._healthSizeMult || 1)) * sizeBlend;
+      if (Math.abs(this._healthSizeMult - sizeTarget) < 0.001) this._healthSizeMult = sizeTarget;
+    }
+
+    this._healthBarAlpha = getHealthBarAlpha(this);
+
+    if (this.health <= 0 && !this._died) {
+      this.health = 0;
+      this._lavaDrainRemaining = 0;
+      this._lavaDrainRate = 0;
+      die();
+    }
+  }
+
+  updateMushroomBushSpeedEnvelope(dt) {
+    if (!this._mushroomBushEnvelopePhase) return 1;
+    const targetKeep = this._mushroomBushEnvelopeKeep ?? MUSHROOM_BUSH_EDIBLE_DRAG_KEEP;
+    let mult = this._mushroomBushSpeedMult ?? 1;
+    if (this._mushroomBushEnvelopePhase === 'down') {
+      const blend = 1 - Math.exp(-MUSHROOM_BUSH_EDIBLE_ENVELOPE_DOWN_RATE * dt);
+      mult += (targetKeep - mult) * blend;
+      this._mushroomBushSpeedMult = mult;
+      if (Math.abs(mult - targetKeep) < 0.012) {
+        this._mushroomBushSpeedMult = targetKeep;
+        this._mushroomBushEnvelopePhase = 'up';
+      }
+    } else if (this._mushroomBushEnvelopePhase === 'up') {
+      const blend = 1 - Math.exp(-MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE * dt);
+      mult += (1 - mult) * blend;
+      this._mushroomBushSpeedMult = mult;
+      if (mult >= 0.992) {
+        this._mushroomBushSpeedMult = 1;
+        this._mushroomBushEnvelopePhase = null;
+      }
+    }
+    return this._mushroomBushSpeedMult ?? 1;
+  }
+
+  _mushroomBushEnvelopeSpeedCap() {
+    if (!this._mushroomBushEnvelopePhase) return Infinity;
+    const base = this._mushroomBushHitSpeedCap || TILE_SIZE * 3;
+    return base * (this._mushroomBushSpeedMult ?? 1);
+  }
+
+  _applyMushroomBushEnvelopeSpeed(iceSliding) {
+    if (!this._mushroomBushEnvelopePhase) return;
+    const cap = this._mushroomBushEnvelopeSpeedCap();
+    this.currentMoveSpeed = Math.min(this.currentMoveSpeed || 0, cap);
+    if (iceSliding) {
+      const vmag = Math.hypot(this.iceVx || 0, this.iceVy || 0);
+      if (vmag > cap) {
+        const s = cap / vmag;
+        this.iceVx = (this.iceVx || 0) * s;
+        this.iceVy = (this.iceVy || 0) * s;
+      }
+    } else {
+      const vmag = Math.hypot(this.vx || 0, this.vy || 0);
+      if (vmag > cap) {
+        const s = cap / vmag;
+        this.vx = (this.vx || 0) * s;
+        this.vy = (this.vy || 0) * s;
+      }
+    }
+  }
+
+  triggerMushroomBushSpeedEnvelope(isDashing) {
+    const isNewHit = !this._mushroomBushEnvelopePhase;
+    const speedNow = Math.max(
+      this.currentMoveSpeed || 0,
+      Math.hypot(this.vx || 0, this.vy || 0),
+      Math.hypot(this.iceVx || 0, this.iceVy || 0),
+      isDashing ? this._dashPeakSpeed || 0 : 0,
+      TILE_SIZE * 2
+    );
+    if (isNewHit && typeof grantFoodXp === 'function') grantFoodXp(this, 'mushroom_bush');
+    this._mushroomBushHitSpeedCap = speedNow;
+    this._mushroomBushEnvelopeKeep = MUSHROOM_BUSH_EDIBLE_DRAG_KEEP;
+    this._mushroomBushEnvelopePhase = 'down';
+    if (this._mushroomBushSpeedMult == null) this._mushroomBushSpeedMult = 1;
+    this.updateMushroomBushSpeedEnvelope(1 / 60);
+    const iceSliding = typeof playerIsIceSliding === 'function' && playerIsIceSliding(this, game.map);
+    this._applyMushroomBushEnvelopeSpeed(iceSliding);
   }
 
   move(dt) {
@@ -646,11 +1801,16 @@ class Player {
     const moveStartY = this.y;
 
     const iceSliding = playerIsIceSliding(this, game.map);
-    const foodDragKeep =
-      this._foodDragMult != null && this._foodDragMult < 1 ? this._foodDragMult : 1;
-    if (this._foodDragMult != null && this._foodDragMult < 1) this._foodDragMult = null;
+    let foodDragKeep = 1;
+    if (this._foodDragMult != null && this._foodDragMult < 1) {
+      foodDragKeep = Math.min(foodDragKeep, this._foodDragMult);
+      this._foodDragMult = null;
+    }
+    const mushroomKeep = this.updateMushroomBushSpeedEnvelope(dt);
+    foodDragKeep = Math.min(foodDragKeep, mushroomKeep);
+    this._applyMushroomBushEnvelopeSpeed(iceSliding);
 
-    if (game.mouseLeftHeld && !playerIsDashActive(this) && !iceSliding) this.dash();
+    if (game.mouseLeftHeld && !iceSliding) this.dash();
 
     if (playerIsDashActive(this)) {
       this._dashElapsed += dt;
@@ -658,6 +1818,8 @@ class Player {
         this._dashPeakSpeed = 0;
         this._dashElapsed = 0;
         this._dashMoveBlend = 0;
+        this._dashWaterRemaining = 0;
+        this._dashRechargeUntilMs = performance.now() + DASH_WATER_COOLDOWN_SEC * 1000;
         if (!iceSliding) {
           this.vx = 0;
           this.vy = 0;
@@ -679,13 +1841,17 @@ class Player {
                 if (cosAngle < 0) applyCurrent = false;
               }
               if (applyCurrent) {
-                vx += current.vx;
-                vy += current.vy;
+                this._riverCurrentHillBlocked = riverCurrentBlockedByHill(this, game.map, current, dt);
+                if (!this._riverCurrentHillBlocked) {
+                  vx += current.vx;
+                  vy += current.vy;
+                }
               }
             }
           }
           this.vx = vx;
           this.vy = vy;
+          this._applyMushroomBushEnvelopeSpeed(false);
         }
       }
     } else {
@@ -697,6 +1863,7 @@ class Player {
       this.vx = 0;
       this.vy = 0;
     } else {
+      this._applyMushroomBushEnvelopeSpeed(false);
       this.x += this.vx * dt;
       this.y += this.vy * dt;
     }
@@ -737,10 +1904,20 @@ class Player {
           cosAngle < 0;
         if (wantsToMoveAgainst) applyPush = false;
       }
+      if (!isDashing) {
+        if (applyPush && (current.vx !== 0 || current.vy !== 0)) {
+          this._riverCurrentHillBlocked = riverCurrentBlockedByHill(this, game.map, current, dt);
+          if (this._riverCurrentHillBlocked) applyPush = false;
+        } else {
+          this._riverCurrentHillBlocked = false;
+        }
+      }
       if (applyPush && !isDashing) {
         this.x += current.vx * dt;
         this.y += current.vy * dt;
       }
+    } else {
+      this._riverCurrentHillBlocked = false;
     }
 
     const transitionWidth = this.size * 2;
@@ -769,7 +1946,9 @@ class Player {
       let terrainSlow = getPlayerTerrainSpeedMultiplier(this, game.map);
       let maxSpeed = TILE_SIZE * 3 * smoothFactor * terrainSlow * foodDragKeep;  // px/s
       const moveCurrent = game.map.getRiverCurrent(this.x, this.y, false);
-      maxSpeed = applyRiverCurrentMoveSpeedBonus(maxSpeed, this, moveCurrent);
+      if (!this._riverCurrentHillBlocked) {
+        maxSpeed = applyRiverCurrentMoveSpeedBonus(maxSpeed, this, moveCurrent);
+      }
       let targetSpeed = dist >= 100 ? maxSpeed : maxSpeed * (dist / 100);
       if (!useIceSlide) {
         const turnSlowdown = Math.max(0.4, 1 - Math.abs(angleDiff) / (Math.PI * 0.9));
@@ -851,6 +2030,7 @@ class Player {
       }
 
       this.currentMoveSpeed = Math.hypot(this.iceVx, this.iceVy);
+      this._applyMushroomBushEnvelopeSpeed(true);
     } else {
       this.iceVx = 0;
       this.iceVy = 0;
@@ -864,7 +2044,7 @@ class Player {
         if (targetSpeed > 0) {
           const residual = Math.hypot(this.vx, this.vy);
           if (residual > this.currentMoveSpeed) {
-            this.currentMoveSpeed = Math.min(targetSpeed, residual);
+            this.currentMoveSpeed = Math.min(targetSpeed, residual, this._mushroomBushEnvelopeSpeedCap());
           }
           if (dashBlend > 0) {
             const dashFloor =
@@ -876,6 +2056,7 @@ class Player {
             this.currentMoveSpeed = Math.min(this.currentMoveSpeed, targetSpeed * foodDragKeep);
           }
           this.currentMoveSpeed = Math.min(targetSpeed, this.currentMoveSpeed + acceleration * dt);
+          this._applyMushroomBushEnvelopeSpeed(useIceSlide);
           const moveSpeed = Math.min(this.currentMoveSpeed * dt, dist - deadZone);
           this.x += (targetVx / targetSpeed) * moveSpeed;
           this.y += (targetVy / targetSpeed) * moveSpeed;
@@ -893,7 +2074,8 @@ class Player {
             this.y += ny * moveSpeed;
           }
         } else if (residual > 8) {
-          this.currentMoveSpeed = Math.max(this.currentMoveSpeed, residual);
+          const envCap = this._mushroomBushEnvelopeSpeedCap();
+          this.currentMoveSpeed = Math.min(Math.max(this.currentMoveSpeed, residual), envCap);
         } else {
           this.currentMoveSpeed = 0;
         }
@@ -903,14 +2085,13 @@ class Player {
     let px = this.x;
     let py = this.y;
     if (!playerIsDragonTier(this.animal)) {
-      const hillResolved = game.map.resolvePlayerHillCollision(px, py, this.angle, {
-        imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
-        imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
-        animal: this.animal,
-        xp: this.xp,
-        visualTileScale: this.visualTileScale,
-        cameraScale: game.camera.scale
-      }, getPlayerHillCollisionOpts(this.animal));
+      const hillResolved = game.map.resolvePlayerHillCollision(
+        px,
+        py,
+        this.angle,
+        getPlayerHillResolveSpriteMeta(this),
+        getPlayerHillCollisionOpts(this.animal)
+      );
       px = hillResolved.x;
       py = hillResolved.y;
     }
@@ -927,14 +2108,28 @@ class Player {
           xp: this.xp,
           cameraScale: game.camera.scale
         },
-        this
+        this,
+        iceSliding,
+        dt,
+        moveStartX,
+        moveStartY
       );
       px = mushResolved.x;
       py = mushResolved.y;
-      if (mushResolved.knockDx || mushResolved.knockDy) {
-        this.vx += mushResolved.knockDx || 0;
-        this.vy += mushResolved.knockDy || 0;
-      }
+    }
+    if (!playerIgnoresHealingStoneCollision(this.animal)) {
+      const stoneResolved = FoodSystem.resolvePlayerHealingStoneCollision(
+        game.map,
+        px,
+        py,
+        this,
+        iceSliding,
+        dt,
+        moveStartX,
+        moveStartY
+      );
+      px = stoneResolved.x;
+      py = stoneResolved.y;
     }
     if (typeof FoodSystem !== 'undefined') {
       const foodResolved = FoodSystem.resolvePlayerNonEdibleFoodCollision(
@@ -973,9 +2168,12 @@ class Player {
       this.landPrevVy = trackVy;
     }
 
-    // Immortal: health always full
-    this.health = this.maxHealth;
-    this.water = 100;
+    // Health + thirst drain (no longer immortal)
+    if (typeof FoodSystem !== 'undefined' && FoodSystem.processHealingStoneContactForPlayer) {
+      FoodSystem.processHealingStoneContactForPlayer(game.map, this, performance.now(), dt);
+    }
+    this.updateWater(dt);
+    this.updateHealth(dt);
   }
 
   // World position of the mouse body center (contour circle center) – offset from pivot
@@ -999,14 +2197,14 @@ class Player {
     const imgW = PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
     const img = PlayerSprite.getImage(this.animal);
     const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
-    const visualTiles = this.visualTileScale;
+    const visualTiles = getPlayerEffectiveVisualTileScale(this);
     const tileOnScreen = TILE_SIZE * camera.scale;
     const drawH = tileOnScreen * visualTiles;
     const drawW = drawH * (imgW / imgH);
     const scale = drawH / imgH;
     const innerRadius = computePlayerBodyRadiusScreenPx(
       this.animal,
-      this.visualTileScale,
+      visualTiles,
       imgH,
       camera.scale
     );
@@ -1020,18 +2218,32 @@ class Player {
     const imgOffsetY = -(imgH / 2) * scale;
     const contourCx = 0;
     const contourCy = 0;
+    const deathAlpha = this._died && this._deathDrawAlpha != null ? this._deathDrawAlpha : 1;
+    if (deathAlpha <= 0.01) return;
 
     ctx.save();
-    ctx.globalAlpha = 1;
+    ctx.globalAlpha = deathAlpha;
     ctx.globalCompositeOperation = 'source-over';
     ctx.translate(sx, sy);
     ctx.rotate(this.angle);
 
-    ctx.fillStyle = game.map ? game.map.getPlayerContourColor(this.x, this.y) : '#09992f';
+    const contourColor = game.map
+      ? game.map.getPlayerContourColor(this.x, this.y, this)
+      : '#09992f';
+    ctx.fillStyle = contourColor;
     ctx.beginPath();
     ctx.arc(contourCx, contourCy, outerRadius, 0, Math.PI * 2);
     ctx.arc(contourCx, contourCy, innerRadius, 0, Math.PI * 2, true);
     ctx.fill('evenodd');
+    /** Deer (and similar skins): terrain-colored fill in the sprite–ring gap. */
+    ctx.beginPath();
+    ctx.arc(contourCx, contourCy, innerRadius, 0, Math.PI * 2);
+    ctx.fill();
+
+    const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
+    if (auraAlpha > 0.001) {
+      drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
+    }
 
     const sprite = PlayerSprite.getImage(this.animal);
     if (sprite) {
@@ -1042,7 +2254,35 @@ class Player {
       ctx.ellipse(0, 0, drawW / 2, drawH / 2, 0, 0, Math.PI * 2);
       ctx.fill();
     }
+    if (auraAlpha > 0.001) {
+      drawHealingStoneContactAuraMask(
+        ctx,
+        outerRadius,
+        ringThickness,
+        imgOffsetX,
+        imgOffsetY,
+        drawW,
+        drawH,
+        auraAlpha
+      );
+    }
     ctx.restore();
+
+    if (!this._died && playerUsesWaterSystem(this) && this.water <= WATER_LOW_THRESHOLD) {
+      const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+      const bodyRScreen =
+        getPlayerBodyRadiusWorld(this.animal, getPlayerEffectiveVisualTileScale(this), imgH) *
+        camera.scale;
+      const ringScreen = computePlayerContourRingThicknessScreenPx(timeSec, camera.scale, this.animal);
+      const dotR = Math.max(7, LOW_WATER_INDICATOR_RADIUS_PX * camera.scale);
+      const dotY = sy + bodyRScreen + ringScreen + dotR + LOW_WATER_INDICATOR_BELOW_OFFSET_PX;
+      ctx.fillStyle = LOW_WATER_INDICATOR_COLOR;
+      ctx.beginPath();
+      ctx.arc(sx, dotY, dotR, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    drawPlayerHealthBar(ctx, this, camera, timeSec);
   }
 }
 
@@ -1084,17 +2324,51 @@ function syncPlayerAnimalToTier(player) {
   game.cameraScaleInitialized = true;
 }
 
+function hudBumpXpTarget(toFill) {
+  const ch = game.hud.xpFill;
+  if (toFill <= ch.value + 1e-6) return;
+  ch.from = ch.value;
+  ch.target = toFill;
+  ch.startMs = performance.now();
+  ch._animMs = HUD_FILL_ANIM_MS;
+}
+
+function hudUpdateXpDisplay(nowMs) {
+  const ch = game.hud.xpFill;
+  const xpTarget = getXpBarFillRatioForPlayer(game.player);
+  if (xpTarget > ch.target + 1e-6) {
+    hudBumpXpTarget(xpTarget);
+  }
+  if (ch.startMs != null) {
+    return hudAnimateChannel(ch, ch.target, nowMs, ch._animMs || HUD_FILL_ANIM_MS);
+  }
+  ch.value = xpTarget;
+  ch.target = xpTarget;
+  ch.from = xpTarget;
+  return xpTarget;
+}
+
 function applyPlayerXp(player, xp) {
   if (!player || !Number.isFinite(xp)) return;
+  const oldXp = player.xp;
+  const oldAnimal = player.animal;
   const nextXp = Math.max(0, xp);
   player.xp = nextXp;
   player.updateFromAnimal();
   checkPendingUpgrade();
-  const nextFill = getXpBarFillRatio(player.xp);
-  const ch = game.hud.xpFill;
-  ch.from = ch.value;
-  ch.target = nextFill;
-  ch.startMs = performance.now();
+  const oldFill = getXpBarFillRatio(oldXp, oldAnimal);
+  const newFill = getXpBarFillRatio(player.xp, player.animal);
+  if (Math.abs(newFill - oldFill) < 1e-6) return;
+  if (newFill < oldFill - 1e-6) {
+    const ch = game.hud.xpFill;
+    ch.value = newFill;
+    ch.from = newFill;
+    ch.target = newFill;
+    ch.startMs = null;
+    ch._animMs = null;
+    return;
+  }
+  hudBumpXpTarget(newFill);
 }
 
 function grantPlayerXp(player, amount) {
@@ -1102,9 +2376,41 @@ function grantPlayerXp(player, amount) {
   applyPlayerXp(player, player.xp + amount);
 }
 
+/** Fractional XP drip (healing stones) — updates bar smoothly without integer chunk grants. */
+function grantPlayerXpContinuous(player, delta) {
+  if (!player || !(delta > 0)) return;
+  const prevXp = player.xp;
+  const prevTier = getTier(prevXp);
+  player.xp += delta;
+  const nextTier = getTier(player.xp);
+  if (nextTier !== prevTier || Math.floor(player.xp) !== Math.floor(prevXp)) {
+    player.updateFromAnimal();
+    checkPendingUpgrade();
+  }
+}
+
+function hudFollowXpContinuous(nowMs) {
+  const ch = game.hud.xpFill;
+  const xpTarget = getXpBarFillRatioForPlayer(game.player);
+  ch.startMs = null;
+  ch._animMs = null;
+  ch.target = xpTarget;
+  const prevMs = ch._healingStoneXpHudMs != null ? ch._healingStoneXpHudMs : nowMs;
+  const dt = Math.min(0.05, (nowMs - prevMs) / 1000);
+  ch._healingStoneXpHudMs = nowMs;
+  if (dt > 0) {
+    const blend = 1 - Math.exp(-14 * dt);
+    ch.value += (xpTarget - ch.value) * blend;
+  }
+  if (Math.abs(ch.value - xpTarget) < 1e-5) ch.value = xpTarget;
+  ch.from = ch.value;
+  return ch.value;
+}
+
 function getUpgradeChoices(forTier) {
+  const xpTier = getTier(game.player.xp);
   const nextTier =
-    forTier != null ? forTier : Math.min(getAnimalTier(game.player.animal) + 1, TIERS.length);
+    forTier != null ? forTier : Math.max(getAnimalTier(game.player.animal) + 1, xpTier);
   if (nextTier > TIERS.length) return [];
   if (nextTier === BLACK_DRAGON_TIER) {
     return [{ name: 'black_dragon', def: { tier: BLACK_DRAGON_TIER }, biome: 'land' }];
@@ -1203,6 +2509,7 @@ const CLIMB_HILL_ONLY_ANIMALS = new Set([
 ]);
 
 function drawPlayerSafe(ctx, drawPlayer) {
+  if (!drawPlayer) return;
   ctx.save();
   ctx.globalAlpha = 1;
   ctx.globalCompositeOperation = 'source-over';
@@ -1245,8 +2552,48 @@ function getPlayerHillCollisionOpts(animal) {
   return null;
 }
 
+function getPlayerHillResolveSpriteMeta(player) {
+  return {
+    imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
+    imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
+    animal: player.animal,
+    xp: player.xp,
+    visualTileScale: getPlayerEffectiveVisualTileScale(player),
+    cameraScale: game.camera && game.camera.scale
+  };
+}
+
+/**
+ * True when a river-current step cannot move the player (still against a hill).
+ * Avoids current-vs-collision fighting that jitters the camera.
+ */
+function riverCurrentBlockedByHill(player, map, current, dt) {
+  if (!player || !map || !current) return false;
+  if (playerIsDragonTier(player.animal)) return false;
+  const stepX = current.vx * dt;
+  const stepY = current.vy * dt;
+  const stepMag2 = stepX * stepX + stepY * stepY;
+  if (stepMag2 < 1e-6) return false;
+  const resolved = map.resolvePlayerHillCollision(
+    player.x + stepX,
+    player.y + stepY,
+    player.angle,
+    getPlayerHillResolveSpriteMeta(player),
+    getPlayerHillCollisionOpts(player.animal)
+  );
+  const netX = resolved.x - player.x;
+  const netY = resolved.y - player.y;
+  const progress = (netX * stepX + netY * stepY) / stepMag2;
+  const blockedMin = player._riverCurrentHillBlocked ? 0.4 : 0.18;
+  return progress < blockedMin;
+}
+
 function playerIgnoresMushroomBushCollision(animal) {
   return animal === 'black_dragon';
+}
+
+function playerIgnoresHealingStoneCollision(animal) {
+  return playerIsDragonTier(animal);
 }
 
 function playerDrawsOnTopLayer(animal) {
@@ -1302,41 +2649,37 @@ function getPlayerTerrainSpeedMultiplier(player, map) {
   const inLava = map.isLava(player.x, player.y);
   const inWater = !inMud && !inLava && (inRiver || inWaterSpot || inWaterMain);
 
+  let mul = 1;
+
   if (player.biome === 'ocean') {
-    if (
-      (animal === 'crab' || animal === 'turtle') &&
-      map.isPointOnHillOrRock(player.x, player.y, true)
-    ) {
-      return 0.42;
+    if (playerIsCrabOrTurtle(player)) {
+      mul = 1;
+    } else {
+      mul = inWater || inMud ? 1 : 0.42;
     }
-    return inWater || inMud ? 1 : 0.42;
+  } else if (WATER_MUD_FAST_LAND_ANIMALS.has(animal)) {
+    mul = inLava ? 0.42 : 1;
+  } else if (WATER_FAST_LAND_ANIMALS.has(animal) && MUD_FAST_LAND_ANIMALS.has(animal)) {
+    mul = inLava ? 0.42 : 1;
+  } else if (WATER_FAST_LAND_ANIMALS.has(animal)) {
+    if (inLava) mul = 0.42;
+    else if (inWater) mul = 1;
+    else if (inMud && !playerIgnoresMudSlowdown(player, map)) mul = 0.42;
+    else mul = 1;
+  } else if (MUD_FAST_LAND_ANIMALS.has(animal)) {
+    if (inMud) mul = 1;
+    else if (inLava || inWater) mul = 0.42;
+    else mul = 1;
+  } else if (inRiver) {
+    mul = 0.65;
+  } else if (inLava || inWater || inWaterSpot) {
+    mul = 0.42;
+  } else if (inMud && !playerIgnoresMudSlowdown(player, map)) {
+    mul = 0.42;
   }
 
-  if (WATER_MUD_FAST_LAND_ANIMALS.has(animal)) {
-    return inLava ? 0.42 : 1;
-  }
-
-  if (WATER_FAST_LAND_ANIMALS.has(animal) && MUD_FAST_LAND_ANIMALS.has(animal)) {
-    return inLava ? 0.42 : 1;
-  }
-
-  if (WATER_FAST_LAND_ANIMALS.has(animal)) {
-    if (inLava) return 0.42;
-    if (inWater) return 1;
-    if (inMud && !playerIgnoresMudSlowdown(player, map)) return 0.42;
-    return 1;
-  }
-
-  if (MUD_FAST_LAND_ANIMALS.has(animal)) {
-    if (inMud) return 1;
-    if (inLava || inWater) return 0.42;
-    return 1;
-  }
-
-  if (inRiver) return 0.65;
-  if (inLava || inWater || inWaterSpot) return 0.42;
-  if (inMud && !playerIgnoresMudSlowdown(player, map)) return 0.42;
-  return 1;
+  if (playerIsLowWaterSlowed(player)) mul = Math.min(mul, 0.42);
+  return mul;
 }
 
 /** Dash uses a slightly harsher penalty than normal movement when slowed. */
@@ -1452,6 +2795,72 @@ function repositionPlayerToClosestLand(player, fromBiome) {
   }
 }
 
+function isUpgradeTeleportBiomeOk(map, x, y, biome, fromBiome) {
+  const minLandY = getMinLandYBelowArctic(map);
+  if (biome === 'ocean') {
+    return map.getBaseBiome(x, y) === BIOMES.OCEAN && y >= minLandY;
+  }
+  if (biome === 'arctic') {
+    const minTiles =
+      fromBiome === 'ocean' ? MIN_ARCTIC_TILES_FROM_OCEAN : MIN_ARCTIC_TILES_FROM_LAND;
+    const maxY = getMaxArcticInternalY(map, minTiles);
+    return y >= TILE_SIZE * 0.5 && y <= maxY;
+  }
+  if (map.getBaseBiome(x, y) === BIOMES.OCEAN) return false;
+  if (fromBiome === 'arctic' && y < minLandY) return false;
+  return true;
+}
+
+function playerUpgradeCenterBlockedByHill(map, x, y, animal) {
+  if (playerClimbsTerrain(animal) || playerIsDragonTier(animal)) return false;
+  if (CLIMB_HILL_ONLY_ANIMALS.has(animal)) {
+    return map.isPointOnHillOrRock(x, y, false);
+  }
+  return map.isPointOnHillOrRock(x, y, true);
+}
+
+/** After biome teleport, slide further along the travel line until past blocking hills. */
+function resolveUpgradeTeleportPastHills(player, fromX, fromY, targetBiome, fromBiome) {
+  const map = game.map;
+  if (!map || playerClimbsTerrain(player.animal) || playerIsDragonTier(player.animal)) return;
+
+  const hillOpts = getPlayerHillCollisionOpts(player.animal);
+  const spriteMeta = {
+    animal: player.animal,
+    xp: player.xp,
+    visualTileScale: getPlayerEffectiveVisualTileScale(player)
+  };
+
+  const tx = player.x;
+  const ty = player.y;
+  let dx = tx - fromX;
+  let dy = ty - fromY;
+  let dist = Math.hypot(dx, dy);
+  /** Same-spot upgrade: do not invent a slide direction or move the player. */
+  if (dist < TILE_SIZE * 0.25) return;
+
+  const ux = dx / dist;
+  const uy = dy / dist;
+  const step = TILE_SIZE * 0.35;
+  const maxDist = dist + TILE_SIZE * 28;
+  const pad = player.size || TILE_SIZE * 0.5;
+
+  for (let d = dist; d <= maxDist; d += step) {
+    let x = fromX + ux * d;
+    let y = fromY + uy * d;
+    x = Math.max(pad, Math.min(map.width - pad, x));
+    y = Math.max(pad, Math.min(map.height - pad, y));
+    if (!isUpgradeTeleportBiomeOk(map, x, y, targetBiome, fromBiome)) continue;
+    if (playerUpgradeCenterBlockedByHill(map, x, y, player.animal)) continue;
+    const resolved = map.resolvePlayerHillCollision(x, y, player.angle, spriteMeta, hillOpts);
+    if (playerUpgradeCenterBlockedByHill(map, resolved.x, resolved.y, player.animal)) continue;
+    if (!isUpgradeTeleportBiomeOk(map, resolved.x, resolved.y, targetBiome, fromBiome)) continue;
+    player.x = resolved.x;
+    player.y = resolved.y;
+    return;
+  }
+}
+
 function getHudXpLabelFontSizePx() {
   const el = document.getElementById('xp-bar-label');
   if (el) {
@@ -1506,7 +2915,7 @@ function hideUpgradeUI() {
   game.upgradeUI = null;
 }
 
-function showUpgradeUI(targetTier) {
+function showUpgradeUI(targetTier, opts) {
   if (!game.player || !game.map) return;
   const choices = getUpgradeChoices(targetTier);
   if (!choices.length) return;
@@ -1518,6 +2927,7 @@ function showUpgradeUI(targetTier) {
     hitBoxes: [],
     hoverIndex: null,
     targetTier,
+    deathRespawn: !!(opts && opts.deathRespawn),
     secondsLeft: UPGRADE_UI_AUTO_SEC,
     startedMs: performance.now(),
     lastWholeSecond: UPGRADE_UI_AUTO_SEC
@@ -1633,15 +3043,75 @@ function getPendingUpgradeTier() {
   const xpTier = getTier(game.player.xp);
   if (xpTier <= animalTier) return null;
   if (animalTier >= BLACK_DRAGON_TIER) return null;
-  if (xpTier > animalTier + 1 && animalTier > 1) return xpTier;
-  return animalTier + 1;
+  return xpTier;
 }
 
 function checkPendingUpgrade() {
-  if (!game.player || game.upgradeUI?.active || !game.map) return;
+  if (!game.player || !game.map) return;
+  if (isDeathSpectating()) return;
   const tier = getPendingUpgradeTier();
   if (tier == null) return;
+  if (game.upgradeUI?.active) {
+    if (game.upgradeUI.deathRespawn) return;
+    if (game.upgradeUI.targetTier !== tier) showUpgradeUI(tier);
+    return;
+  }
   showUpgradeUI(tier);
+}
+
+function updateDeathSpectate(nowMs, dt) {
+  if (!isDeathSpectating()) return;
+  updateDeathShrink(nowMs);
+  updateDeathCameraRoam(dt);
+  const d = game.death;
+  if (!d.upgradeShown && nowMs - d.diedAtMs >= DEATH_UPGRADE_DELAY_MS) {
+    d.upgradeShown = true;
+    const tier = Math.max(1, getTier(game.player.xp));
+    showUpgradeUI(tier, { deathRespawn: true });
+  }
+}
+
+function updateDeathShrink(nowMs) {
+  const d = game.death;
+  const player = game.player;
+  if (!d || !player) return;
+  if (d.shrinkDone) {
+    player._healthSizeMult = 0;
+    player._deathDrawAlpha = 0;
+    return;
+  }
+
+  const from =
+    d.shrinkFromMult != null
+      ? d.shrinkFromMult
+      : player._healthSizeMult || HEALTH_SIZE_MIN_MULT;
+  const elapsed = nowMs - d.diedAtMs;
+
+  if (elapsed < DEATH_SHRINK_MS) {
+    const t = Math.max(0, Math.min(1, elapsed / DEATH_SHRINK_MS));
+    player._healthSizeMult = from + (DEATH_SHRINK_END_MULT * from - from) * t;
+    player._deathDrawAlpha = 1;
+    return;
+  }
+
+  const fadeElapsed = elapsed - DEATH_SHRINK_MS;
+  player._healthSizeMult = from * DEATH_SHRINK_END_MULT;
+  if (fadeElapsed >= DEATH_DISAPPEAR_MS) {
+    player._deathDrawAlpha = 0;
+    player._healthSizeMult = 0;
+    d.shrinkDone = true;
+    return;
+  }
+  /** Linear vanish over a few ms after the size drop. */
+  player._deathDrawAlpha = 1 - fadeElapsed / DEATH_DISAPPEAR_MS;
+}
+
+function deathPlayerStillVisible() {
+  const d = game.death;
+  if (!d || !game.player || d.shrinkDone) return false;
+  const alpha = game.player._deathDrawAlpha;
+  if (alpha != null && alpha <= 0.01) return false;
+  return (game.player._healthSizeMult || 0) > 0.01;
 }
 
 function updateUpgradeUI(nowMs) {
@@ -1672,7 +3142,9 @@ function drawUpgradeUI(ctx, nowMs) {
   const t = nowMs != null ? nowMs : performance.now();
   const layout = computeUpgradeUiLayout(ui, t, canvas.width);
   const font = layout.fontSize + 'px Arial, Helvetica, sans-serif';
-  const prompt = 'Choose an upgrade: (auto in ' + ui.secondsLeft + 's)';
+  const prompt = ui.deathRespawn
+    ? 'Choose an animal: (auto in ' + ui.secondsLeft + 's)'
+    : 'Choose an upgrade: (auto in ' + ui.secondsLeft + 's)';
 
   ctx.save();
   ctx.font = font;
@@ -1737,44 +3209,311 @@ function tryUpgradeClickAt(canvasX, canvasY) {
   return false;
 }
 
-function die() {
-  game.player.health = 0;
-  let countdown = 3;
-  const interval = setInterval(() => {
-    countdown--;
-    if (countdown <= 0) {
-      clearInterval(interval);
-      respawn();
+function setHudBarsVisible(visible) {
+  const hud = document.getElementById('hud-bottom');
+  if (hud) hud.classList.toggle('hud-hidden', !visible);
+}
+
+function isDeathSpectating() {
+  return !!(game.death && game.death.active);
+}
+
+function startDeathCameraRoam() {
+  const d = game.death;
+  if (!d) return;
+  d.camAng = Math.random() * Math.PI * 2;
+  d.camTargetAng = d.camAng;
+  d.camSpeed = 0;
+  d.camTargetSpeed = TILE_SIZE * DEATH_CAMERA_SPEED_TILES;
+  d.camVx = 0;
+  d.camVy = 0;
+}
+
+function shortestAngleDelta(from, to) {
+  let d = to - from;
+  while (d > Math.PI) d -= Math.PI * 2;
+  while (d < -Math.PI) d += Math.PI * 2;
+  return d;
+}
+
+function updateDeathCameraRoam(dt) {
+  const d = game.death;
+  if (!d || !game.map) return;
+
+  const speedBlend = 1 - Math.exp(-DEATH_CAMERA_SPEED_EASE * dt);
+  d.camSpeed += (d.camTargetSpeed - d.camSpeed) * speedBlend;
+
+  let angDelta = shortestAngleDelta(d.camAng, d.camTargetAng);
+  const maxTurn = DEATH_CAMERA_TURN_RATE * dt;
+  if (Math.abs(angDelta) <= maxTurn) {
+    d.camAng = d.camTargetAng;
+  } else {
+    d.camAng += Math.sign(angDelta) * maxTurn;
+  }
+
+  d.camVx = Math.cos(d.camAng) * d.camSpeed;
+  d.camVy = Math.sin(d.camAng) * d.camSpeed;
+
+  let x = game.camera.x + d.camVx * dt;
+  let y = game.camera.y + d.camVy * dt;
+  const pad = TILE_SIZE * 2;
+  const minX = pad;
+  const maxX = game.map.width - pad;
+  const minY = pad;
+  const maxY = game.map.height - pad;
+
+  let bounced = false;
+  if (x < minX) {
+    x = minX;
+    bounced = true;
+  } else if (x > maxX) {
+    x = maxX;
+    bounced = true;
+  }
+  if (y < minY) {
+    y = minY;
+    bounced = true;
+  } else if (y > maxY) {
+    y = maxY;
+    bounced = true;
+  }
+
+  if (bounced) {
+    /** Reflect heading smoothly toward the interior instead of snapping. */
+    const cx = (minX + maxX) * 0.5;
+    const cy = (minY + maxY) * 0.5;
+    d.camTargetAng = Math.atan2(cy - y, cx - x) + (Math.random() - 0.5) * 0.7;
+    d.camSpeed *= 0.55;
+  }
+
+  game.camera.x = x;
+  game.camera.y = y;
+  game.camera.posLerp = null;
+}
+
+function pickRandomSpawnInBiome(map, biome, animal) {
+  if (!map) return { x: MAP_CONFIG.width / 2, y: MAP_CONFIG.height / 2 };
+  const pad = TILE_SIZE * 2;
+  const minLandY = getMinLandYBelowArctic(map);
+  const leftOceanMaxX = (MAP_CONFIG.oceanLeftEnd - MIN_OCEAN_TILES_FROM_LAND - 0.5) * TILE_SIZE;
+  const rightOceanMinX = (MAP_CONFIG.oceanRightStart + MIN_OCEAN_TILES_FROM_LAND - 0.5) * TILE_SIZE;
+  const landMinX = (MAP_CONFIG.oceanLeftEnd + MIN_LAND_TILES_FROM_OCEAN - 0.5) * TILE_SIZE;
+  const landMaxX = (MAP_CONFIG.oceanRightStart - MIN_LAND_TILES_FROM_OCEAN - 0.5) * TILE_SIZE;
+  const arcticMaxY = getMaxArcticInternalY(map, MIN_ARCTIC_TILES_FROM_LAND);
+
+  for (let i = 0; i < 100; i++) {
+    let x;
+    let y;
+    if (biome === 'ocean') {
+      if (Math.random() < 0.5) {
+        x = pad + Math.random() * Math.max(TILE_SIZE, leftOceanMaxX - pad);
+      } else {
+        x = rightOceanMinX + Math.random() * Math.max(TILE_SIZE, map.width - pad - rightOceanMinX);
+      }
+      y = minLandY + Math.random() * Math.max(TILE_SIZE, map.height - pad - minLandY);
+    } else if (biome === 'arctic') {
+      x = pad + Math.random() * (map.width - pad * 2);
+      y = pad + Math.random() * Math.max(TILE_SIZE, arcticMaxY - pad);
+    } else {
+      x = landMinX + Math.random() * Math.max(TILE_SIZE, landMaxX - landMinX);
+      y = minLandY + Math.random() * Math.max(TILE_SIZE, map.height - pad - minLandY);
     }
-  }, 1000);
+    x = Math.max(pad, Math.min(map.width - pad, x));
+    y = Math.max(pad, Math.min(map.height - pad, y));
+    if (typeof map.isLava === 'function' && map.isLava(x, y)) continue;
+    if (biome === 'ocean' && map.getBaseBiome(x, y) !== BIOMES.OCEAN) continue;
+    if (biome === 'arctic' && !map.isArctic(x, y)) continue;
+    if (biome === 'land') {
+      if (map.getBaseBiome(x, y) === BIOMES.OCEAN) continue;
+      if (map.isArctic(x, y)) continue;
+    }
+    if (
+      animal &&
+      typeof playerUpgradeCenterBlockedByHill === 'function' &&
+      playerUpgradeCenterBlockedByHill(map, x, y, animal)
+    ) {
+      continue;
+    }
+    return { x, y };
+  }
+
+  if (biome === 'ocean') {
+    return { x: getClosestOceanX(map.width / 2), y: Math.max(minLandY, map.height * 0.55) };
+  }
+  if (biome === 'arctic') {
+    return { x: map.width / 2, y: Math.max(pad, arcticMaxY * 0.5) };
+  }
+  return { x: map.width / 2, y: Math.max(minLandY, map.height * 0.55) };
+}
+
+function syncHudBarsToPlayer(player) {
+  if (!player) return;
+  player.water = 100;
+  player._waterDepletionPaused = false;
+  hudSetWaterDisplayInstant(game.hud.water, 100);
+  const xpFill = getXpBarFillRatioForPlayer(player);
+  game.hud.xpFill.value = xpFill;
+  game.hud.xpFill.from = xpFill;
+  game.hud.xpFill.target = xpFill;
+  game.hud.xpFill.startMs = null;
+  game.hud.xpFill._animMs = null;
+  player.maxHealth = getPlayerMaxHealthTarget(player);
+  player.health = player.maxHealth;
+  player._healthSizeMult = 1;
+  player._healthBarShown = false;
+  player._healthBarAlpha = 0;
+  player._healthHud = { value: 1, from: 1, target: 1, startMs: null };
+}
+
+function die() {
+  if (!game.player || game.player._died) return;
+  if (isDeathSpectating()) return;
+
+  const player = game.player;
+  player._died = true;
+  player.health = 0;
+  player._lavaDrainRemaining = 0;
+  player._lavaDrainRate = 0;
+  player._healthBarShown = false;
+  player._healthBarAlpha = 0;
+  player._deathDrawAlpha = 1;
+
+  const keptXp = Math.max(0, player.xp * DEATH_XP_KEEP_FRAC);
+  player.xp = keptXp;
+
+  hideUpgradeUI();
+  setHudBarsVisible(false);
+  game.camera.posLerp = null;
+  game.camera.povLerp = null;
+
+  const now = performance.now();
+  game.death = {
+    active: true,
+    diedAtMs: now,
+    upgradeShown: false,
+    shrinkFromMult:
+      player._healthSizeMult != null ? player._healthSizeMult : HEALTH_SIZE_MIN_MULT,
+    shrinkDone: false,
+    camAng: 0,
+    camTargetAng: 0,
+    camSpeed: 0,
+    camTargetSpeed: 0,
+    camVx: 0,
+    camVy: 0
+  };
+  startDeathCameraRoam();
+}
+
+function respawnFromDeathChoice(choice) {
+  if (!choice || !game.player || !game.map) return;
+  const keptXp = game.player.xp;
+  const fromX = game.camera.x;
+  const fromY = game.camera.y;
+
+  hideUpgradeUI();
+  game.death = null;
+  setHudBarsVisible(true);
+
+  game.player = new Player();
+  game.player.xp = keptXp;
+  game.player.animal = choice.name;
+  game.player.biome = choice.biome;
+  const spawn = pickRandomSpawnInBiome(game.map, choice.biome, choice.name);
+  game.player.x = spawn.x;
+  game.player.y = spawn.y;
+  game.player.updateFromAnimal();
+  game.player.snapVisualToTarget();
+  syncHudBarsToPlayer(game.player);
+  PlayerSprite.setAnimal(choice.name);
+  if (typeof FoodSystem !== 'undefined' && FoodSystem.resolveUpgradeNonEdibleOverlaps) {
+    FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, game.player);
+  }
+
+  const movedDist = Math.hypot(game.player.x - fromX, game.player.y - fromY);
+  const dur = Math.min(
+    1100,
+    Math.max(
+      typeof CAMERA_POS_LERP_MS !== 'undefined' ? CAMERA_POS_LERP_MS : 480,
+      movedDist * 0.1
+    )
+  );
+  startCameraPositionLerp(fromX, fromY, game.player.x, game.player.y, dur);
+  startCameraPovLerp(game.player);
+  game.cameraScaleInitialized = true;
+  checkPendingUpgrade();
 }
 
 function respawn() {
-  const prevXp = game.player ? game.player.xp * 0.9 : 0;
   hideUpgradeUI();
+  game.death = null;
+  setHudBarsVisible(true);
+  const prevXp = game.player ? game.player.xp : 0;
   game.player = new Player();
   game.player.xp = prevXp;
   syncPlayerAnimalToTier(game.player);
+  syncHudBarsToPlayer(game.player);
+  game.camera.x = game.player.x;
+  game.camera.y = game.player.y;
+  game.camera.posLerp = null;
 }
 
 function doUpgrade(choice) {
   if (!choice || !game.player) return;
+  if (game.upgradeUI?.deathRespawn || isDeathSpectating()) {
+    respawnFromDeathChoice(choice);
+    return;
+  }
   hideUpgradeUI();
   const prevBiome = game.player.biome;
+  const fromX = game.player.x;
+  const fromY = game.player.y;
+  const fromAngle = game.player.angle;
   game.player.animal = choice.name;
   game.player.biome = choice.biome;
-  if (choice.biome === 'ocean') {
-    repositionPlayerToClosestOcean(game.player, prevBiome);
-  } else if (choice.biome === 'land') {
-    repositionPlayerToClosestLand(game.player, prevBiome);
-  } else if (choice.biome === 'arctic') {
-    repositionPlayerToClosestArctic(game.player, prevBiome);
+  if (choice.biome !== prevBiome) {
+    if (choice.biome === 'ocean') {
+      repositionPlayerToClosestOcean(game.player, prevBiome);
+    } else if (choice.biome === 'land') {
+      repositionPlayerToClosestLand(game.player, prevBiome);
+    } else if (choice.biome === 'arctic') {
+      repositionPlayerToClosestArctic(game.player, prevBiome);
+    }
+    resolveUpgradeTeleportPastHills(game.player, fromX, fromY, choice.biome, prevBiome);
   }
+  game.player.angle = fromAngle;
   game.player.updateFromAnimal();
-  game.player.snapVisualToTarget();
+  fillPlayerWaterInstant();
+  /** Keep current visual size and ease toward the new animal — no instant snap. */
   PlayerSprite.setAnimal(choice.name);
+  if (typeof FoodSystem !== 'undefined' && FoodSystem.resolveUpgradeNonEdibleOverlaps) {
+    FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, game.player);
+  }
+  game.player.x = choice.biome === prevBiome ? fromX : game.player.x;
+  game.player.y = choice.biome === prevBiome ? fromY : game.player.y;
+  game.player.angle = fromAngle;
+  const movedDist = Math.hypot(game.player.x - fromX, game.player.y - fromY);
+  if (movedDist >= TILE_SIZE * 0.5) {
+    const dur = Math.min(
+      900,
+      Math.max(
+        typeof CAMERA_POS_LERP_MS !== 'undefined' ? CAMERA_POS_LERP_MS : 480,
+        movedDist * 0.12
+      )
+    );
+    startCameraPositionLerp(fromX, fromY, game.player.x, game.player.y, dur);
+  } else {
+    game.camera.x = game.player.x;
+    game.camera.y = game.player.y;
+    game.camera.posLerp = null;
+  }
   startCameraPovLerp(game.player);
   game.cameraScaleInitialized = true;
+  const xpFill = getXpBarFillRatioForPlayer(game.player);
+  game.hud.xpFill.value = xpFill;
+  game.hud.xpFill.from = xpFill;
+  game.hud.xpFill.target = xpFill;
+  game.hud.xpFill.startMs = null;
+  game.hud.xpFill._animMs = null;
   checkPendingUpgrade();
 }
 
@@ -2040,17 +3779,45 @@ function updateUI(nowMs) {
   const xpFillEl = document.querySelector('#xp-bar .hud-bar-fill-xp');
   const xpLabelEl = document.getElementById('xp-bar-label');
   if (!game.player || !waterFillEl || !xpFillEl || !xpLabelEl) return;
+  if (isDeathSpectating() || game.player._died) return;
 
   const now = nowMs != null ? nowMs : performance.now();
   const waterTarget = Math.max(0, Math.min(100, game.player.water));
-  const xpTarget = getXpBarFillRatio(game.player.xp);
   const lavaHud = isBlackDragonTier(game.player.xp);
 
-  if (waterBarEl) waterBarEl.classList.toggle('hud-bar-lava', lavaHud);
-  if (waterLabelEl) waterLabelEl.textContent = lavaHud ? 'LAVA' : 'WATER';
+  const lowWater = !lavaHud && waterTarget <= WATER_LOW_THRESHOLD;
+  if (waterBarEl) {
+    waterBarEl.classList.toggle('hud-bar-lava', lavaHud);
+    waterBarEl.classList.toggle('hud-bar-low-water', lowWater);
+  }
+  if (waterLabelEl) {
+    if (lavaHud) waterLabelEl.textContent = 'LAVA';
+    else if (lowWater) waterLabelEl.textContent = 'Low Water';
+    else waterLabelEl.textContent = 'WATER';
+  }
 
-  const waterPct = hudAnimateChannel(game.hud.water, waterTarget, now);
-  const xpPct = hudAnimateChannel(game.hud.xpFill, xpTarget, now);
+  let waterPct;
+  const waterCh = game.hud.water;
+  if (waterCh._dashWaterAnim && waterCh.startMs != null) {
+    waterPct = hudAnimateChannel(waterCh, waterCh.target, now, waterCh._animMs);
+  } else if (waterCh._waterDropHudAnim && waterCh.startMs != null) {
+    waterPct = hudAnimateChannel(waterCh, waterCh.target, now, waterCh._animMs);
+  } else if (waterCh._spitWaterHudAnim && waterCh.startMs != null) {
+    waterPct = hudAnimateChannel(waterCh, waterCh.target, now, waterCh._animMs);
+  } else if (playerUsesOceanSmoothWaterHud(game.player, game.map)) {
+    hudSetWaterDisplayInstant(game.hud.water, waterTarget);
+    waterPct = waterTarget;
+  } else if (playerIsOnHealingStone(game.player) && waterTarget >= 100) {
+    hudSetWaterDisplayInstant(game.hud.water, 100);
+    waterPct = 100;
+  } else if (game.player._healingStoneWaterRefillActive) {
+    waterPct = hudUpdateWaterDisplay(game.hud.water, waterTarget, now);
+  } else {
+    waterPct = hudUpdateWaterDisplay(game.hud.water, waterTarget, now);
+  }
+  const xpPct = game.player._healingStoneXpActive
+    ? hudFollowXpContinuous(now)
+    : hudUpdateXpDisplay(now);
 
   waterFillEl.style.width = waterPct + '%';
   xpFillEl.style.width = xpPct * 100 + '%';
@@ -2060,7 +3827,7 @@ function updateUI(nowMs) {
     xpLabelEl.textContent =
       formatHudXp(xp) + ' xp (' + formatHudXp(BLACK_DRAGON_NEXT_XP) + ' xp Next Animal)';
   } else {
-    const nextXp = getNextTierXpThreshold(xp);
+    const nextXp = getNextTierXpThresholdForPlayer(game.player);
     if (nextXp == null) {
       xpLabelEl.textContent = formatHudXp(xp) + ' xp';
     } else {
@@ -2114,85 +3881,154 @@ function gameLoop(timestamp) {
 
   try {
     const nowMs = performance.now();
-    if (!chatOpen && game.keys['KeyU']) {
-      if (nowMs - game.lastDevXpBoostMs >= DEV_XP_BOOST_COOLDOWN_MS) {
-        const boost = getDevXpBoostAmount(game.player.xp);
-        if (boost > 0) {
-          grantPlayerXp(game.player, boost);
-          game.lastDevXpBoostMs = nowMs;
+    if (isDeathSpectating()) {
+      updateDeathSpectate(nowMs, dt);
+      if (!game.cameraScaleInitialized) {
+        game.camera.scale = getDefaultScale();
+        game.cameraScaleInitialized = true;
+      } else {
+        updateCameraPovLerp(nowMs);
+      }
+      const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
+      const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
+      FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, null);
+    } else {
+      if (!chatOpen && game.keys['KeyU']) {
+        if (nowMs - game.lastDevXpBoostMs >= DEV_XP_BOOST_COOLDOWN_MS) {
+          const boost = getDevXpBoostAmount(game.player.xp);
+          if (boost > 0) {
+            grantPlayerXp(game.player, boost);
+            game.lastDevXpBoostMs = nowMs;
+          }
         }
       }
-    }
-    if (!chatOpen && game.keys['KeyI']) {
-      if (nowMs - game.lastDevXpHoldMs >= DEV_XP_HOLD_COOLDOWN_MS) {
-        grantPlayerXp(game.player, 1);
-        game.lastDevXpHoldMs = nowMs;
+      if (!chatOpen && game.keys['KeyI']) {
+        if (nowMs - game.lastDevXpHoldMs >= DEV_XP_HOLD_COOLDOWN_MS) {
+          grantPlayerXp(game.player, 1);
+          game.lastDevXpHoldMs = nowMs;
+        }
       }
+      if (!chatOpen && game.keys['KeyS'] && game.player) {
+        if (nowMs - game.lastSpitWaterMs >= SPIT_WATER_COOLDOWN_MS) {
+          game.lastSpitWaterMs = nowMs;
+          tryPlayerSpitWater(game.player);
+        }
+      }
+      game.player.updateVisualGrowth(dt);
+      game.player.move(dt);
+      if (game.player.getTier() <= LOW_TIER_PASSIVE_XP_MAX_TIER) {
+        if (nowMs - game.lastLowTierPassiveXpMs >= LOW_TIER_PASSIVE_XP_INTERVAL_MS) {
+          game.lastLowTierPassiveXpMs = nowMs;
+          grantPlayerXp(game.player, 1);
+        }
+      } else {
+        game.lastLowTierPassiveXpMs = nowMs;
+      }
+      if (game.camera.posLerp) {
+        updateCameraPositionLerp(nowMs);
+      } else {
+        game.camera.x = game.player.x;
+        game.camera.y = game.player.y;
+      }
+      if (!game.cameraScaleInitialized) {
+        game.camera.scale = getDefaultScale();
+        game.cameraScaleInitialized = true;
+      } else {
+        updateCameraPovLerp(nowMs);
+      }
+      const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
+      const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
+      FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player);
+      FoodSystem.consumeOverlapping(
+        game.map,
+        game.player,
+        timeSec,
+        {
+          imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
+          imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
+          collisionSamples: PlayerSprite.collisionSamples
+        },
+        nowMs
+      );
+      if (!game.camera.posLerp) {
+        game.camera.x = game.player.x;
+        game.camera.y = game.player.y;
+      }
+      checkPendingUpgrade();
     }
-    game.player.updateVisualGrowth(dt);
-    game.player.move(dt);
-    if (!game.cameraScaleInitialized) {
-      game.camera.scale = getDefaultScale();
-      game.cameraScaleInitialized = true;
-    } else {
-      updateCameraPovLerp(nowMs);
-    }
-    const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
-    const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
-    FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player.x, game.player.y);
-    FoodSystem.consumeOverlapping(
-      game.map,
-      game.player,
-      timeSec,
-      {
-        imgW: PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH,
-        imgH: PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT,
-        collisionSamples: PlayerSprite.collisionSamples
-      },
-      nowMs
-    );
-    checkPendingUpgrade();
   } catch (err) {
     console.error('Game tick error:', err);
   }
 
-  const camLerp = 1 - Math.exp(-8 * dt);
-  game.camera.x += (game.player.x - game.camera.x) * camLerp;
-  game.camera.y += (game.player.y - game.camera.y) * camLerp;
-  const CAM_SNAP_EPS = 0.04;
-  if (Math.abs(game.player.x - game.camera.x) < CAM_SNAP_EPS) game.camera.x = game.player.x;
-  if (Math.abs(game.player.y - game.camera.y) < CAM_SNAP_EPS) game.camera.y = game.player.y;
+  const renderCamera = getRenderCamera(game.camera);
+  const playerTier = isDeathSpectating()
+    ? getTier(game.player.xp)
+    : game.player.getTier();
+  const terrainFromCache = useTerrainCache &&
+    LayerRenderer.blitTerrain(ctx, game.map, renderCamera, timeSec);
 
-  // Draw
-  ctx.fillStyle = '#1a1a2e';
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  if (!terrainFromCache) {
+    ctx.fillStyle = '#1a1a2e';
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+  }
+
   try {
-    const drawPlayer = (c) => game.player.draw(c, game.camera, timeSec);
-    const drawOnTop = playerDrawsOnTopLayer(game.player.animal);
-    const climbMode = getTerrainClimbMode(game.player.animal);
-    const climberOverlayFinish = game.map.draw(ctx, game.camera, timeSec, timeSec, {
+    const spectating = isDeathSpectating();
+    const showCorpse = spectating && deathPlayerStillVisible();
+    const hidePlayer = (game.player && game.player._died && !showCorpse) || (spectating && !showCorpse);
+    const drawPlayer = hidePlayer ? null : (c) => game.player.draw(c, renderCamera, timeSec);
+    const drawOnTop = !hidePlayer && playerDrawsOnTopLayer(game.player.animal);
+    const climbMode = hidePlayer ? null : getTerrainClimbMode(game.player.animal);
+    const climberOverlayFinish = game.map.draw(ctx, renderCamera, timeSec, timeSec, {
+      layerPhase: terrainFromCache ? 'world' : 'all',
       drawPlayerBelowHills: !drawOnTop && !climbMode ? drawPlayer : null,
       terrainClimbMode: climbMode,
-      playerTier: game.player.getTier()
+      playerTier
     });
     if (climbMode) {
       if (typeof FoodSystem !== 'undefined') {
-        FoodSystem.drawTreeFruit(ctx, game.map, game.camera, timeSec, game.player.getTier());
+        FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
       }
       drawPlayerSafe(ctx, drawPlayer);
       if (typeof climberOverlayFinish === 'function') {
         climberOverlayFinish(ctx);
       }
     }
-    game.map.drawBerryBushesLayer(ctx, game.camera, timeSec);
+    game.map.drawBerryBushesLayer(ctx, renderCamera, timeSec);
     if (typeof FoodSystem !== 'undefined') {
-      FoodSystem.drawMushroomBushesAboveBerryLayer(ctx, game.map, game.camera, timeSec, game.player.getTier());
+      FoodSystem.drawMushroomBushesAboveBerryLayer(ctx, game.map, renderCamera, timeSec, game.player.getTier());
+      const stoneVb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
+      FoodSystem.drawHealingStones(
+        ctx,
+        game.map,
+        renderCamera,
+        timeSec,
+        stoneVb.left,
+        stoneVb.top,
+        stoneVb.right,
+        stoneVb.bottom
+      );
       if (!climbMode) {
-        FoodSystem.drawTreeFruit(ctx, game.map, game.camera, timeSec, game.player.getTier());
+        FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
       }
     }
     if (drawOnTop) {
       drawPlayerSafe(ctx, drawPlayer);
+    }
+    if (typeof FoodSystem !== 'undefined' && FoodSystem.drawInFlightFoodItems) {
+      const spitVb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
+      FoodSystem.drawInFlightFoodItems(
+        ctx,
+        game.map,
+        renderCamera,
+        timeSec,
+        spitVb.left,
+        spitVb.top,
+        spitVb.right,
+        spitVb.bottom,
+        game.player.getTier(),
+        (f) => f.playerSpit
+      );
     }
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
     if (game.floatingMessage && performance.now() < game.floatingMessage.until) {
@@ -2202,8 +4038,8 @@ function gameLoop(timestamp) {
       const fadeDuration = 2000;
       const opacity = timeLeft < fadeDuration ? Math.max(0, timeLeft / fadeDuration) : 1;
       const offsetAbove = 80;
-      const sx = (game.player.x - game.camera.x) * game.camera.scale + canvas.width / 2;
-      const sy = (game.player.y - game.camera.y) * game.camera.scale + canvas.height / 2 - offsetAbove;
+      const sx = (game.player.x - renderCamera.x) * renderCamera.scale + canvas.width / 2;
+      const sy = (game.player.y - renderCamera.y) * renderCamera.scale + canvas.height / 2 - offsetAbove;
       ctx.save();
       ctx.font = '16px Arial, Helvetica, sans-serif';
       ctx.globalAlpha = opacity;
@@ -2220,7 +4056,9 @@ function gameLoop(timestamp) {
     }
     drawUpgradeUI(ctx, timestamp);
     if (!TEMP_DISABLE_MINIMAP) {
-      const center = game.player.getCenter();
+      const center = isDeathSpectating()
+        ? { x: game.camera.x, y: game.camera.y }
+        : game.player.getCenter();
       const mmCtx = minimapCanvas ? minimapCanvas.getContext('2d') : null;
       if (mmCtx) {
         game.map.drawMinimap(
@@ -2254,4 +4092,5 @@ requestAnimationFrame(gameLoop);
 
 window.applyPlayerXp = applyPlayerXp;
 window.grantPlayerXp = grantPlayerXp;
+window.grantPlayerXpContinuous = grantPlayerXpContinuous;
 window.checkPendingUpgrade = checkPendingUpgrade;

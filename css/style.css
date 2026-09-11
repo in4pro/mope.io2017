@@ -24,7 +24,6 @@ body {
 
 #game-canvas {
   display: block;
-  background: #1a1a2e;
   cursor: default;
 }
 
@@ -94,7 +93,7 @@ body {
 .hud-bar-track {
   position: absolute;
   inset: 0;
-  background: rgba(0, 0, 0, 0.5);
+  background: rgba(0, 0, 0, 0.38);
 }
 
 .hud-bar-fill {
@@ -107,15 +106,34 @@ body {
 }
 
 .hud-bar-fill-water {
-  background: #4a6ed1;
+  background: rgb(74, 110, 209);
 }
 
 .hud-bar-lava .hud-bar-fill-water {
-  background: #ff6b35;
+  background: rgb(255, 107, 53);
+}
+
+.hud-bar-low-water .hud-bar-label {
+  color: #ff4444;
+  animation: hud-water-low-blink 1.25s ease-in-out infinite;
+}
+
+.hud-bar-low-water .hud-bar-fill-water {
+  animation: hud-water-low-blink 1.25s ease-in-out infinite;
+}
+
+@keyframes hud-water-low-blink {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.35;
+  }
 }
 
 .hud-bar-fill-xp {
-  background: #f7b54d;
+  background: rgb(247, 181, 77);
 }
 
 .hud-bar-label {
@@ -141,6 +159,11 @@ body {
 #player-label, .player-name, [data-ui="you"] {
   display: none !important;
   visibility: hidden !important;
+}
+
+#hud-bottom.hud-hidden {
+  visibility: hidden;
+  pointer-events: none;
 }
 
 #hud-status, #hud-left, .hud-status, .hud-message, .status-text {

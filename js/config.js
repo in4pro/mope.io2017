@@ -117,7 +117,7 @@ const FOOD_MIN_TIER = {
   pear: 7,
   arctic_nut: 7,
   mushroom_bush: 7,
-  banana: 9,
+  banana: 8,
   coconut: 9,
   clam: 9,
   watermelon: 9,
@@ -168,6 +168,112 @@ function foodCanConsumeByTier(kind, tier) {
 
 function foodEdibleImagePath(basePath) {
   return basePath.replace(/\.png$/i, '_edible.png');
+}
+
+/** XP granted by berry/plankton by player tier (tiers 15–16 share the top value). */
+function getBerryPlanktonXp(tier) {
+  if (tier <= 6) return 1;
+  if (tier <= 10) return 10;
+  if (tier <= 14) return 25;
+  return 100;
+}
+
+/**
+ * Min/max XP per food consumption key. `scale`:
+ * - standard: min through tier 10, 30% at 11–12, 50% at 13–14, 100% at 15–16
+ * - late: min through tier 11, 30% at 12–14, 100% at 15–16
+ * - conch: min through tier 12, 30% at 13–14, 100% at 15–16
+ */
+const FOOD_XP_RANGES = {
+  carrot: { min: 20, max: 300, scale: 'standard' },
+  mushroom_brown: { min: 15, max: 120, scale: 'standard' },
+  seaweed: { min: 12, max: 150, scale: 'standard' },
+  blackberry: { min: 40, max: 250, scale: 'standard' },
+  lilypad: { min: 75, max: 1000, scale: 'standard' },
+  cloudberry: { min: 110, max: 330, scale: 'standard' },
+  mushroom_red: { min: 150, max: 2000, scale: 'standard' },
+  kelp: { min: 275, max: 2500, scale: 'standard' },
+  starfish: { min: 70, max: 800, scale: 'standard' },
+  watermelon_slice: { min: 400, max: 3000, scale: 'standard' },
+  pear: { min: 300, max: 2500, scale: 'standard' },
+  arctic_nut: { min: 370, max: 2000, scale: 'standard' },
+  mushroom_bush: { min: 1200, max: 15000, scale: 'standard' },
+  banana: { min: 170, max: 1800, scale: 'late', treeClimberPenalty: 0.33 },
+  coconut: { min: 350, max: 3000, scale: 'late', treeClimberPenalty: 0.33 },
+  clam: { min: 250, max: 1000, scale: 'late' },
+  watermelon: { min: 1000, max: 10000, scale: 'late' },
+  conch: { min: 6000, max: 20000, scale: 'conch' }
+};
+
+/** Hill/fruit-tree climbers receive reduced banana/coconut XP. */
+const TREE_CLIMBER_ANIMALS = new Set([
+  'chipmunk',
+  'gorilla',
+  'bear',
+  'boa',
+  'spider',
+  'polar_bear',
+  'sabertooth_tiger',
+  'yeti',
+  'crab',
+  'turtle',
+  'seal',
+  'walrus'
+]);
+
+function playerCanClimbTrees(animal) {
+  return TREE_CLIMBER_ANIMALS.has(animal);
+}
+
+function foodXpRangeFraction(scale, tier) {
+  if (scale === 'late') {
+    if (tier <= 11) return 0;
+    if (tier <= 14) return 0.3;
+    return 1;
+  }
+  if (scale === 'conch') {
+    if (tier <= 12) return 0;
+    if (tier <= 14) return 0.3;
+    return 1;
+  }
+  if (tier <= 10) return 0;
+  if (tier <= 12) return 0.3;
+  if (tier <= 14) return 0.5;
+  return 1;
+}
+
+/** XP for eating one food item (or mushroom bush hit). Tier 15 and 16 always match. */
+function getFoodXpForKind(kind, tier, animal) {
+  const key = foodConsumptionKeyForKind(kind);
+  if (key === 'water_drop') return 0;
+  if (key === 'berry' || key === 'plankton') return getBerryPlanktonXp(tier);
+  const range = FOOD_XP_RANGES[key];
+  if (!range) return 3;
+  const frac = foodXpRangeFraction(range.scale || 'standard', tier);
+  let xp = range.min + (range.max - range.min) * frac;
+  if (range.treeClimberPenalty && animal && playerCanClimbTrees(animal)) {
+    xp *= 1 - range.treeClimberPenalty;
+  }
+  return Math.round(xp);
+}
+
+function grantFoodXp(player, kind) {
+  if (!player) return;
+  const tier =
+    typeof getPlayerFeatureTier === 'function'
+      ? getPlayerFeatureTier(player)
+      : typeof player.getTier === 'function'
+        ? player.getTier()
+        : getTier(player.xp || 0);
+  const xpGain = getFoodXpForKind(kind, tier, player.animal);
+  if (xpGain <= 0) return;
+  if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xpGain);
+  else if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xpGain);
+  else {
+    player.xp += xpGain;
+    if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
+    if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
+  }
 }
 
 // Map config - tile-based: 300x250 tiles, 100px each
@@ -495,6 +601,13 @@ function getAnimalConfigTier(animal) {
   return def ? def.tier : 1;
 }
 
+/** Tier used for food, abilities, and collision — current animal only, not XP eligibility. */
+function getPlayerFeatureTier(player) {
+  if (!player) return 1;
+  if (player.animal) return getAnimalConfigTier(player.animal);
+  return getTier(player.xp || 0);
+}
+
 /** Cap XP used for size/POV growth until the player picks the next tier upgrade. */
 function getEffectiveXpForAnimalTier(animal, xp) {
   const animalTier = getAnimalConfigTier(animal);
@@ -514,11 +627,15 @@ function computePlayerVisualTileScale(animal, xp) {
 const PLAYER_VISUAL_GROW_LERP = 8;
 
 function getPlayerVisualTileScale(player) {
-  if (player.visualTileScale != null) return player.visualTileScale;
-  return computePlayerVisualTileScale(
-    player.animal,
-    getEffectiveXpForAnimalTier(player.animal, player.xp)
-  );
+  const base =
+    player.visualTileScale != null
+      ? player.visualTileScale
+      : computePlayerVisualTileScale(
+          player.animal,
+          getEffectiveXpForAnimalTier(player.animal, player.xp)
+        );
+  const mult = player._healthSizeMult != null ? player._healthSizeMult : 1;
+  return base * mult;
 }
 
 function getAnimalDef(animal) {
@@ -557,6 +674,8 @@ const POV_TIER_FAST_GROWTH_MAX = 5;
 const POV_TIER_FOX = 6;
 const POV_TIER_MAX = 15;
 const POV_LERP_MS = 650;
+/** Camera pan duration when teleporting across biomes on upgrade. */
+const CAMERA_POS_LERP_MS = 480;
 
 function povTierEase(t) {
   t = Math.max(0, Math.min(1, t));

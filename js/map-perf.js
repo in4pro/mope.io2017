@@ -72,6 +72,33 @@ const MapPerf = (function () {
     return n;
   }
 
+  /** Move one indexed item to a new cell after position changes (avoids full grid rebuild). */
+  function updatePointSpatialIndex(index, itemIdx, x, y, itemCells) {
+    if (!index || !index.grid) return false;
+    const cell = index.cell;
+    const cols = index.cols;
+    const rows = index.rows;
+    const ix = Math.min(cols - 1, Math.max(0, Math.floor(x / cell)));
+    const iy = Math.min(rows - 1, Math.max(0, Math.floor(y / cell)));
+    const newKey = ix + ',' + iy;
+    const prevKey = itemCells[itemIdx];
+    if (prevKey === newKey) return false;
+    if (prevKey) {
+      const oldBucket = index.grid[prevKey];
+      if (oldBucket) {
+        const at = oldBucket.indexOf(itemIdx);
+        if (at >= 0) {
+          oldBucket[at] = oldBucket[oldBucket.length - 1];
+          oldBucket.pop();
+        }
+      }
+    }
+    if (!index.grid[newKey]) index.grid[newKey] = [];
+    index.grid[newKey].push(itemIdx);
+    itemCells[itemIdx] = newKey;
+    return true;
+  }
+
   function buildTileAtlas(map) {
     const ts = map.tileSize;
     const pxPerTile = 8;
@@ -124,6 +151,7 @@ const MapPerf = (function () {
     getCachedPattern,
     buildPointSpatialIndex,
     queryPointSpatialIndex,
+    updatePointSpatialIndex,
     buildTileAtlas,
     BUSH_CELL_PX: 800,
     MUSHROOM_BUSH_CELL_PX: 500

@@ -1549,11 +1549,11 @@ const HILL_CLUSTER_MIN_SEP_TILES = 5;
 const HILL_CLUSTER_EXTRA_SEP_TILES = 6;
 const EMPTY_HILL_BUMPS = Object.freeze([]);
 const HILL_LAYOUT_CACHE_KEY = 'mope2017.hills.layout.v1';
-const HILL_LAYOUT_CACHE_VERSION = 1;
+const HILL_LAYOUT_CACHE_VERSION = 2;
 
 const RESOURCE_SPAWNER_CACHE_KEY = 'mope2017.resourceSpawners.layout.v1';
 /** Bump when spawn rules or layout format change so cached spawners regenerate. */
-const RESOURCE_SPAWNER_CACHE_VERSION = 8;
+const RESOURCE_SPAWNER_CACHE_VERSION = 9;
 
 function getHillBumps(hill) {
   if (!hill) return [];
@@ -1591,28 +1591,7 @@ function tryLoadHillsFromCache(map) {
     if (!data || data.version !== HILL_LAYOUT_CACHE_VERSION) return null;
     if (data.mapW !== map.width || data.mapH !== map.height || data.tileSize !== map.tileSize) return null;
     if (!Array.isArray(data.hills)) return null;
-    const hills = [];
-    for (let i = 0; i < data.hills.length; i++) {
-      const h = data.hills[i];
-      if (typeof h.x !== 'number' || typeof h.y !== 'number' || typeof h.diameterTiles !== 'number') continue;
-      const hill = {
-        x: h.x,
-        y: h.y,
-        diameterTiles: h.diameterTiles,
-        radius: (h.diameterTiles * map.tileSize) / 2,
-        chunkBiome: h.chunkBiome || null,
-        ocean: !!h.ocean,
-        isRock: !!h.isRock
-      };
-      if (Array.isArray(h.bumps) && h.bumps.length) {
-        hill.bumps = h.bumps
-          .filter((b) => b && typeof b.x === 'number' && typeof b.y === 'number' && typeof b.radius === 'number')
-          .map((b) => ({ x: b.x, y: b.y, radius: b.radius, isRock: !!b.isRock }));
-      }
-      syncHillBumpCompat(hill);
-      hills.push(hill);
-    }
-    return hills.length ? hills : null;
+    return hydrateHillsFromEntries(map, data.hills);
   } catch (_e) {
     return null;
   }
@@ -1632,6 +1611,41 @@ function trySaveHillsToCache(map, hills) {
   } catch (_e) {
     // Ignore storage failures (private mode/quota).
   }
+}
+
+function hydrateHillsFromEntries(map, entries) {
+  if (!Array.isArray(entries) || !entries.length) return null;
+  const hills = [];
+  for (let i = 0; i < entries.length; i++) {
+    const h = entries[i];
+    if (typeof h.x !== 'number' || typeof h.y !== 'number' || typeof h.diameterTiles !== 'number') continue;
+    const hill = {
+      x: h.x,
+      y: h.y,
+      diameterTiles: h.diameterTiles,
+      radius: (h.diameterTiles * map.tileSize) / 2,
+      chunkBiome: h.chunkBiome || null,
+      ocean: !!h.ocean,
+      isRock: !!h.isRock
+    };
+    if (Array.isArray(h.bumps) && h.bumps.length) {
+      hill.bumps = h.bumps
+        .filter((b) => b && typeof b.x === 'number' && typeof b.y === 'number' && typeof b.radius === 'number')
+        .map((b) => ({ x: b.x, y: b.y, radius: b.radius, isRock: !!b.isRock }));
+    }
+    syncHillBumpCompat(hill);
+    hills.push(hill);
+  }
+  return hills.length ? hills : null;
+}
+
+function tryLoadBakedHills(map) {
+  const baked = typeof BAKED_HILLS_LAYOUT !== 'undefined' ? BAKED_HILLS_LAYOUT : null;
+  if (!baked || !Array.isArray(baked.hills)) return null;
+  if (baked.mapW != null && baked.mapW !== map.width) return null;
+  if (baked.mapH != null && baked.mapH !== map.height) return null;
+  if (baked.tileSize != null && baked.tileSize !== map.tileSize) return null;
+  return hydrateHillsFromEntries(map, baked.hills);
 }
 
 function deserializeResourceSpawnerFromCache(sp) {
@@ -3013,6 +3027,20 @@ function bushRotateWorld90CCW(cx, cy, x, y) {
   return { x: cx + dy, y: cy - dx };
 }
 
+/** Drawn bush circle centers (layout corners rotated 90° CCW — matches drawBerryBushesLayer). */
+function bushCornerCentersDrawn(cx, cy, hx, vy, shearPx) {
+  const raw = bushCornerCentersFromCluster(cx, cy, hx, vy, shearPx);
+  const out = new Array(raw.length);
+  for (let i = 0; i < raw.length; i++) {
+    out[i] = bushRotateWorld90CCW(cx, cy, raw[i].x, raw[i].y);
+  }
+  return out;
+}
+
+function bushCircleCentersDrawnWorld(bush) {
+  return bushCornerCentersDrawn(bush.cx, bush.cy, bush.hx, bush.vy, bush.shearPx);
+}
+
 /** 90° CW around (cx,cy) in world px (y-down). */
 function rotateWorld90CW(cx, cy, x, y) {
   const dx = x - cx;
@@ -3132,7 +3160,7 @@ function resourceSpawnerSatelliteCenterWorld(sp, i) {
 
 /** True if the entire bush footprint lies inside one hill main or bump disk (grass or rock). */
 function bushFullyCoveredByHillOrRockDisk(map, bush) {
-  const centers = bushCircleCentersWorld(bush);
+  const centers = bushCircleCentersDrawnWorld(bush);
   const radii = bush.radiiPx;
   for (const hill of map.hills) {
     const hb = hill.biome;
@@ -3233,7 +3261,7 @@ function generateChunkBushes(map) {
     for (let attempt = 0; attempt < 90 && !placed; attempt++) {
       const cx = ch.bounds.minX + rng() * (ch.bounds.maxX - ch.bounds.minX);
       const cy = ch.bounds.minY + rng() * (ch.bounds.maxY - ch.bounds.minY);
-      const centers = bushCornerCentersFromCluster(cx, cy, hx, vy, shearPx);
+      const centers = bushCornerCentersDrawn(cx, cy, hx, vy, shearPx);
       if (!isBushPlacementValid(map, centers, radiiPx, ch.dominantBiome)) continue;
       const candidate = { cx, cy, hx, vy, radiiPx, shearPx };
       if (bushFullyCoveredByHillOrRockDisk(map, candidate)) continue;
@@ -3778,7 +3806,7 @@ function generateChunkHills(map) {
   map.worldChunks = chunks;
   const hills = [];
   for (const ch of chunks) {
-    const rng = seededRandom(77123 + ch.ci * 10007 + ch.cj * 17003);
+    const rng = seededRandom(20260811 + ch.ci * 10007 + ch.cj * 17003);
     const { bounds, dominantBiome } = ch;
     if (chunkFullyCoveredByVolcano(map, ch)) continue;
 
@@ -4609,9 +4637,9 @@ class GameMap {
 
     this.mudPatches = generateMudPatches(this);
     let hillsFromCache = false;
-    const cachedHills = tryLoadHillsFromCache(this);
-    if (cachedHills && cachedHills.length) {
-      this.hills = cachedHills;
+    const bakedHills = tryLoadBakedHills(this);
+    if (bakedHills && bakedHills.length) {
+      this.hills = bakedHills;
       hillsFromCache = true;
     } else {
       this.hills = generateChunkHills(this);
@@ -5073,11 +5101,19 @@ class GameMap {
     return this.isInWaterOrLavaMainArea(x, y);
   }
 
-  getPlayerContourColor(x, y) {
+  getPlayerContourColor(x, y, player) {
     const WATER = '#007ec0';
     const VOLCANO = '#bf4f0b';
     const ARCTIC = '#ffffff';
     const LAND = '#09992f';
+    if (
+      player &&
+      player.biome === 'ocean' &&
+      (player.animal === 'crab' || player.animal === 'turtle') &&
+      this.isPointOnHillOrRock(x, y, true)
+    ) {
+      return LAND;
+    }
     if (this.isOnLakeIsland(x, y)) return LAND;
     if (this.isBodyOfWater(x, y)) return WATER;
     if (this.isInVolcanoTile1(x, y) || this.isLava(x, y)) return VOLCANO;
@@ -5161,10 +5197,12 @@ class GameMap {
   _resolveHillCollisionPasses(px, py, buildWorldPoints, hillOpts) {
     const eps = 0.2;
     const SMOOTH = 0.38;
-    const MAX_PASSES = 18;
+    const MAX_PASSES = 12;
+    const MIN_PASS_PUSH = 0.04;
     const nearR = 900;
     for (let pass = 0; pass < MAX_PASSES; pass++) {
       const near = this._getHillsNearPoint(px, py, nearR);
+      if (!near.length) break;
       const worldPoints = buildWorldPoints(px, py);
       const { totalDx, totalDy } = this._hillCollisionPushForWorldPoints(
         worldPoints,
@@ -5173,6 +5211,8 @@ class GameMap {
         hillOpts
       );
       if (totalDx === 0 && totalDy === 0) break;
+      const pushMag = Math.hypot(totalDx, totalDy);
+      if (pass > 0 && pushMag < MIN_PASS_PUSH) break;
       px += totalDx * SMOOTH;
       py += totalDy * SMOOTH;
     }
@@ -5450,8 +5490,14 @@ class GameMap {
     const px = player.x;
     const py = player.y;
     const angle = player.angle;
-    const def = FOOD_TYPES.water_pellet;
-    const xp = def ? def.xp : 5;
+    const playerTier =
+      typeof getPlayerFeatureTier === 'function'
+        ? getPlayerFeatureTier(player)
+        : typeof player.getTier === 'function'
+          ? player.getTier()
+          : getTier(player.xp || 0);
+    const xp =
+      typeof getFoodXpForKind === 'function' ? getFoodXpForKind('water_drop', playerTier, player.animal) : 0;
     const pellets = this.waterSpotPellets;
     const nowEat = nowMs != null ? nowMs : performance.now();
     const bodyR = Math.hypot(halfW, halfH);
@@ -5459,6 +5505,7 @@ class GameMap {
     const maxReachSq = (bodyR + maxPelletR) * (bodyR + maxPelletR);
     const gridN = WATER_PELLET_PLAYER_OBB_OVERLAP_GRID_N;
     const minFrac = WATER_PELLET_MIN_OVERLAP_FRAC_OF_PELLET;
+    let waterDropGain = 0;
     for (let i = 0; i < pellets.length; i++) {
       const pel = pellets[i];
       if (!pel.active || !pel.landed) continue;
@@ -5492,7 +5539,11 @@ class GameMap {
           if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
           if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
         }
+        waterDropGain += typeof WATER_DROP_DELTA !== 'undefined' ? WATER_DROP_DELTA : 10;
       }
+    }
+    if (waterDropGain > 0 && typeof playerApplyWaterDropGain === 'function') {
+      playerApplyWaterDropGain(player, waterDropGain);
     }
   }
 
@@ -5589,8 +5640,16 @@ class GameMap {
     const px = player.x;
     const py = player.y;
     const angle = player.angle;
-    const def = FOOD_TYPES.plankton;
-    const xp = def ? def.xp : 5;
+    const playerTier =
+      typeof getPlayerFeatureTier === 'function'
+        ? getPlayerFeatureTier(player)
+        : typeof player.getTier === 'function'
+          ? player.getTier()
+          : getTier(player.xp || 0);
+    const xp =
+      typeof getFoodXpForKind === 'function'
+        ? getFoodXpForKind('plankton', playerTier, player.animal)
+        : 5;
     const pellets = this.planktonSpawnerPellets;
     const nowEat = nowMs != null ? nowMs : performance.now();
     const bodyR = Math.hypot(halfW, halfH);
@@ -5655,7 +5714,7 @@ class GameMap {
     const bushIndices = queryBerryBushIndices(this, left, top, right, bottom);
     for (let bii = 0; bii < bushIndices.length; bii++) {
       const bush = berryList[bushIndices[bii]];
-      const centers = bushCircleCentersWorld(bush);
+      const centers = bushCircleCentersDrawnWorld(bush);
       const pulseMax = 1 + BUSH_PULSE_DIAMETER_EXTRA;
       let maxExtent = 0;
       for (let ei = 0; ei < 4; ei++) {
@@ -5672,15 +5731,14 @@ class GameMap {
       ctx.fillStyle = BUSH_FILL_RGBA;
       for (let ci = 0; ci < 4; ci++) {
         const c = centers[ci];
-        const cr = bushRotateWorld90CCW(bush.cx, bush.cy, c.x, c.y);
         const ph = BUSH_PULSE_PHASE_BY_CORNER[ci];
         const pulse =
           1 +
           BUSH_PULSE_DIAMETER_EXTRA *
             (0.5 + 0.5 * Math.sin(tSpots * BUSH_PULSE_SIN_SCALE + ph + bush.pulsePhase));
         const rPx = bush.radiiPx[ci] * pulse;
-        const sx = (cr.x - camX) * scale + screenW / 2;
-        const sy = (cr.y - camY) * scale + screenH / 2;
+        const sx = (c.x - camX) * scale + screenW / 2;
+        const sy = (c.y - camY) * scale + screenH / 2;
         const sr = rPx * scale;
         ctx.beginPath();
         ctx.arc(sx, sy, sr, 0, Math.PI * 2);
@@ -5707,12 +5765,19 @@ class GameMap {
     const right = camX + screenW / 2 / scale;
     const bottom = camY + screenH / 2 / scale;
 
+    const layerPhase = drawHooks && drawHooks.layerPhase ? drawHooks.layerPhase : 'all';
+    const drawStaticTerrain = layerPhase === 'all' || layerPhase === 'terrain';
+    const drawDynamicWorld = layerPhase === 'all' || layerPhase === 'world';
+    const drawFoodInMap = layerPhase === 'all' || layerPhase === 'world';
+
         // Tile layer: draw land, ocean, arctic tiles (100x100 px each)
     const ts = this.tileSize;
     const OCEAN_Y_SHIFT = OCEAN_Y_SHIFT_TILES * ts;
     const leftBoundary = MAP_CONFIG.lakeTileLeftTile * ts;
     const rightBoundary = (MAP_CONFIG.lakeTileRightTile + 1) * ts;
     const arcticBoundary = this.arcticHeight + 2 * ts - OCEAN_Y_SHIFT;
+
+    if (drawStaticTerrain) {
     const txStart = Math.max(0, Math.floor(left / ts));
     const txEnd = Math.min(this.tilesW - 1, Math.ceil(right / ts));
     const tyStart = Math.max(0, Math.floor(top / ts));
@@ -5732,11 +5797,11 @@ class GameMap {
     const tyPreMax = Math.min(this.tilesH, Math.max(tyEnd + 1, gridTy1));
     const colLeft = [];
     for (let tcx = txPreMin; tcx <= txPreMax; tcx++) {
-      colLeft[tcx] = Math.floor((tcx * ts - camX) * scale + screenW / 2);
+      colLeft[tcx] = (tcx * ts - camX) * scale + screenW / 2;
     }
     const rowTop = [];
     for (let tcy = tyPreMin; tcy <= tyPreMax; tcy++) {
-      rowTop[tcy] = Math.floor((tcy * ts - camY) * scale + screenH / 2);
+      rowTop[tcy] = (tcy * ts - camY) * scale + screenH / 2;
     }
 
     const prevSmoothing = ctx.imageSmoothingEnabled;
@@ -5918,6 +5983,15 @@ class GameMap {
     drawBeachWithJaggedEdge(200, beachTopInternal, lakeLpx + ts - 200, 400, 'top', 2, true);
     drawBeachWithJaggedEdge(lakeRpx - 100, beachTopInternal, this.width - (lakeRpx - 100), 400, 'top', 3, true);
 
+    if (drawHooks && drawHooks.layerPhase === 'terrain') {
+      return climberOverlayFinish;
+    }
+    }
+
+    if (!drawDynamicWorld) {
+      return climberOverlayFinish;
+    }
+
     // Ocean inner circles: 1/8 in land/arctic (kept), 7/8 in ocean (removed); 1-tile lake_tile rect along boundary
     // Pulsation: frequency for lake_tile rects, lakes, ocean inner circles (lower = slower)
     const LAKE_PULSE_FREQ = 1.2;
@@ -6059,7 +6133,7 @@ class GameMap {
       const destW = srcW * scale;
       if (segClipLeft >= right || segClipRight <= left) return;  // off screen
       ctx.imageSmoothingEnabled = false;  // crisp edges, no anti-aliasing gaps
-      ctx.drawImage(img, srcX, 0, srcW, RIVER_IMG_H, Math.round(destX), Math.round((riverY - camY) * scale + screenH / 2), Math.round(destW) || 1, RIVER_IMG_H * scale);
+      ctx.drawImage(img, srcX, 0, srcW, RIVER_IMG_H, destX, (riverY - camY) * scale + screenH / 2, destW || 1, RIVER_IMG_H * scale);
       ctx.imageSmoothingEnabled = true;
     };
     const riverYUpper = UPPER_RIVER_TY * ts;
@@ -6673,7 +6747,7 @@ class GameMap {
     }
 
     // All food sprites — above lava lakes/pops, lava inner/edge circles, and volcano small circles; below hills.
-    if (typeof FoodSystem !== 'undefined') {
+    if (drawFoodInMap && typeof FoodSystem !== 'undefined') {
       FoodSystem.draw(ctx, this, camera, pelletT, left, top, right, bottom, null, playerTier);
     }
 
@@ -6809,6 +6883,7 @@ class GameMap {
         FoodSystem.drawMushroomBushes(targetCtx, this, camera, pelletT, left, top, right, bottom, {
           underBerryBushOnly: true
         }, playerTier);
+        FoodSystem.drawHealingStones(targetCtx, this, camera, pelletT, left, top, right, bottom);
       }
     };
 

@@ -1,7 +1,7 @@
 // Land food system: cached layouts, lazy image load/unload, spatial queries, unified pulse.
 
 const LAND_FOOD_LAYOUT_CACHE_KEY = 'mope2017.landFood.layout.v1';
-const LAND_FOOD_LAYOUT_VERSION = 23;
+const LAND_FOOD_LAYOUT_VERSION = 29;
 /** Set true to push food / mushroom bushes off hills, rocks, and spawner mains. */
 const FOOD_HILL_COLLISION_ENABLED = true;
 const FOOD_HILL_MAX_PASSES = 6;
@@ -13,6 +13,21 @@ const FOOD_OCEAN_DEEP_CLUSTER_MIN_DEPTH = 0.48;
 const FOOD_OCEAN_PLACEMENT_DEPTH_BIAS = 1.28;
 const RIVER_OCEAN_MUSHROOM_DESPAWN_AT = 10;
 const RIVER_OCEAN_MUSHROOM_DESPAWN_MS = 900;
+/** Continuous river food stream — spawns at head, drifts downstream, respawns at head when eaten or at the mouth. */
+const FOOD_RIVER_TY_SHIFT = 12;
+const RIVER_STREAM_MAX_PER_RIVER = 90;
+const RIVER_STREAM_HEAD_INSET_PX = TILE_SIZE * 0.85;
+const RIVER_STREAM_KIND_WEIGHTS = [
+  { kind: 'mushroom_brown', w: 72 },
+  { kind: 'mushroom_red', w: 20 },
+  { kind: 'seaweed', w: 4 },
+  { kind: 'starfish', w: 2 },
+  { kind: 'clam', w: 2 }
+];
+/** Dynamic mushroom bushes: max per biome zone, respawn interval. */
+const MUSHROOM_BUSH_REGEN_INTERVAL_MS = 30000;
+const MUSHROOM_BUSH_MAX_LAND = 20;
+const MUSHROOM_BUSH_MAX_ARCTIC = 10;
 const FOOD_POV_SPAWN_MARGIN_TILES = 4;
 const FRUIT_TREE_BUSH_COVER_SCALE = 1.22;
 const FOOD_SPATIAL_CELL_PX = 500;
@@ -27,8 +42,8 @@ const FOOD_POV_RESPAWN_MIN_MS = 4800;
 const FOOD_POV_RESPAWN_MAX_MS = 7800;
 const FOOD_ISLAND_RESPAWN_MIN_MS = 4800;
 const FOOD_ISLAND_RESPAWN_MAX_MS = 8800;
-const FOOD_MUD_CARROT_RESPAWN_MIN_MS = 1100;
-const FOOD_MUD_CARROT_RESPAWN_MAX_MS = 2600;
+const FOOD_MUD_CARROT_RESPAWN_MIN_MS = 6000;
+const FOOD_MUD_CARROT_RESPAWN_MAX_MS = 10000;
 const FOOD_MUD_CARROT_MIN_SEP_PX = TILE_SIZE * 1.35;
 const FOOD_POV_MIN_SEP_PX = TILE_SIZE * 0.55;
 const FOOD_REGEN_OUT_OF_VIEW_RETRY_MS = 500;
@@ -38,14 +53,31 @@ const FOOD_DYNAMIC_SPAWN_PER_FRAME = 1;
 /** Max source-attached food regens processed per frame. */
 const FOOD_SOURCE_REGEN_PER_FRAME = 1;
 /** Volcano lava-lake watermelons: respawn delay after eaten (ms). */
-const LAVA_LAKE_FOOD_REGEN_MIN_MS = 7000;
-const LAVA_LAKE_FOOD_REGEN_MAX_MS = 10000;
+const LAVA_LAKE_FOOD_REGEN_MIN_MS = 16000;
+const LAVA_LAKE_FOOD_REGEN_MAX_MS = 24000;
 const LAVA_LAKE_FOOD_KIND_WEIGHTS = [
-  { kind: 'watermelon', w: 0.72 },
-  { kind: 'watermelon_slice', w: 0.28 }
+  { kind: 'watermelon', w: 0.45 },
+  { kind: 'watermelon_slice', w: 0.55 }
 ];
 /** Min center-to-center spacing between food in the same lava lake (tiles). */
 const LAVA_LAKE_FOOD_MIN_SEP_TILES = 1.35;
+/** Water-drop feeding: mushrooms / watermelons grow and burst into berries or slices. */
+const FOOD_WATER_DROP_GROWTH_FRAC = 0.14;
+const FOOD_WATER_GROW_ANIM_MS = 420;
+const FOOD_WATER_BURST_GROWTHS = 3;
+const MUSHROOM_WATER_DROP_MAX = 5;
+const WATERMELON_WATER_DROP_MAX = 6;
+const MUSHROOM_WATER_DROP_GROWTH_CHANCE = FOOD_WATER_BURST_GROWTHS / MUSHROOM_WATER_DROP_MAX;
+const WATERMELON_WATER_DROP_GROWTH_CHANCE = FOOD_WATER_BURST_GROWTHS / WATERMELON_WATER_DROP_MAX;
+const BROWN_MUSHROOM_BURST_BERRY_MIN = 12;
+const BROWN_MUSHROOM_BURST_BERRY_MAX = 18;
+const RED_MUSHROOM_BURST_BERRY_MIN = 7;
+const RED_MUSHROOM_BURST_BERRY_MAX = 12;
+const WATERMELON_BURST_SLICE_MIN = 3;
+const WATERMELON_BURST_SLICE_MAX = 6;
+const RED_MUSHROOM_BURST_BROWN_MIN = 5;
+const RED_MUSHROOM_BURST_BROWN_MAX = 7;
+const FOOD_WATER_FEED_KINDS = new Set(['mushroom_brown', 'mushroom_red', 'watermelon']);
 /** Spawn ring radius = water spot radius + this offset (world px). */
 const FOOD_WATER_RING_OUTSET_PX = 30;
 const FOOD_WATER_RADIAL_JITTER_PX = 6;
@@ -62,27 +94,62 @@ const MUSHROOM_BUSH_ICON_WIDTH_TO_HEIGHT = 0.96;
 /** Collision disk around the red mushroom, slightly larger than its visual diameter. */
 const MUSHROOM_BUSH_COLLISION_RADIUS_MULT = 1.1;
 const MUSHROOM_BUSH_CIRCLE_RGBA = '#45cf58';
-/** Slide when hit: ram uses move speed, dash uses higher impulse. */
-const MUSHROOM_BUSH_PUSH_RAM_MULT = 0.42;
-const MUSHROOM_BUSH_PUSH_DASH_MULT = 0.52;
-const MUSHROOM_BUSH_PUSH_RAM_MIN_SPEED = TILE_SIZE * 0.85;
-const MUSHROOM_BUSH_PUSH_DASH_MIN_SPEED = TILE_SIZE * 2.4;
+/** Non-edible (tier < 7): same radial physics as food, but slightly heavier when walking. */
+const MUSHROOM_BUSH_DRAG_COUPLING = 0.38;
+const MUSHROOM_BUSH_PLAYER_SLOW = 0.32;
 const MUSHROOM_BUSH_SLIDE_DRAG = 3.2;
-const MUSHROOM_BUSH_MAX_SLIDE_SPEED = TILE_SIZE * 3.8;
-const MUSHROOM_BUSH_PLAYER_KNOCKBACK_RAM = TILE_SIZE * 0.45;
-const MUSHROOM_BUSH_PLAYER_KNOCKBACK_DASH = TILE_SIZE * 0.95;
+const MUSHROOM_BUSH_MAX_SLIDE_SPEED = TILE_SIZE * 3.4;
+/** Dash into non-edible bush: extra yield + partial separation to match food feel on large collider. */
+const MUSHROOM_BUSH_DASH_COUPLING = 0.56;
+const MUSHROOM_BUSH_DASH_PLAYER_SLOW = 0.24;
+const MUSHROOM_BUSH_DASH_PEN_YIELD = 0.82;
+/** Edible (tier ≥ 7): same player slowdown as non-edible; bush gets velocity impulse (stronger on dash). */
+const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM = 0.68;
+const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH = 1.08;
+const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM = 0.82;
+const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH = 1.2;
+const MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_RAM = TILE_SIZE * 5.5;
+const MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH = TILE_SIZE * 9.5;
+const MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG = 4.6;
+/** Healing stones: rare static pickups — heavier than pellets, lighter than mushroom bushes. */
+const HEALING_STONE_SIZE_TILES = 1.25;
+const HEALING_STONE_VOLCANO_SIZE_TILES = 2.5;
+const HEALING_STONE_COLLISION_RADIUS_MULT = 0.82;
+const HEALING_STONE_REGEN_INTERVAL_MS = 36000;
+const HEALING_STONE_MAX_LAND = 20;
+const HEALING_STONE_MAX_ARCTIC = 7;
+const HEALING_STONE_MAX_OCEAN = 15;
+const HEALING_STONE_XP_INTERVAL_MS = 500;
+const HEALING_STONE_VOLCANO_XP_INTERVAL_MS = 250;
+/** Volcano stone: heal faster than burn (~10/9 HP/s, up to ~2.6/s during drain). Regular = half. */
+const HEALING_STONE_VOLCANO_HEAL_MULT = 8;
+const HEALING_STONE_HEAL_MULT = HEALING_STONE_VOLCANO_HEAL_MULT / 2;
+const HEALING_STONE_VOLCANO_WEIGHT_MULT = 2;
+const HEALING_STONE_CONTACT_REACH_PX = 10;
 /** Non-edible food: circle collider separation + velocity coupling while in contact. */
 const FOOD_SLIDE_DRAG = 9;
 const FOOD_MAX_SLIDE_SPEED = TILE_SIZE * 4;
 const FOOD_DRAG_COUPLING_RAM = 0.54;
 const FOOD_PLAYER_SLOW_RAM = 0.24;
+/** Same collision as non-edible food, but less of the player's shove transfers to the stone. */
+const HEALING_STONE_MASS_MULT = 0.46;
+const HEALING_STONE_DRAG_COUPLING = FOOD_DRAG_COUPLING_RAM * HEALING_STONE_MASS_MULT;
+const HEALING_STONE_PLAYER_SLOW = FOOD_PLAYER_SLOW_RAM;
+const HEALING_STONE_SLIDE_DRAG = FOOD_SLIDE_DRAG;
+const HEALING_STONE_MAX_SLIDE_SPEED = FOOD_MAX_SLIDE_SPEED * HEALING_STONE_MASS_MULT;
 const FOOD_F_MIN_DRIVE = TILE_SIZE * 0.45;
 const FOOD_GRAZE_CONTACT_MIN = 0.12;
 const FOOD_IMPACT_DIRECTNESS_POWER = 1.35;
 const FOOD_PLAYER_COLLISION_EPS = 0.2;
 const FOOD_PLAYER_COLLISION_SMOOTH = 0.38;
-const FOOD_PLAYER_COLLISION_DRAG_SMOOTH = 1;
-const FOOD_PLAYER_COLLISION_MAX_PASSES = 18;
+const FOOD_PLAYER_COLLISION_DRAG_SMOOTH = 0.42;
+const FOOD_PLAYER_COLLISION_MAX_PASSES = 12;
+/** Stop separation early when remaining push is below this (world px). */
+const FOOD_PLAYER_COLLISION_MIN_PASS_PUSH = 0.04;
+/** Cap how far non-edible food may shove the player in one frame (prevents teleport on spawn/upgrade). */
+const FOOD_PLAYER_MAX_SEP_PER_FRAME = TILE_SIZE * 0.18;
+/** Penetration beyond this with little player motion is treated as food-spawned-on-player. */
+const FOOD_STATIC_OVERLAP_PEN_PX = TILE_SIZE * 0.12;
 const FOOD_NEAR_BERRY_BUSH_TILES = 2.8;
 const FOOD_NEAR_FRUIT_TREE_TILES = 3.5;
 const FRUIT_TREE_INNER_FILL = '#1aae31';
@@ -113,7 +180,7 @@ const FOOD_MIN_TIER_BY_KEY = {
   pear: 7,
   arctic_nut: 7,
   mushroom_bush: 7,
-  banana: 9,
+  banana: 8,
   coconut: 9,
   clam: 9,
   watermelon: 9,
@@ -227,7 +294,7 @@ const FOOD_KINDS = {
     img: 'ocean/starfish.png',
     xpKey: 'berry',
     unit: 'tiles',
-    minSize: 1.9,
+    minSize: 1.35,
     respawnMs: 8000,
     noRotate: true
   },
@@ -235,7 +302,7 @@ const FOOD_KINDS = {
     img: 'ocean/clam.png',
     xpKey: 'berry',
     unit: 'tiles',
-    minSize: 1.8,
+    minSize: 1.35,
     respawnMs: 8000,
     noRotate: true
   },
@@ -314,7 +381,27 @@ const FOOD_KINDS = {
     unit: 'tiles',
     minWidthTiles: 1,
     minHeightTiles: 1,
-    respawnMs: 8000,
+    respawnMs: 8000
+  },
+  healing_stone: {
+    img: 'land/healing_stone.png',
+    xpKey: 'berry',
+    unit: 'tiles',
+    minSize: HEALING_STONE_SIZE_TILES,
+    noRotate: true
+  },
+  ocean_healing_stone: {
+    img: 'ocean/healing_stone.png',
+    xpKey: 'berry',
+    unit: 'tiles',
+    minSize: HEALING_STONE_SIZE_TILES,
+    noRotate: true
+  },
+  arctic_healing_stone: {
+    img: 'arctic/healing_stone.png',
+    xpKey: 'berry',
+    unit: 'tiles',
+    minSize: HEALING_STONE_SIZE_TILES,
     noRotate: true
   }
 };
@@ -606,7 +693,7 @@ function foodResolveMushroomBushHillCollision(map, viewBounds, obstacles) {
       const body = mushroomBushCollisionCircle(mb, ts);
       const resolved = foodResolveCircleWithObstacles(mb.x, mb.y, body.r, obstacles);
       if (resolved.x === mb.x && resolved.y === mb.y) continue;
-      moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y);
+      moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y, map);
       moved = true;
     }
     return moved;
@@ -626,7 +713,7 @@ function foodResolveMushroomBushHillCollision(map, viewBounds, obstacles) {
     }
     const resolved = foodResolveCircleWithObstacles(mb.x, mb.y, body.r, obstacles);
     if (resolved.x === mb.x && resolved.y === mb.y) continue;
-    moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y);
+    moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y, map);
     moved = true;
   }
   return moved;
@@ -882,6 +969,7 @@ function foodRebuildMushroomBushGrid(map) {
   const list = map.mushroomBushes;
   if (!list || !list.length) {
     map._mushroomBushSpatial = null;
+    map._mushroomBushCellKeys = null;
     return;
   }
   map._mushroomBushSpatial = MapPerf.buildPointSpatialIndex(
@@ -891,6 +979,29 @@ function foodRebuildMushroomBushGrid(map) {
     (mb) => mb.y,
     map.width,
     map.height
+  );
+  const cell = MapPerf.MUSHROOM_BUSH_CELL_PX;
+  const cols = map._mushroomBushSpatial.cols;
+  const rows = map._mushroomBushSpatial.rows;
+  const keys = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const mb = list[i];
+    mb._spatialIdx = i;
+    const ix = Math.min(cols - 1, Math.max(0, Math.floor(mb.x / cell)));
+    const iy = Math.min(rows - 1, Math.max(0, Math.floor(mb.y / cell)));
+    keys[i] = ix + ',' + iy;
+  }
+  map._mushroomBushCellKeys = keys;
+}
+
+function foodMushroomBushNoteMoved(map, idx, mb) {
+  if (!map._mushroomBushSpatial || !map._mushroomBushCellKeys) return;
+  MapPerf.updatePointSpatialIndex(
+    map._mushroomBushSpatial,
+    idx,
+    mb.x,
+    mb.y,
+    map._mushroomBushCellKeys
   );
 }
 
@@ -1042,7 +1153,7 @@ function scaleBushLayout(bush, scale) {
 }
 
 function berryBushMaxExtentPx(bush) {
-  const centers = bushCircleCentersWorld(bush);
+  const centers = bushCircleCentersDrawnWorld(bush);
   let maxD = 0;
   for (let i = 0; i < 4; i++) {
     const c = centers[i];
@@ -1104,38 +1215,883 @@ function attachMushroomBushMeta(mb, map) {
   return mb;
 }
 
-function mushroomBushImpulseSpeedFromPlayer(player) {
-  const isDashing = player && player._dashPeakSpeed > 0;
-  const vmag = player ? Math.hypot(player.vx, player.vy) : 0;
-  const moveSpeed = player && player.currentMoveSpeed ? player.currentMoveSpeed : 0;
-  if (isDashing) {
-    return Math.max(vmag * MUSHROOM_BUSH_PUSH_DASH_MULT, MUSHROOM_BUSH_PUSH_DASH_MIN_SPEED);
-  }
-  return Math.max(Math.max(vmag, moveSpeed) * MUSHROOM_BUSH_PUSH_RAM_MULT, MUSHROOM_BUSH_PUSH_RAM_MIN_SPEED);
+function mushroomBushZoneAt(map, mb) {
+  if (map.getBaseBiome(mb.x, mb.y) === BIOMES.ARCTIC) return 'arctic';
+  return 'land';
 }
 
-function mushroomBushApplyPlayerHit(mb, push, player) {
-  if (!push) return;
-  let dirX = player ? player.vx : 0;
-  let dirY = player ? player.vy : 0;
-  let vmag = Math.hypot(dirX, dirY);
-  if (vmag < 8) {
-    dirX = -push.dx;
-    dirY = -push.dy;
-    vmag = Math.hypot(dirX, dirY);
+function countMushroomBushesInZone(map, zone) {
+  const list = map.mushroomBushes;
+  if (!list) return 0;
+  let n = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (mushroomBushZoneAt(map, list[i]) === zone) n++;
   }
-  if (vmag < 1e-6) return;
-  const speed = mushroomBushImpulseSpeedFromPlayer(player);
+  return n;
+}
+
+function foodTryPlaceMushroomBush(map, zone) {
+  const ts = map.tileSize;
+  const landLeft = map.landLeft != null ? map.landLeft : MAP_CONFIG.landStart * ts;
+  const landRight = map.landRight != null ? map.landRight : MAP_CONFIG.landEnd * ts;
+  const rng = Math.random;
+  for (let att = 0; att < 70; att++) {
+    const x = landLeft + rng() * (landRight - landLeft);
+    let y;
+    if (zone === 'arctic') {
+      y = rng() * map.arcticHeight;
+      if (map.getBaseBiome(x, y) !== BIOMES.ARCTIC) continue;
+    } else {
+      y = map.arcticHeight + rng() * (map.height - map.arcticHeight);
+      const base = map.getBaseBiome(x, y);
+      const onIsland = map.isOnLakeIsland(x, y);
+      const inRiver = map.isInRiver(x, y);
+      if (base === BIOMES.ARCTIC) continue;
+      if (base !== BIOMES.LAND && !onIsland && !inRiver) continue;
+    }
+    const blockOpts = map.isOnLakeIsland(x, y)
+      ? { allowLakeIsland: true }
+      : map.isInRiver(x, y)
+        ? { allowRiver: true }
+        : null;
+    if (foodPointBlocked(map, x, y, ts * 1.2, blockOpts)) continue;
+    const template = buildStandardBushAt(x, y, rng);
+    const bushScale = mushroomBushCircleScalePx(ts, template);
+    const mb = attachMushroomBushMeta(
+      {
+        x,
+        y,
+        groupId: 'dyn_mb_' + zone + '_' + Math.floor(rng() * 1e9),
+        riverDrift: map.isInRiver(x, y),
+        bush: scaleBushLayout(template, bushScale)
+      },
+      map
+    );
+    if (!map.mushroomBushes) map.mushroomBushes = [];
+    map.mushroomBushes.push(mb);
+    mb._spatialIdx = map.mushroomBushes.length - 1;
+    return true;
+  }
+  return false;
+}
+
+function foodTopUpMushroomBushes(map) {
+  let land = countMushroomBushesInZone(map, 'land');
+  let arctic = countMushroomBushesInZone(map, 'arctic');
+  let guard = 0;
+  while (land < MUSHROOM_BUSH_MAX_LAND && guard++ < 250) {
+    if (foodTryPlaceMushroomBush(map, 'land')) land++;
+  }
+  guard = 0;
+  while (arctic < MUSHROOM_BUSH_MAX_ARCTIC && guard++ < 150) {
+    if (foodTryPlaceMushroomBush(map, 'arctic')) arctic++;
+  }
+}
+
+function foodInitMushroomBushes(map) {
+  map.mushroomBushes = map.mushroomBushes || [];
+  foodTopUpMushroomBushes(map);
+  foodRebuildMushroomBushGrid(map);
+  map._mushroomBushNextRegenMs = performance.now() + MUSHROOM_BUSH_REGEN_INTERVAL_MS;
+}
+
+function foodProcessMushroomBushRegen(map, nowMs) {
+  if (map._mushroomBushNextRegenMs == null) {
+    map._mushroomBushNextRegenMs = nowMs + MUSHROOM_BUSH_REGEN_INTERVAL_MS;
+    return false;
+  }
+  if (nowMs < map._mushroomBushNextRegenMs) return false;
+  map._mushroomBushNextRegenMs = nowMs + MUSHROOM_BUSH_REGEN_INTERVAL_MS;
+  const land = countMushroomBushesInZone(map, 'land');
+  const arctic = countMushroomBushesInZone(map, 'arctic');
+  let placed = false;
+  if (land < MUSHROOM_BUSH_MAX_LAND && foodTryPlaceMushroomBush(map, 'land')) placed = true;
+  if (arctic < MUSHROOM_BUSH_MAX_ARCTIC && foodTryPlaceMushroomBush(map, 'arctic')) placed = true;
+  if (placed) foodRebuildMushroomBushGrid(map);
+  return placed;
+}
+
+function healingStoneSizeTiles(hs) {
+  return hs && hs.isVolcano ? HEALING_STONE_VOLCANO_SIZE_TILES : HEALING_STONE_SIZE_TILES;
+}
+
+function healingStoneKindForZone(zone, isVolcano) {
+  if (isVolcano) return 'healing_stone';
+  if (zone === 'ocean') return 'ocean_healing_stone';
+  if (zone === 'arctic') return 'arctic_healing_stone';
+  return 'healing_stone';
+}
+
+function healingStoneWorldHalfSizePx(ts, hs) {
+  return (healingStoneSizeTiles(hs) * ts) / 2;
+}
+
+function healingStoneCollisionCircle(hs, ts) {
+  const half = healingStoneWorldHalfSizePx(ts, hs);
+  const r = half * HEALING_STONE_COLLISION_RADIUS_MULT;
+  return { x: hs.x, y: hs.y, r };
+}
+
+function healingStoneNearSpawner(map, x, y, r) {
+  const lists = [map.berrySpawners, map.planktonSpawners];
+  for (let li = 0; li < lists.length; li++) {
+    const list = lists[li];
+    if (!list) continue;
+    for (let si = 0; si < list.length; si++) {
+      const sp = list[si];
+      const cov = resourceSpawnerCoverageRadiusPx(sp) + r;
+      if (Math.hypot(x - sp.cx, y - sp.cy) < cov) return true;
+    }
+  }
+  return false;
+}
+
+function foodPointInHealingStone(map, x, y, r) {
+  const list = map.healingStones;
+  if (!list || !list.length) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  for (let i = 0; i < list.length; i++) {
+    const body = healingStoneCollisionCircle(list[i], ts);
+    if (Math.hypot(x - body.x, y - body.y) < body.r + r) return true;
+  }
+  return false;
+}
+
+function healingStonePointBlocked(map, x, y, r, zone, opts) {
+  if (x - r < 0 || x + r > map.width || y - r < 0 || y + r > map.height) return true;
+  if (map.isInWaterSpot(x, y)) return true;
+  if (healingStoneNearSpawner(map, x, y, r)) return true;
+  if (foodPointInHealingStone(map, x, y, r)) return true;
+  if (foodPointInMushroomBush(map, x, y, r)) return true;
+  if (opts && opts.volcano) {
+    if (!map.isInVolcanoTile1(x, y)) return true;
+    if (map.isInVolcanoCircle(x, y)) return true;
+    const lakes = map.lavaLakes || [];
+    for (let li = 0; li < lakes.length; li++) {
+      if (foodPointInLavaLake(lakes[li], x, y, r + map.tileSize * 0.12)) return true;
+    }
+    const near = map._getHillsNearPoint(x, y, r + 20);
+    for (let i = 0; i < near.length; i++) {
+      const hill = near[i];
+      if (Math.hypot(x - hill.x, y - hill.y) < hill.radius + r) return true;
+    }
+    return false;
+  }
+  if (zone === 'ocean') return foodPointBlockedOcean(map, x, y, r);
+  return foodPointBlocked(map, x, y, r, null);
+}
+
+function healingStoneZoneAt(map, hs) {
+  if (hs.isVolcano) return 'volcano';
+  if (map.getBaseBiome(hs.x, hs.y) === BIOMES.OCEAN) return 'ocean';
+  if (map.getBaseBiome(hs.x, hs.y) === BIOMES.ARCTIC) return 'arctic';
+  return 'land';
+}
+
+function countHealingStonesInZone(map, zone) {
+  const list = map.healingStones;
+  if (!list) return 0;
+  let n = 0;
+  for (let i = 0; i < list.length; i++) {
+    if (healingStoneZoneAt(map, list[i]) === zone) n++;
+  }
+  return n;
+}
+
+function moveHealingStoneBy(hs, dx, dy, map) {
+  hs.x += dx;
+  hs.y += dy;
+  if (map && hs._spatialIdx != null) {
+    foodHealingStoneNoteMoved(map, hs._spatialIdx, hs);
+  }
+}
+
+function foodTryPlaceHealingStone(map, zone) {
+  const ts = map.tileSize;
+  const landLeft = map.landLeft != null ? map.landLeft : MAP_CONFIG.landStart * ts;
+  const landRight = map.landRight != null ? map.landRight : MAP_CONFIG.landEnd * ts;
+  const rng = Math.random;
+  const r = healingStoneWorldHalfSizePx(ts, null);
+  for (let att = 0; att < 80; att++) {
+    let x;
+    let y;
+    if (zone === 'ocean') {
+      const bounds = {
+        left: 0,
+        right: map.width,
+        top: map.arcticHeight,
+        bottom: map.height
+      };
+      const pt = foodPickOceanPointInRect(map, rng, bounds, FOOD_OCEAN_SCATTER_MIN_DEPTH, FOOD_OCEAN_PLACEMENT_DEPTH_BIAS);
+      if (!pt) continue;
+      x = pt.x;
+      y = pt.y;
+    } else if (zone === 'arctic') {
+      x = landLeft + rng() * (landRight - landLeft);
+      y = rng() * map.arcticHeight;
+      if (map.getBaseBiome(x, y) !== BIOMES.ARCTIC) continue;
+    } else {
+      x = landLeft + rng() * (landRight - landLeft);
+      y = map.arcticHeight + rng() * (map.height - map.arcticHeight);
+      const base = map.getBaseBiome(x, y);
+      const onIsland = map.isOnLakeIsland(x, y);
+      const inRiver = map.isInRiver(x, y);
+      if (base === BIOMES.ARCTIC) continue;
+      if (base !== BIOMES.LAND && !onIsland && !inRiver) continue;
+    }
+    if (healingStonePointBlocked(map, x, y, r, zone, null)) continue;
+    const hs = {
+      x,
+      y,
+      zone,
+      vx: 0,
+      vy: 0,
+      groupId: 'hs_' + zone + '_' + Math.floor(rng() * 1e9)
+    };
+    if (!map.healingStones) map.healingStones = [];
+    map.healingStones.push(hs);
+    hs._spatialIdx = map.healingStones.length - 1;
+    return true;
+  }
+  return false;
+}
+
+function foodTryPlaceVolcanoHealingStone(map) {
+  if (countHealingStonesInZone(map, 'volcano') > 0) return false;
+  const ts = map.tileSize;
+  const rng = Math.random;
+  const hsRef = { isVolcano: true };
+  const r = healingStoneWorldHalfSizePx(ts, hsRef);
+  const cx = map.volcanoCenterX;
+  const cy = map.volcanoCenterY;
+  const maxDist = map.volcanoRadiusPx * 0.72;
+  for (let att = 0; att < 120; att++) {
+    const ang = rng() * Math.PI * 2;
+    const dist = rng() * maxDist;
+    const x = cx + Math.cos(ang) * dist;
+    const y = cy + Math.sin(ang) * dist;
+    if (healingStonePointBlocked(map, x, y, r, 'volcano', { volcano: true })) continue;
+    const hs = {
+      x,
+      y,
+      zone: 'volcano',
+      isVolcano: true,
+      vx: 0,
+      vy: 0,
+      groupId: 'hs_volcano'
+    };
+    if (!map.healingStones) map.healingStones = [];
+    map.healingStones.push(hs);
+    hs._spatialIdx = map.healingStones.length - 1;
+    return true;
+  }
+  return false;
+}
+
+function foodTopUpHealingStones(map) {
+  let land = countHealingStonesInZone(map, 'land');
+  let arctic = countHealingStonesInZone(map, 'arctic');
+  let ocean = countHealingStonesInZone(map, 'ocean');
+  let guard = 0;
+  while (land < HEALING_STONE_MAX_LAND && guard++ < 300) {
+    if (foodTryPlaceHealingStone(map, 'land')) land++;
+  }
+  guard = 0;
+  while (arctic < HEALING_STONE_MAX_ARCTIC && guard++ < 200) {
+    if (foodTryPlaceHealingStone(map, 'arctic')) arctic++;
+  }
+  guard = 0;
+  while (ocean < HEALING_STONE_MAX_OCEAN && guard++ < 250) {
+    if (foodTryPlaceHealingStone(map, 'ocean')) ocean++;
+  }
+  foodTryPlaceVolcanoHealingStone(map);
+}
+
+function foodRebuildHealingStoneGrid(map) {
+  const list = map.healingStones;
+  if (!list || !list.length) {
+    map._healingStoneSpatial = null;
+    map._healingStoneCellKeys = null;
+    return;
+  }
+  map._healingStoneSpatial = MapPerf.buildPointSpatialIndex(
+    list,
+    MapPerf.MUSHROOM_BUSH_CELL_PX,
+    (hs) => hs.x,
+    (hs) => hs.y,
+    map.width,
+    map.height
+  );
+  const cell = MapPerf.MUSHROOM_BUSH_CELL_PX;
+  const cols = map._healingStoneSpatial.cols;
+  const rows = map._healingStoneSpatial.rows;
+  const keys = new Array(list.length);
+  for (let i = 0; i < list.length; i++) {
+    const hs = list[i];
+    hs._spatialIdx = i;
+    const ix = Math.min(cols - 1, Math.max(0, Math.floor(hs.x / cell)));
+    const iy = Math.min(rows - 1, Math.max(0, Math.floor(hs.y / cell)));
+    keys[i] = ix + ',' + iy;
+  }
+  map._healingStoneCellKeys = keys;
+}
+
+function foodHealingStoneNoteMoved(map, idx, hs) {
+  if (!map._healingStoneSpatial || !map._healingStoneCellKeys) return;
+  MapPerf.updatePointSpatialIndex(
+    map._healingStoneSpatial,
+    idx,
+    hs.x,
+    hs.y,
+    map._healingStoneCellKeys
+  );
+}
+
+const _healingStoneQueryOut = [];
+let _healingStoneQueryStamp = [];
+let _healingStoneQueryGen = 1;
+
+function foodQueryHealingStoneIndices(map, left, top, right, bottom) {
+  const list = map.healingStones;
+  const index = map._healingStoneSpatial;
+  if (!list || !list.length) return _healingStoneQueryOut;
+  if (!index) {
+    _healingStoneQueryOut.length = list.length;
+    for (let i = 0; i < list.length; i++) _healingStoneQueryOut[i] = i;
+    return _healingStoneQueryOut;
+  }
+  if (_healingStoneQueryStamp.length < list.length) _healingStoneQueryStamp.length = list.length;
+  const gen = ++_healingStoneQueryGen;
+  if (_healingStoneQueryGen > 1e9) {
+    _healingStoneQueryGen = 1;
+    _healingStoneQueryStamp.fill(0);
+  }
+  const n = MapPerf.queryPointSpatialIndex(
+    index,
+    left,
+    top,
+    right,
+    bottom,
+    _healingStoneQueryOut,
+    _healingStoneQueryStamp,
+    gen
+  );
+  _healingStoneQueryOut.length = n;
+  return _healingStoneQueryOut;
+}
+
+function foodInitHealingStones(map) {
+  map.healingStones = map.healingStones || [];
+  foodTopUpHealingStones(map);
+  foodRebuildHealingStoneGrid(map);
+  map._healingStoneNextRegenMs = performance.now() + HEALING_STONE_REGEN_INTERVAL_MS;
+}
+
+function foodProcessHealingStoneRegen(map, nowMs) {
+  if (map._healingStoneNextRegenMs == null) {
+    map._healingStoneNextRegenMs = nowMs + HEALING_STONE_REGEN_INTERVAL_MS;
+    return false;
+  }
+  if (nowMs < map._healingStoneNextRegenMs) return false;
+  map._healingStoneNextRegenMs = nowMs + HEALING_STONE_REGEN_INTERVAL_MS;
+  let placed = false;
+  if (countHealingStonesInZone(map, 'land') < HEALING_STONE_MAX_LAND && foodTryPlaceHealingStone(map, 'land')) {
+    placed = true;
+  }
+  if (countHealingStonesInZone(map, 'arctic') < HEALING_STONE_MAX_ARCTIC && foodTryPlaceHealingStone(map, 'arctic')) {
+    placed = true;
+  }
+  if (countHealingStonesInZone(map, 'ocean') < HEALING_STONE_MAX_OCEAN && foodTryPlaceHealingStone(map, 'ocean')) {
+    placed = true;
+  }
+  if (countHealingStonesInZone(map, 'volcano') < 1 && foodTryPlaceVolcanoHealingStone(map)) {
+    placed = true;
+  }
+  if (placed) foodRebuildHealingStoneGrid(map);
+  return placed;
+}
+
+function healingStonePushFromCircle(cwx, cwy, contourRadiusWorld, eps, hs, ts, prevX, prevY) {
+  const body = healingStoneCollisionCircle(hs, ts);
+  const minSep = body.r + contourRadiusWorld + eps;
+  const reach = minSep + 8;
+  const endDist = Math.hypot(cwx - body.x, cwy - body.y);
+  if (endDist > reach) {
+    if (prevX == null || prevY == null) return { totalDx: 0, totalDy: 0, hit: false };
+    const closest = foodSegmentPointClosest(body.x, body.y, prevX, prevY, cwx, cwy);
+    const segDist = Math.hypot(closest.x - body.x, closest.y - body.y);
+    if (segDist > reach) return { totalDx: 0, totalDy: 0, hit: false };
+    const push = circleCircleSeparationPush(closest.x, closest.y, contourRadiusWorld, eps, body);
+    if (!push) return { totalDx: 0, totalDy: 0, hit: false };
+    return { totalDx: push.dx, totalDy: push.dy, hit: true };
+  }
+  const push = circleCircleSeparationPush(cwx, cwy, contourRadiusWorld, eps, body);
+  if (!push) return { totalDx: 0, totalDy: 0, hit: false };
+  return { totalDx: push.dx, totalDy: push.dy, hit: true };
+}
+
+function healingStoneFrictionParams(hs) {
+  const weight = hs && hs.isVolcano ? HEALING_STONE_VOLCANO_WEIGHT_MULT : 1;
+  return {
+    coupling: HEALING_STONE_DRAG_COUPLING / weight,
+    slow: Math.min(0.72, HEALING_STONE_PLAYER_SLOW * weight),
+    maxSlide: HEALING_STONE_MAX_SLIDE_SPEED / weight
+  };
+}
+
+/**
+ * Yield like food (radially away from the player), but if the player has tunneled
+ * past the stone center, keep shoving in the player's movement direction.
+ */
+function healingStoneSlideDirection(hs, px, py, push, frameDx, frameDy) {
+  const radial = foodSlideDirectionFromContact(hs, px, py, push);
+  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
+  if (radial && frameMag > 0.5) {
+    const agree = radial.nx * frameDx + radial.ny * frameDy;
+    if (agree > 0) return radial;
+    return { nx: frameDx / frameMag, ny: frameDy / frameMag };
+  }
+  if (radial) return radial;
+  if (push) {
+    const pm = Math.hypot(push.dx, push.dy);
+    if (pm > 1e-6) return { nx: -push.dx / pm, ny: -push.dy / pm };
+  }
+  return null;
+}
+
+/** Same slide/yield model as foodApplyFrictionPhysics; heavier via lower coupling & max slide. */
+function healingStoneApplyFrictionPhysics(hs, player, px, py, push, iceSliding, dt, frameDx, frameDy, map) {
+  const step = dt > 0 ? dt : 1 / 60;
+  const contact = foodContactStrength(player, iceSliding, push);
+  if (contact < 1e-6) return { slowRate: 0, moved: false };
+
+  const slideDir = healingStoneSlideDirection(hs, px, py, push, frameDx, frameDy);
+  if (!slideDir) return { slowRate: 0, moved: false };
+
+  const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
+  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
+  const pen = push ? Math.hypot(push.dx, push.dy) : 0;
+  const staticOverlap = pen >= FOOD_STATIC_OVERLAP_PEN_PX && frameMag < 1.5 && pspeed < 12;
+  if (pspeed < 1e-6 && frameMag < 0.5 && !staticOverlap) return { slowRate: 0, moved: false };
+
+  const phys = healingStoneFrictionParams(hs);
+  const coupling = phys.coupling * contact;
+  let drive = pspeed * coupling * step;
+  if (frameMag > 0.5) {
+    const frameRadial = Math.max(0, frameDx * slideDir.nx + frameDy * slideDir.ny);
+    drive = Math.max(drive, frameRadial * coupling);
+  }
+  if (staticOverlap) {
+    drive = Math.max(drive, pen * 0.85 * HEALING_STONE_MASS_MULT);
+  }
+  let moveDx = slideDir.nx * drive;
+  let moveDy = slideDir.ny * drive;
+  let giveVx = moveDx / step;
+  let giveVy = moveDy / step;
+  const gmag = Math.hypot(giveVx, giveVy);
+  if (gmag > phys.maxSlide) {
+    const s = phys.maxSlide / gmag;
+    giveVx *= s;
+    giveVy *= s;
+    moveDx *= s;
+    moveDy *= s;
+  }
+
+  if (hs.vx == null) hs.vx = 0;
+  if (hs.vy == null) hs.vy = 0;
+  hs.vx = giveVx;
+  hs.vy = giveVy;
+  moveHealingStoneBy(hs, moveDx, moveDy, map);
+  hs._healingStoneDraggedThisFrame = true;
+
+  const slowRate = staticOverlap
+    ? phys.slow * Math.min(1, contact)
+    : phys.slow * contact;
+  return { slowRate, moved: true };
+}
+
+/** Move a healing stone out of the player when it spawned/upgraded under them. */
+function healingStoneYieldFromPlayerOverlap(map, hs, px, py, contourRadiusWorld, eps) {
+  if (!hs) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  const body = healingStoneCollisionCircle(hs, ts);
+  const minSep = body.r + contourRadiusWorld + eps;
+  let dx = body.x - px;
+  let dy = body.y - py;
+  let dist = Math.hypot(dx, dy);
+  if (dist >= minSep - 1e-9) return false;
+  if (dist < 1e-6) {
+    const ang = Math.random() * Math.PI * 2;
+    dx = Math.cos(ang);
+    dy = Math.sin(ang);
+    dist = 1;
+  }
+  const need = minSep - dist + 0.5;
+  const phys = healingStoneFrictionParams(hs);
+  moveHealingStoneBy(hs, (dx / dist) * need, (dy / dist) * need, map);
+  const launch = Math.min(phys.maxSlide, need * 18 * HEALING_STONE_MASS_MULT);
+  hs.vx = (dx / dist) * launch;
+  hs.vy = (dy / dist) * launch;
+  hs._healingStoneDraggedThisFrame = true;
+  return true;
+}
+
+function foodUpdateHealingStoneSlide(map, dt) {
+  const list = map.healingStones;
+  if (!list || !list.length || dt <= 0) return false;
+  const drag = Math.exp(-HEALING_STONE_SLIDE_DRAG * dt);
+  let moved = false;
+  for (let i = 0; i < list.length; i++) {
+    const hs = list[i];
+    if (hs._healingStoneDraggedThisFrame) {
+      hs._healingStoneDraggedThisFrame = false;
+      continue;
+    }
+    let vx = hs.vx || 0;
+    let vy = hs.vy || 0;
+    if (Math.abs(vx) < 0.25 && Math.abs(vy) < 0.25) {
+      hs.vx = 0;
+      hs.vy = 0;
+      continue;
+    }
+    const smag = Math.hypot(vx, vy);
+    if (smag > HEALING_STONE_MAX_SLIDE_SPEED) {
+      const s = HEALING_STONE_MAX_SLIDE_SPEED / smag;
+      vx *= s;
+      vy *= s;
+    }
+    moveHealingStoneBy(hs, vx * dt, vy * dt, map);
+    hs.vx = vx * drag;
+    hs.vy = vy * drag;
+    moved = true;
+  }
+  return moved;
+}
+
+function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
+  const list = map.healingStones;
+  if (!list || !list.length || !obstacles || !obstacles.length) return false;
+  const ts = map.tileSize;
+  const hvb = foodExpandHillViewBounds(viewBounds);
+  let moved = false;
+  if (hvb && map._healingStoneSpatial) {
+    const nearIdx = foodQueryHealingStoneIndices(map, hvb.left, hvb.top, hvb.right, hvb.bottom);
+    for (let ni = 0; ni < nearIdx.length; ni++) {
+      const hs = list[nearIdx[ni]];
+      const body = healingStoneCollisionCircle(hs, ts);
+      const resolved = foodResolveCircleWithObstacles(body.x, body.y, body.r, obstacles);
+      if (resolved.x !== hs.x || resolved.y !== hs.y) {
+        moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
+        moved = true;
+      }
+    }
+    return moved;
+  }
+  for (let i = 0; i < list.length; i++) {
+    const hs = list[i];
+    const body = healingStoneCollisionCircle(hs, ts);
+    const resolved = foodResolveCircleWithObstacles(body.x, body.y, body.r, obstacles);
+    if (resolved.x !== hs.x || resolved.y !== hs.y) {
+      moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
+      moved = true;
+    }
+  }
+  return moved;
+}
+
+function healingStoneXpBaseForTier(tier) {
+  const t = Math.max(1, Math.min(16, tier));
+  if (t >= 15) return 200;
+  if (t <= 3) {
+    const u = (t - 1) / 2;
+    return 3 + u * 7;
+  }
+  if (t <= 6) {
+    const u = (t - 4) / 2;
+    return 12 + u * 13;
+  }
+  if (t <= 11) {
+    const u = (t - 7) / 4;
+    return 25 + u * 50;
+  }
+  const u = (t - 12) / 2;
+  return 75 + u * 75;
+}
+
+function healingStoneRollIntervalXp(tier) {
+  const t = Math.max(1, Math.min(16, tier));
+  const base = healingStoneXpBaseForTier(t);
+  const spread = t >= 15 ? 8 : Math.max(0.35, base * 0.06);
+  const jitter = (Math.random() * 2 - 1) * spread;
+  return Math.max(0.1, base + jitter);
+}
+
+function healingStoneResetContactProgress(player) {
+  if (!player) return;
+  player._healingStoneXpIntervalEndMs = null;
+  player._healingStoneXpIntervalAmount = null;
+  player._healingStoneXpActive = false;
+  player._healingStoneWaterRefillActive = false;
+}
+
+function foodProcessHealingStoneContact(map, player, nowMs, dt) {
+  if (!player || player._died) return;
+  const step = dt != null && dt > 0 ? dt : 1 / 60;
+  const contact = healingStonePlayerContactState(map, player);
+  player._healingStoneHealMult = contact.touching ? contact.healMult : 1;
+  if (typeof updateHealingStoneAuraAlpha === 'function') {
+    updateHealingStoneAuraAlpha(player, contact.touching, dt);
+  }
+  if (!contact.touching) {
+    healingStoneResetContactProgress(player);
+    return;
+  }
+
+  player._healingStoneXpActive = true;
+
+  const intervalMs = contact.isVolcano
+    ? HEALING_STONE_VOLCANO_XP_INTERVAL_MS
+    : HEALING_STONE_XP_INTERVAL_MS;
+  const intervalSec = intervalMs / 1000;
+  if (
+    player._healingStoneXpIntervalEndMs == null ||
+    nowMs >= player._healingStoneXpIntervalEndMs ||
+    player._healingStoneXpIntervalAmount == null
+  ) {
+    player._healingStoneXpIntervalAmount = healingStoneRollIntervalXp(foodPlayerFeatureTier(player));
+    player._healingStoneXpIntervalEndMs = nowMs + intervalMs;
+  }
+
+  const xpDelta = (player._healingStoneXpIntervalAmount / intervalSec) * step;
+  if (xpDelta > 0) {
+    if (typeof grantPlayerXpContinuous === 'function') {
+      grantPlayerXpContinuous(player, xpDelta);
+    } else {
+      player.xp += xpDelta;
+      if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
+    }
+  }
+}
+
+function healingStonePlayerContactState(map, player) {
+  const list = map.healingStones;
+  if (!list || !list.length || !player) {
+    return { touching: false, healMult: 1, isVolcano: false };
+  }
+  const ts = map.tileSize || TILE_SIZE;
+  const px = player.x;
+  const py = player.y;
+  const contourR = foodPlayerContourRadiusWorld(player, ts);
+  const reach = HEALING_STONE_CONTACT_REACH_PX;
+  const margin = contourR + HEALING_STONE_VOLCANO_SIZE_TILES * ts + reach;
+  const nearIdx = foodQueryHealingStoneIndices(
+    map,
+    px - margin,
+    py - margin,
+    px + margin,
+    py + margin
+  );
+  let bestMult = 1;
+  let touching = false;
+  let isVolcano = false;
+  for (let ni = 0; ni < nearIdx.length; ni++) {
+    const hs = list[nearIdx[ni]];
+    const body = healingStoneCollisionCircle(hs, ts);
+    const dist = Math.hypot(px - body.x, py - body.y);
+    const minSep = body.r + contourR + FOOD_PLAYER_COLLISION_EPS;
+    if (dist > minSep + reach) continue;
+    touching = true;
+    const mult = hs.isVolcano ? HEALING_STONE_VOLCANO_HEAL_MULT : HEALING_STONE_HEAL_MULT;
+    if (mult > bestMult) {
+      bestMult = mult;
+      isVolcano = !!hs.isVolcano;
+    }
+  }
+  return { touching, healMult: bestMult, isVolcano };
+}
+
+function drawHealingStoneIcon(ctx, sx, sy, ts, camScale, img, hs) {
+  const half = healingStoneWorldHalfSizePx(ts, hs);
+  const w = half * 2 * camScale;
+  const h = w;
+  if (img && img.width > 0) {
+    ctx.drawImage(img, sx - w / 2, sy - h / 2, w, h);
+  } else {
+    ctx.fillStyle = '#9a8cff';
+    ctx.beginPath();
+    ctx.arc(sx, sy, w / 2, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
+function mushroomBushSlideDirection(mb, px, py, push) {
+  const toBx = mb.x - px;
+  const toBy = mb.y - py;
+  const toBmag = Math.hypot(toBx, toBy);
+  if (toBmag > 1e-6) return { nx: toBx / toBmag, ny: toBy / toBmag };
+  if (push) {
+    const pm = Math.hypot(push.dx, push.dy);
+    if (pm > 1e-6) return { nx: -push.dx / pm, ny: -push.dy / pm };
+  }
+  return null;
+}
+
+function mushroomBushPushFromCircle(cwx, cwy, contourRadiusWorld, eps, mb, ts, prevX, prevY) {
+  const body = mushroomBushCollisionCircle(mb, ts);
+  const minSep = body.r + contourRadiusWorld + eps;
+  const reach = minSep + 8;
+  const endDist = Math.hypot(cwx - body.x, cwy - body.y);
+  if (endDist > reach) {
+    if (prevX == null || prevY == null) return { totalDx: 0, totalDy: 0, hit: false };
+    const closest = foodSegmentPointClosest(body.x, body.y, prevX, prevY, cwx, cwy);
+    const segDist = Math.hypot(closest.x - body.x, closest.y - body.y);
+    if (segDist > reach) return { totalDx: 0, totalDy: 0, hit: false };
+    const push = circleCircleSeparationPush(closest.x, closest.y, contourRadiusWorld, eps, body);
+    if (!push) return { totalDx: 0, totalDy: 0, hit: false };
+    return { totalDx: push.dx, totalDy: push.dy, hit: true };
+  }
+  const push = circleCircleSeparationPush(cwx, cwy, contourRadiusWorld, eps, body);
+  if (!push) return { totalDx: 0, totalDy: 0, hit: false };
+  return { totalDx: push.dx, totalDy: push.dy, hit: true };
+}
+
+function mushroomBushHeavyPhysicsParams(player) {
+  if (player && player._dashPeakSpeed > 0) {
+    return {
+      coupling: MUSHROOM_BUSH_DASH_COUPLING,
+      slow: MUSHROOM_BUSH_DASH_PLAYER_SLOW,
+      maxSlide: FOOD_MAX_SLIDE_SPEED,
+      penYield: MUSHROOM_BUSH_DASH_PEN_YIELD
+    };
+  }
+  return {
+    coupling: MUSHROOM_BUSH_DRAG_COUPLING,
+    slow: MUSHROOM_BUSH_PLAYER_SLOW,
+    maxSlide: MUSHROOM_BUSH_MAX_SLIDE_SPEED,
+    penYield: 0.65
+  };
+}
+
+function mushroomBushApplyHeavyPhysics(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, map) {
+  const step = dt > 0 ? dt : 1 / 60;
+  const contact = foodContactStrength(player, iceSliding, push);
+  if (contact < 1e-6) return { slowRate: 0, moved: false };
+
+  const slideDir = mushroomBushSlideDirection(mb, px, py, push);
+  if (!slideDir) return { slowRate: 0, moved: false };
+
+  const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
+  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
+  if (pspeed < 1e-6 && frameMag < 0.5) return { slowRate: 0, moved: false };
+
+  const phys = mushroomBushHeavyPhysicsParams(player);
+  const coupling = phys.coupling * contact;
+  let drive = pspeed * coupling * step;
+  if (frameMag > 0.5) {
+    const frameRadial = Math.max(0, frameDx * slideDir.nx + frameDy * slideDir.ny);
+    drive = Math.max(drive, frameRadial * coupling);
+  }
+  if (push) {
+    const pen = Math.hypot(push.dx, push.dy);
+    if (pen > 0.5) drive = Math.max(drive, pen * coupling * phys.penYield);
+  }
+  let moveDx = slideDir.nx * drive;
+  let moveDy = slideDir.ny * drive;
+  let giveVx = moveDx / step;
+  let giveVy = moveDy / step;
+  const gmag = Math.hypot(giveVx, giveVy);
+  if (gmag > phys.maxSlide) {
+    const s = phys.maxSlide / gmag;
+    giveVx *= s;
+    giveVy *= s;
+    moveDx *= s;
+    moveDy *= s;
+  }
+
   if (mb.vx == null) mb.vx = 0;
   if (mb.vy == null) mb.vy = 0;
-  mb.vx += (dirX / vmag) * speed;
-  mb.vy += (dirY / vmag) * speed;
-  const smag = Math.hypot(mb.vx, mb.vy);
-  if (smag > MUSHROOM_BUSH_MAX_SLIDE_SPEED) {
-    const s = MUSHROOM_BUSH_MAX_SLIDE_SPEED / smag;
+  mb.vx = giveVx;
+  mb.vy = giveVy;
+
+  const oldX = mb.x;
+  const oldY = mb.y;
+  moveMushroomBushBy(mb, moveDx, moveDy, map);
+  mb._mushroomBushDraggedThisFrame = true;
+
+  return { slowRate: phys.slow * contact, moved: true, oldX, oldY };
+}
+
+function mushroomBushApplyEdibleBounce(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, isDashing, map) {
+  const step = dt > 0 ? dt : 1 / 60;
+  const contact = foodContactStrength(player, iceSliding, push);
+  if (contact < 1e-6) return { moved: false };
+
+  const slideDir = mushroomBushSlideDirection(mb, px, py, push);
+  if (!slideDir) return { moved: false };
+
+  const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
+  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
+  if (pspeed < 1e-6 && frameMag < 0.5) return { moved: false };
+
+  const bounceFactor = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM;
+  const bushPenYield = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM;
+  const maxSlide = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_RAM;
+
+  if (mb.vx == null) mb.vx = 0;
+  if (mb.vy == null) mb.vy = 0;
+
+  const nx = slideDir.nx;
+  const ny = slideDir.ny;
+  const bushOutward = mb.vx * nx + mb.vy * ny;
+  if (bushOutward < 0) {
+    mb.vx -= nx * bushOutward;
+    mb.vy -= ny * bushOutward;
+  }
+
+  let approach = Math.max(0, pspeed * contact);
+  if (frameMag > 0.5) {
+    const frameClose = Math.max(0, frameDx * nx + frameDy * ny);
+    approach = Math.max(approach, frameClose / step);
+  }
+  const pen = push ? Math.hypot(push.dx, push.dy) : 0;
+  if (pen > 0.5) approach = Math.max(approach, pen / step * bushPenYield, pen * bushPenYield);
+
+  const outwardAfter = mb.vx * nx + mb.vy * ny;
+  if (approach <= outwardAfter * 0.72 && pen < 1.2) return { moved: false };
+
+  const impulse = Math.max(0, approach - outwardAfter * 0.35) * bounceFactor;
+  if (impulse < FOOD_F_MIN_DRIVE * 0.08) return { moved: false };
+
+  mb.vx += nx * impulse;
+  mb.vy += ny * impulse;
+  let smag = Math.hypot(mb.vx, mb.vy);
+  if (smag > maxSlide) {
+    const s = maxSlide / smag;
     mb.vx *= s;
     mb.vy *= s;
   }
+
+  moveMushroomBushBy(mb, mb.vx * step, mb.vy * step, map);
+  mb._mushroomBushBouncedThisFrame = true;
+  mb._mushroomBushEdibleCoast = true;
+  mb._mushroomBushEdibleCoastMax = maxSlide;
+
+  return { moved: true };
+}
+
+function foodPlayerFeatureTier(player) {
+  if (typeof getPlayerFeatureTier === 'function') return getPlayerFeatureTier(player);
+  if (player && typeof player.getTier === 'function') return player.getTier();
+  if (player && player.animal && typeof getAnimalConfigTier === 'function') {
+    return getAnimalConfigTier(player.animal);
+  }
+  return player ? getTier(player.xp || 0) : 1;
 }
 
 function foodGetCollisionCircle(map, f, ts) {
@@ -1213,7 +2169,27 @@ function foodContactStrength(player, iceSliding, push) {
     }
   }
   const directness = Math.pow(foodHitDirectness(vx, vy, speed, push), FOOD_IMPACT_DIRECTNESS_POWER);
-  return FOOD_GRAZE_CONTACT_MIN + (1 - FOOD_GRAZE_CONTACT_MIN) * directness;
+  let contact = FOOD_GRAZE_CONTACT_MIN + (1 - FOOD_GRAZE_CONTACT_MIN) * directness;
+  if (push) {
+    const pen = Math.hypot(push.dx, push.dy);
+    if (pen > 0.5) {
+      contact = Math.max(contact, Math.min(1, pen / (TILE_SIZE * 0.14)));
+    }
+  }
+  return contact;
+}
+
+/** Direction food yields: radially away from the player (not along player velocity). */
+function foodSlideDirectionFromContact(f, px, py, push) {
+  const toFx = f.x - px;
+  const toFy = f.y - py;
+  const toFmag = Math.hypot(toFx, toFy);
+  if (toFmag > 1e-6) return { nx: toFx / toFmag, ny: toFy / toFmag };
+  if (push) {
+    const pm = Math.hypot(push.dx, push.dy);
+    if (pm > 1e-6) return { nx: -push.dx / pm, ny: -push.dy / pm };
+  }
+  return null;
 }
 
 function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frameDx, frameDy) {
@@ -1221,20 +2197,27 @@ function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frame
   const contact = foodContactStrength(player, iceSliding, push);
   if (contact < 1e-6) return { slowRate: 0, moved: false };
 
+  const slideDir = foodSlideDirectionFromContact(f, px, py, push);
+  if (!slideDir) return { slowRate: 0, moved: false };
+
   const { vx: pvx, vy: pvy, speed: pspeed } = foodPlayerVelocity(player, iceSliding);
   const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
-  if (pspeed < 1e-6 && frameMag < 0.5) return { slowRate: 0, moved: false };
+  const pen = push ? Math.hypot(push.dx, push.dy) : 0;
+  const staticOverlap = pen >= FOOD_STATIC_OVERLAP_PEN_PX && frameMag < 1.5 && pspeed < 12;
+  if (pspeed < 1e-6 && frameMag < 0.5 && !staticOverlap) return { slowRate: 0, moved: false };
 
   const coupling = FOOD_DRAG_COUPLING_RAM * contact;
-  let moveDx;
-  let moveDy;
+  let drive = pspeed * coupling * step;
   if (frameMag > 0.5) {
-    moveDx = frameDx * coupling;
-    moveDy = frameDy * coupling;
-  } else {
-    moveDx = pvx * coupling * step;
-    moveDy = pvy * coupling * step;
+    const frameRadial = Math.max(0, frameDx * slideDir.nx + frameDy * slideDir.ny);
+    drive = Math.max(drive, frameRadial * coupling);
   }
+  /** Stationary / spawn overlap: shove food out as if the player walked into it. */
+  if (staticOverlap) {
+    drive = Math.max(drive, pen * 0.85);
+  }
+  let moveDx = slideDir.nx * drive;
+  let moveDy = slideDir.ny * drive;
   let giveVx = moveDx / step;
   let giveVy = moveDy / step;
   const gmag = Math.hypot(giveVx, giveVy);
@@ -1256,9 +2239,77 @@ function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frame
   f.y += moveDy;
   f._foodDraggedThisFrame = true;
 
-  const slowRate = FOOD_PLAYER_SLOW_RAM * contact;
+  const slowRate = staticOverlap ? FOOD_PLAYER_SLOW_RAM * Math.min(1, contact) : FOOD_PLAYER_SLOW_RAM * contact;
 
-  return { slowRate, moved: true, oldX, oldY };
+  return { slowRate, moved: true, oldX, oldY, staticOverlap };
+}
+
+/** Move non-edible food out of the player when it spawned/upgraded under them. */
+function foodYieldFromPlayerOverlap(map, f, idx, px, py, contourRadiusWorld, eps) {
+  if (!f || !f.active) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  const body = foodGetCollisionCircle(map, f, ts);
+  const minSep = body.r + contourRadiusWorld + eps;
+  let dx = body.x - px;
+  let dy = body.y - py;
+  let dist = Math.hypot(dx, dy);
+  if (dist >= minSep - 1e-9) return false;
+  if (dist < 1e-6) {
+    const ang = Math.random() * Math.PI * 2;
+    dx = Math.cos(ang);
+    dy = Math.sin(ang);
+    dist = 1;
+  }
+  const need = minSep - dist + 0.5;
+  const oldX = f.x;
+  const oldY = f.y;
+  f.x += (dx / dist) * need;
+  f.y += (dy / dist) * need;
+  f.vx = (dx / dist) * Math.min(FOOD_MAX_SLIDE_SPEED, need * 18);
+  f.vy = (dy / dist) * Math.min(FOOD_MAX_SLIDE_SPEED, need * 18);
+  f._foodDraggedThisFrame = true;
+  foodGridUpdateItemPosition(map, idx, oldX, oldY);
+  return true;
+}
+
+/** After upgrade: push non-edible overlapping food / stones off the player without moving them. */
+function foodResolveUpgradeNonEdibleOverlaps(map, player) {
+  if (!map || !player) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+  const eps = FOOD_PLAYER_COLLISION_EPS;
+  const margin = contourRadiusWorld + eps + TILE_SIZE * 2.5;
+  const px = player.x;
+  const py = player.y;
+  const items = map.foodItems;
+  if (items && items.length) {
+    const playerTier = foodPlayerFeatureTier(player);
+    foodGridEnsure(map);
+    const indices = foodQueryIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (indices) {
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i];
+        const f = items[idx];
+        if (!f || !f.active || !f.landed) continue;
+        if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+        foodYieldFromPlayerOverlap(map, f, idx, px, py, contourRadiusWorld, eps);
+      }
+    }
+  }
+  const stones = map.healingStones;
+  if (stones && stones.length) {
+    const stoneIdx = foodQueryHealingStoneIndices(
+      map,
+      px - margin,
+      py - margin,
+      px + margin,
+      py + margin
+    );
+    for (let i = 0; i < stoneIdx.length; i++) {
+      healingStoneYieldFromPlayerOverlap(map, stones[stoneIdx[i]], px, py, contourRadiusWorld, eps);
+    }
+  }
+  player._foodUpgradeOverlapGraceUntil = performance.now() + 450;
 }
 
 function foodApplyPlayerDragSlowdown(player, iceSliding, slowRate) {
@@ -1326,20 +2377,48 @@ function foodUpdateItemSlide(map, dt, timeSec) {
 function foodUpdateMushroomBushSlide(map, dt) {
   const list = map.mushroomBushes;
   if (!list || !list.length || dt <= 0) return false;
-  const drag = Math.exp(-MUSHROOM_BUSH_SLIDE_DRAG * dt);
   let moved = false;
   for (let i = 0; i < list.length; i++) {
     const mb = list[i];
+    if (mb._mushroomBushDraggedThisFrame) {
+      mb._mushroomBushDraggedThisFrame = false;
+      continue;
+    }
+    if (mb._mushroomBushBouncedThisFrame) {
+      mb._mushroomBushBouncedThisFrame = false;
+      continue;
+    }
     let vx = mb.vx || 0;
     let vy = mb.vy || 0;
     if (Math.abs(vx) < 0.5 && Math.abs(vy) < 0.5) {
       mb.vx = 0;
       mb.vy = 0;
+      mb._mushroomBushEdibleCoast = false;
+      mb._mushroomBushEdibleCoastMax = 0;
       continue;
     }
-    moveMushroomBushBy(mb, vx * dt, vy * dt);
+    const edibleCoast = !!mb._mushroomBushEdibleCoast;
+    const bushDrag = edibleCoast
+      ? MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG
+      : MUSHROOM_BUSH_SLIDE_DRAG;
+    const drag = Math.exp(-bushDrag * dt);
+    const maxSlide =
+      edibleCoast && mb._mushroomBushEdibleCoastMax
+        ? mb._mushroomBushEdibleCoastMax
+        : MUSHROOM_BUSH_MAX_SLIDE_SPEED;
+    const smag = Math.hypot(vx, vy);
+    if (smag > maxSlide) {
+      const s = maxSlide / smag;
+      vx *= s;
+      vy *= s;
+    }
+    moveMushroomBushBy(mb, vx * dt, vy * dt, map);
     mb.vx = vx * drag;
     mb.vy = vy * drag;
+    if (edibleCoast && Math.hypot(mb.vx, mb.vy) < 8) {
+      mb._mushroomBushEdibleCoast = false;
+      mb._mushroomBushEdibleCoastMax = 0;
+    }
     moved = true;
   }
   return moved;
@@ -1414,7 +2493,7 @@ function drawScaledBushLayout(ctx, bush, camera, timeSec, left, top, right, bott
   const camY = Math.round(camera.y * 1e4) / 1e4;
   const screenW = ctx.canvas.width;
   const screenH = ctx.canvas.height;
-  const centers = bushCornerCentersFromCluster(bush.cx, bush.cy, bush.hx, bush.vy, bush.shearPx);
+  const centers = bushCircleCentersDrawnWorld(bush);
   const pulseMax = 1 + BUSH_PULSE_DIAMETER_EXTRA;
   let maxExtent = 0;
   for (let ei = 0; ei < 4; ei++) {
@@ -1435,15 +2514,14 @@ function drawScaledBushLayout(ctx, bush, camera, timeSec, left, top, right, bott
   ctx.fillStyle = fillStyle || BUSH_FILL_RGBA;
   for (let ci = 0; ci < 4; ci++) {
     const c = centers[ci];
-    const cr = bushRotateWorld90CCW(bush.cx, bush.cy, c.x, c.y);
     const ph = BUSH_PULSE_PHASE_BY_CORNER[ci];
     const pulse =
       1 +
       BUSH_PULSE_DIAMETER_EXTRA *
         (0.5 + 0.5 * Math.sin(tSpots * BUSH_PULSE_SIN_SCALE + ph + bush.pulsePhase));
     const rPx = bush.radiiPx[ci] * pulse;
-    const sx = (cr.x - camX) * scale + screenW / 2;
-    const sy = (cr.y - camY) * scale + screenH / 2;
+    const sx = (c.x - camX) * scale + screenW / 2;
+    const sy = (c.y - camY) * scale + screenH / 2;
     const sr = rPx * scale;
     ctx.beginPath();
     ctx.arc(sx, sy, sr, 0, Math.PI * 2);
@@ -1639,6 +2717,7 @@ function foodPointBlocked(map, x, y, r, opts) {
     }
   }
   if (foodPointInMushroomBush(map, x, y, r)) return true;
+  if (foodPointInHealingStone(map, x, y, r)) return true;
   return false;
 }
 
@@ -1667,7 +2746,482 @@ function foodMakeItem(kind, x, y, extra) {
   if (item.homeX == null) item.homeX = item.x;
   if (item.homeY == null) item.homeY = item.y;
   assignFoodPulseParams(item, spec, null);
+  foodEnsureWaterFeedState(item);
   return item;
+}
+
+function foodEnsureWaterFeedState(item) {
+  if (!item) return;
+  if (
+    (item.kind === 'mushroom_brown' || item.kind === 'mushroom_red') &&
+    item._mushroomBaseRadPx == null
+  ) {
+    const spec = FOOD_KINDS[item.kind];
+    item._mushroomBaseRadPx = item.pulseMinRadPx ?? (spec ? spec.minSize / 2 : 45);
+  }
+}
+
+function foodWaterFeedGrowthChance(kind) {
+  return kind === 'watermelon' ? WATERMELON_WATER_DROP_GROWTH_CHANCE : MUSHROOM_WATER_DROP_GROWTH_CHANCE;
+}
+
+function foodWaterFeedMaxDrops(kind) {
+  return kind === 'watermelon' ? WATERMELON_WATER_DROP_MAX : MUSHROOM_WATER_DROP_MAX;
+}
+
+function foodWaterFeedReadyToBurst(host) {
+  const growths = host._waterDropGrowths || 0;
+  const feeds = host._waterDropFeeds || 0;
+  return growths >= FOOD_WATER_BURST_GROWTHS || feeds >= foodWaterFeedMaxDrops(host.kind);
+}
+
+function foodCirclesOverlap(x1, y1, r1, x2, y2, r2) {
+  const reach = 0.88 * (r1 + r2);
+  const dx = x1 - x2;
+  const dy = y1 - y2;
+  return dx * dx + dy * dy <= reach * reach;
+}
+
+function foodEaseInOutCubic(t) {
+  return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+}
+
+function foodEaseOutCubic(t) {
+  return 1 - Math.pow(1 - t, 3);
+}
+
+function foodSpitFlightTiming() {
+  const travelTiles =
+    typeof SPIT_WATER_TRAVEL_TILES !== 'undefined' ? SPIT_WATER_TRAVEL_TILES : 4;
+  const flightMs =
+    typeof SPIT_WATER_FLIGHT_MS !== 'undefined' ? SPIT_WATER_FLIGHT_MS : 560;
+  const decelMs =
+    typeof SPIT_WATER_DECEL_MS !== 'undefined' ? SPIT_WATER_DECEL_MS : 160;
+  return { travelTiles, flightMs, decelMs, totalMs: flightMs + decelMs };
+}
+
+/** Smooth spit: bullet-like accel, then soft-brake after the travel distance. */
+function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs) {
+  if (!f || !f.active || f.landed || !f.playerSpit) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const timing = foodSpitFlightTiming();
+  const travelPx =
+    f._spitTravelPx != null ? f._spitTravelPx : timing.travelTiles * ts;
+  const cruiseSpeed = travelPx / Math.max(0.05, timing.flightMs / 1000);
+  /** Reach cruise almost immediately (bullet), keep the soft landing decel. */
+  const accel = cruiseSpeed / 0.04;
+  const decel = cruiseSpeed / Math.max(0.05, timing.decelMs / 1000);
+
+  if (f._spitSpeed == null) f._spitSpeed = cruiseSpeed * 0.72;
+  if (f._spitDist == null) f._spitDist = 0;
+  if (f._spitDirX == null || f._spitDirY == null) {
+    const dx = (f.targetX != null ? f.targetX : f.x) - (f.fromX != null ? f.fromX : f.x);
+    const dy = (f.targetY != null ? f.targetY : f.y) - (f.fromY != null ? f.fromY : f.y);
+    const mag = Math.hypot(dx, dy) || 1;
+    f._spitDirX = dx / mag;
+    f._spitDirY = dy / mag;
+  }
+
+  const inDecel = f._spitPhase === 'decel' || f._spitDist >= travelPx;
+  if (inDecel) {
+    f._spitPhase = 'decel';
+    f._spitSpeed = Math.max(0, f._spitSpeed - decel * dt);
+  } else {
+    f._spitSpeed = Math.min(cruiseSpeed, f._spitSpeed + accel * dt);
+  }
+
+  const step = f._spitSpeed * dt;
+  if (step > 0) {
+    f._spitDist += step;
+    f.x += f._spitDirX * step;
+    f.y += f._spitDirY * step;
+  }
+
+  if (!inDecel && f._spitDist >= travelPx) {
+    f._spitPhase = 'decel';
+  }
+
+  if (f._spitPhase === 'decel' && f._spitSpeed <= 6) {
+    f._spitSpeed = 0;
+    f.landed = true;
+    f.targetX = f.x;
+    f.targetY = f.y;
+    foodGridAddItem(map, idx);
+  }
+}
+
+function foodSpitVisualScale(f, nowMs) {
+  if (!f.playerSpit || f.landed) return 1;
+  /** Grow from tiny to full size across the whole flight (including soft stop). */
+  if (f._spitDist != null && f._spitTravelPx > 0) {
+    const travel = f._spitTravelPx;
+    const coast = travel * 0.22;
+    const u = Math.min(1, f._spitDist / (travel + coast));
+    return 0.08 + 0.92 * foodEaseOutCubic(u);
+  }
+  if (f.spawnStartMs == null) return 1;
+  const timing = foodSpitFlightTiming();
+  const t = Math.min(1, (nowMs - f.spawnStartMs) / Math.max(1, timing.totalMs));
+  return 0.08 + 0.92 * foodEaseOutCubic(t);
+}
+
+function foodBeginWaterGrowAnim(item, spec) {
+  const mult = 1 + FOOD_WATER_DROP_GROWTH_FRAC;
+  if (spec.unit === 'px' && item.pulseMinRadPx != null) {
+    const fromMin = item.pulseMinRadPx;
+    const fromMax = item.pulseMaxRadPx;
+    item._growFromMinRad = fromMin;
+    item._growFromMaxRad = fromMax;
+    item._growToMinRad = fromMin * mult;
+    item._growToMaxRad = fromMax * mult;
+    item._growStartMs = performance.now();
+    return;
+  }
+  if (foodHasTileAspect(spec)) {
+    const fromW = item.minWidthTiles;
+    const fromH = item.minHeightTiles;
+    const fromMaxW = item.maxWidthTiles;
+    const fromMaxH = item.maxHeightTiles;
+    item._growFromWidthTiles = fromW;
+    item._growFromHeightTiles = fromH;
+    item._growFromMaxWidthTiles = fromMaxW;
+    item._growFromMaxHeightTiles = fromMaxH;
+    item._growToWidthTiles = fromW * mult;
+    item._growToHeightTiles = fromH * mult;
+    item._growToMaxWidthTiles = fromMaxW * mult;
+    item._growToMaxHeightTiles = fromMaxH * mult;
+    item._growStartMs = performance.now();
+  }
+}
+
+function foodUpdateWaterGrowAnims(items, nowMs) {
+  if (!items || !items.length) return;
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    if (!item || !item.active || item._growStartMs == null) continue;
+    const t = Math.min(1, (nowMs - item._growStartMs) / FOOD_WATER_GROW_ANIM_MS);
+    const e = foodEaseInOutCubic(t);
+    if (item._growToMinRad != null) {
+      item.pulseMinRadPx = item._growFromMinRad + (item._growToMinRad - item._growFromMinRad) * e;
+      item.pulseMaxRadPx = item._growFromMaxRad + (item._growToMaxRad - item._growFromMaxRad) * e;
+    } else if (item._growToWidthTiles != null) {
+      item.minWidthTiles =
+        item._growFromWidthTiles + (item._growToWidthTiles - item._growFromWidthTiles) * e;
+      item.minHeightTiles =
+        item._growFromHeightTiles + (item._growToHeightTiles - item._growFromHeightTiles) * e;
+      item.maxWidthTiles =
+        item._growFromMaxWidthTiles + (item._growToMaxWidthTiles - item._growFromMaxWidthTiles) * e;
+      item.maxHeightTiles =
+        item._growFromMaxHeightTiles + (item._growToMaxHeightTiles - item._growFromMaxHeightTiles) * e;
+    }
+    if (t >= 1) {
+      if (item._growToMinRad != null) {
+        item.pulseMinRadPx = item._growToMinRad;
+        item.pulseMaxRadPx = item._growToMaxRad;
+      } else if (item._growToWidthTiles != null) {
+        item.minWidthTiles = item._growToWidthTiles;
+        item.minHeightTiles = item._growToHeightTiles;
+        item.maxWidthTiles = item._growToMaxWidthTiles;
+        item.maxHeightTiles = item._growToMaxHeightTiles;
+      }
+      delete item._growStartMs;
+      delete item._growFromMinRad;
+      delete item._growFromMaxRad;
+      delete item._growToMinRad;
+      delete item._growToMaxRad;
+      delete item._growFromWidthTiles;
+      delete item._growFromHeightTiles;
+      delete item._growFromMaxWidthTiles;
+      delete item._growFromMaxHeightTiles;
+      delete item._growToWidthTiles;
+      delete item._growToHeightTiles;
+      delete item._growToMaxWidthTiles;
+      delete item._growToMaxHeightTiles;
+    }
+  }
+}
+
+function foodGrowFromWaterDrop(item, spec) {
+  foodBeginWaterGrowAnim(item, spec);
+}
+
+function foodDeactivateEatenItem(map, f, idx, nowMs) {
+  if (!f || !f.active) return;
+  f.active = false;
+  foodGridRemoveItem(map, idx);
+  const spec = FOOD_KINDS[f.kind];
+  if (f.playerSpit) return;
+  if (foodIsSourceAttachedItem(f)) {
+    foodScheduleSourceRegen(map, f, nowMs, spec);
+  } else if (foodIsMudCarrotItem(f)) {
+    map._foodMudCarrotPending.push(f);
+    foodScheduleMudCarrotRespawnDelay(map, nowMs);
+  } else if (foodIsMudMushroomItem(f)) {
+    f._mudIndex = foodParseMudMushGroupId(f.groupId);
+    f._mudMushKind = f.kind;
+    map._foodMudCarrotPending.push(f);
+    foodScheduleMudCarrotRespawnDelay(map, nowMs);
+  } else if (foodIsIslandItem(f)) {
+    const ref = foodParseIslandGroupId(f.groupId);
+    if (ref) {
+      f._islandLakeIndex = ref.lakeIndex;
+      f._islandIslandIndex = ref.islandIndex;
+    }
+    map._foodIslandPending.push(f);
+    foodScheduleIslandRespawnDelay(map, nowMs);
+  } else {
+    map._foodPovPendingSlots.push(f);
+    foodSchedulePovRespawnDelay(map, nowMs);
+  }
+}
+
+function foodHostScatterSpan(hostR, itemR) {
+  return Math.max(itemR * 0.7, hostR * 1.18);
+}
+
+function foodPointInsideHostScatter(cx, cy, span, x, y) {
+  const dx = x - cx;
+  const dy = y - cy;
+  return dx * dx + dy * dy <= span * span;
+}
+
+function foodBurstPlaceOk(map, x, y, itemR, opts) {
+  if (opts && opts.lavaLakeIndex != null) {
+    const lake = map.lavaLakes[opts.lavaLakeIndex];
+    if (!lake || !foodPointInLavaLake(lake, x, y, itemR)) return false;
+    if (
+      foodPointBlocked(map, x, y, itemR, {
+        allowLavaLake: true,
+        lavaLakeIndex: opts.lavaLakeIndex
+      })
+    ) {
+      return false;
+    }
+    return true;
+  }
+  return !foodPointBlocked(map, x, y, itemR, null);
+}
+
+function foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, att, nowMs, opts) {
+  const extra = {
+    groupId: groupPrefix + '_' + i + '_' + att,
+    landed: true,
+    burstSpawn: true,
+    spawnStartMs: nowMs,
+    fromX: x,
+    fromY: y,
+    targetX: x,
+    targetY: y
+  };
+  if (opts && opts.lavaLakeIndex != null) {
+    extra.groupType = 'lava_lake';
+    extra.groupIndex = opts.lavaLakeIndex;
+  }
+  const item = foodMakeItem(kind, x, y, extra);
+  map.foodItems.push(item);
+  foodGridAddItem(map, map.foodItems.length - 1);
+}
+
+function foodSpawnBurstRing(map, cx, cy, kind, count, groupPrefix, nowMs, opts) {
+  const ts = map.tileSize;
+  const hostR = opts && opts.hostRadius != null ? opts.hostRadius : ts * 0.5;
+  const itemR = foodKindRadiusPx(map, kind);
+  const span = foodHostScatterSpan(hostR, itemR);
+  const spreadMult = opts && opts.spreadMult != null ? opts.spreadMult : 1;
+  /** Soft pack spacing; shrinks if the host circle is too small for the full count. */
+  let minSep = Math.min(
+    Math.max(itemR * 0.72 * spreadMult, ts * 0.07),
+    (span * 1.85) / Math.sqrt(Math.max(1, count))
+  );
+  const placed = [];
+  let spawned = 0;
+
+  const tryPlace = (requireSep, requireClear) => {
+    for (let i = spawned; i < count; i++) {
+      let placedOne = false;
+      for (let att = 0; att < 28; att++) {
+        const x = cx + (Math.random() * 2 - 1) * span;
+        const y = cy + (Math.random() * 2 - 1) * span;
+        if (!foodPointInsideHostScatter(cx, cy, span, x, y)) continue;
+        if (requireSep) {
+          let tooClose = false;
+          const minSepSq = minSep * minSep;
+          for (let p = 0; p < placed.length; p++) {
+            const dx = x - placed[p].x;
+            const dy = y - placed[p].y;
+            if (dx * dx + dy * dy < minSepSq) {
+              tooClose = true;
+              break;
+            }
+          }
+          if (tooClose) continue;
+        }
+        if (requireClear && !foodBurstPlaceOk(map, x, y, itemR, opts)) continue;
+        placed.push({ x, y });
+        foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, att, nowMs, opts);
+        spawned++;
+        placedOne = true;
+        break;
+      }
+      if (!placedOne) return false;
+    }
+    return true;
+  };
+
+  if (!tryPlace(true, true)) {
+    minSep *= 0.55;
+    tryPlace(true, true);
+  }
+  if (spawned < count) tryPlace(false, true);
+  if (spawned < count) {
+    for (let i = spawned; i < count; i++) {
+      const ang = Math.random() * Math.PI * 2;
+      const dist = span * Math.sqrt(Math.random());
+      const x = cx + Math.cos(ang) * dist;
+      const y = cy + Math.sin(ang) * dist;
+      placed.push({ x, y });
+      foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, 0, nowMs, opts);
+      spawned++;
+    }
+  }
+  return spawned;
+}
+
+function foodBurstMushroomIntoBerries(map, items, idx, nowMs, player, timeSec) {
+  const mushroom = items[idx];
+  if (!mushroom || !mushroom.active) return;
+  const hostSpec = FOOD_KINDS[mushroom.kind];
+  const hostR = hostSpec
+    ? getFoodWorldMaxRadiusPx(map.tileSize, timeSec, mushroom, hostSpec)
+    : foodKindRadiusPx(map, mushroom.kind);
+  const burstOpts = { hostRadius: hostR, spreadMult: 1.35 };
+  const berryMin =
+    mushroom.kind === 'mushroom_red'
+      ? RED_MUSHROOM_BURST_BERRY_MIN
+      : BROWN_MUSHROOM_BURST_BERRY_MIN;
+  const berryMax =
+    mushroom.kind === 'mushroom_red'
+      ? RED_MUSHROOM_BURST_BERRY_MAX
+      : BROWN_MUSHROOM_BURST_BERRY_MAX;
+  const berryCount = berryMin + Math.floor(Math.random() * (berryMax - berryMin + 1));
+  foodSpawnBurstRing(
+    map,
+    mushroom.x,
+    mushroom.y,
+    'land_berry',
+    berryCount,
+    'mushroom_burst_' + idx,
+    nowMs,
+    burstOpts
+  );
+  if (mushroom.kind === 'mushroom_red') {
+    const brownCount =
+      RED_MUSHROOM_BURST_BROWN_MIN +
+      Math.floor(Math.random() * (RED_MUSHROOM_BURST_BROWN_MAX - RED_MUSHROOM_BURST_BROWN_MIN + 1));
+    foodSpawnBurstRing(
+      map,
+      mushroom.x,
+      mushroom.y,
+      'mushroom_brown',
+      brownCount,
+      'mushroom_burst_brown_' + idx,
+      nowMs,
+      burstOpts
+    );
+  }
+  foodDeactivateEatenItem(map, mushroom, idx, nowMs);
+}
+
+function foodBurstWatermelonIntoSlices(map, items, idx, nowMs, player, timeSec) {
+  const melon = items[idx];
+  if (!melon || !melon.active) return;
+  const hostSpec = FOOD_KINDS[melon.kind];
+  const hostR = hostSpec
+    ? getFoodWorldMaxRadiusPx(map.tileSize, timeSec, melon, hostSpec)
+    : foodKindRadiusPx(map, melon.kind);
+  const sliceCount =
+    WATERMELON_BURST_SLICE_MIN +
+    Math.floor(Math.random() * (WATERMELON_BURST_SLICE_MAX - WATERMELON_BURST_SLICE_MIN + 1));
+  const burstOpts = { hostRadius: hostR, spreadMult: 1.35 };
+  if (melon.groupType === 'lava_lake' && melon.groupIndex != null) {
+    burstOpts.lavaLakeIndex = melon.groupIndex;
+  }
+  foodSpawnBurstRing(
+    map,
+    melon.x,
+    melon.y,
+    'watermelon_slice',
+    sliceCount,
+    'melon_burst_' + idx,
+    nowMs,
+    burstOpts
+  );
+  foodDeactivateEatenItem(map, melon, idx, nowMs);
+}
+
+function foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player) {
+  if (!items || !items.length) return;
+  const ts = map.tileSize;
+  const dropSpec = FOOD_KINDS.water_drop;
+  if (!dropSpec) return;
+  foodGridEnsure(map);
+  for (let di = 0; di < items.length; di++) {
+    const drop = items[di];
+    if (!drop || !drop.active || drop.kind !== 'water_drop') continue;
+    /** Full collision size even mid-flight / right out of the mouth. */
+    const dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+    const margin = dropR + ts * 2.5;
+    const hostIdxSet = new Set();
+    const gridIndices = foodQueryIndices(
+      map,
+      drop.x - margin,
+      drop.y - margin,
+      drop.x + margin,
+      drop.y + margin
+    );
+    if (gridIndices) {
+      for (let gi = 0; gi < gridIndices.length; gi++) hostIdxSet.add(gridIndices[gi]);
+    }
+    /** Spit drops are off-grid while flying — always scan nearby feed hosts. */
+    if (drop.playerSpit) {
+      for (let hi = 0; hi < items.length; hi++) {
+        if (hi === di) continue;
+        const host = items[hi];
+        if (!host || !host.active || !host.landed || !FOOD_WATER_FEED_KINDS.has(host.kind)) continue;
+        const dx = host.x - drop.x;
+        const dy = host.y - drop.y;
+        if (dx * dx + dy * dy <= margin * margin) hostIdxSet.add(hi);
+      }
+    }
+    if (!hostIdxSet.size) continue;
+    let fed = false;
+    for (const hi of hostIdxSet) {
+      if (hi === di) continue;
+      const host = items[hi];
+      if (!host || !host.active || !host.landed || !FOOD_WATER_FEED_KINDS.has(host.kind)) continue;
+      const hostSpec = FOOD_KINDS[host.kind];
+      if (!hostSpec) continue;
+      foodEnsureWaterFeedState(host);
+      const hostR = getFoodWorldMaxRadiusPx(ts, timeSec, host, hostSpec);
+      if (!foodCirclesOverlap(drop.x, drop.y, dropR, host.x, host.y, hostR)) continue;
+      foodDeactivateEatenItem(map, drop, di, nowMs);
+      host._waterDropFeeds = (host._waterDropFeeds || 0) + 1;
+      if (Math.random() < foodWaterFeedGrowthChance(host.kind)) {
+        host._waterDropGrowths = (host._waterDropGrowths || 0) + 1;
+        foodGrowFromWaterDrop(host, hostSpec);
+      }
+      if (foodWaterFeedReadyToBurst(host)) {
+        if (host.kind === 'watermelon') {
+          foodBurstWatermelonIntoSlices(map, items, hi, nowMs, player, timeSec);
+        } else {
+          foodBurstMushroomIntoBerries(map, items, hi, nowMs, player, timeSec);
+        }
+      }
+      fed = true;
+      break;
+    }
+    if (fed) continue;
+  }
 }
 
 function foodItemRespawnDelayMs(f, spec) {
@@ -1834,12 +3388,26 @@ function foodLavaLakeVisible(map, vb, li) {
   );
 }
 
+function foodLavaLakeDiameterTiles(lake, ts) {
+  const w = lake.w || lake.h || ts * 7;
+  return w / ts;
+}
+
+/** Smaller lava lakes hold fewer watermelons than large ones (lakes are ~5–9 tiles wide). */
+function foodLavaLakeFoodCap(lake, ts, rng) {
+  const diam = foodLavaLakeDiameterTiles(lake, ts);
+  if (diam <= 6) return 2 + Math.floor(rng() * 2);
+  if (diam <= 7) return 3 + Math.floor(rng() * 2);
+  return 5 + Math.floor(rng() * 4);
+}
+
 function placeLavaLakeFood(map, items, rng) {
   const lavaLakeFoodMax = [];
   const lakes = map.lavaLakes || [];
+  const ts = map.tileSize;
   for (let li = 0; li < lakes.length; li++) {
     const lake = lakes[li];
-    const max = 5 + Math.floor(rng() * 4);
+    const max = foodLavaLakeFoodCap(lake, ts, rng);
     lavaLakeFoodMax.push(max);
     for (let k = 0; k < max; k++) {
       const kind = foodPickLavaLakeKind(rng);
@@ -2063,6 +3631,16 @@ function foodIsMudCarrotItem(f) {
   return f.kind === 'carrot' && f.mudIndex != null;
 }
 
+function foodIsMudMushroomItem(f) {
+  const gid = String(f.groupId || '');
+  return gid.indexOf('mud_mush_') === 0;
+}
+
+function foodParseMudMushGroupId(groupId) {
+  const m = /^mud_mush_(\d+)_/.exec(String(groupId || ''));
+  return m ? +m[1] : null;
+}
+
 function foodParseIslandGroupId(groupId) {
   const m = /^isl_(\d+)_(\d+)$/.exec(String(groupId || ''));
   if (!m) return null;
@@ -2113,21 +3691,162 @@ function foodExpandViewBounds(vb, ts, marginTiles) {
   };
 }
 
-function moveMushroomBushBy(mb, dx, dy) {
+function moveMushroomBushBy(mb, dx, dy, map) {
   mb.x += dx;
   mb.y += dy;
   if (mb.bush) {
     mb.bush.cx += dx;
     mb.bush.cy += dy;
   }
+  if (map && mb._spatialIdx != null) {
+    foodMushroomBushNoteMoved(map, mb._spatialIdx, mb);
+  }
+}
+
+function foodIsRiverStreamItem(f) {
+  return !!(f && f.riverStream);
+}
+
+function foodGetRiverStreamBands(map) {
+  const ts = map.tileSize;
+  if (typeof riverClipBoundsPx !== 'function') return [];
+  const rc = riverClipBoundsPx(ts);
+  const RIVER_IMG_H = MAP_CONFIG.riverImgH;
+  const UPPER_TY = map.tilesH - 1 - MAP_CONFIG.upperRiverOffset - FOOD_RIVER_TY_SHIFT;
+  const LOWER_TY = map.tilesH - 1 - MAP_CONFIG.lowerRiverOffset + FOOD_RIVER_TY_SHIFT;
+  const riverYUpper = UPPER_TY * ts;
+  const riverYLower = LOWER_TY * ts;
+  const channelTop = RIVER_IMG_H * 0.1;
+  const channelBot = RIVER_IMG_H * 0.9;
+  return [
+    {
+      id: 'upper',
+      spawnX: rc.upperLeft + RIVER_STREAM_HEAD_INSET_PX,
+      endX: rc.upperRight - RIVER_STREAM_HEAD_INSET_PX,
+      minY: riverYUpper + channelTop,
+      maxY: riverYUpper + channelBot
+    },
+    {
+      id: 'lower',
+      spawnX: rc.lowerRight - RIVER_STREAM_HEAD_INSET_PX,
+      endX: rc.lowerLeft + RIVER_STREAM_HEAD_INSET_PX,
+      minY: riverYLower + channelTop,
+      maxY: riverYLower + channelBot
+    }
+  ];
+}
+
+function foodRiverPointIsWater(map, x, y) {
+  if (map.isInRiver(x, y)) return true;
+  if (typeof map.mudPointInRiverWaterZone === 'function') return map.mudPointInRiverWaterZone(x, y);
+  return false;
+}
+
+function foodPickRiverStreamSpawnPoint(map, band) {
+  const minX = Math.min(band.spawnX, band.endX);
+  const maxX = Math.max(band.spawnX, band.endX);
+  for (let att = 0; att < 48; att++) {
+    const x = minX + Math.random() * (maxX - minX);
+    const y = band.minY + Math.random() * (band.maxY - band.minY);
+    if (foodRiverPointIsWater(map, x, y)) return { x, y };
+  }
+  return { x: band.spawnX, y: (band.minY + band.maxY) / 2 };
+}
+
+function foodRespawnRiverStreamItemAtHead(map, f, band, idx) {
+  const oldX = f.x;
+  const oldY = f.y;
+  const kind = foodPickWeightedKind(RIVER_STREAM_KIND_WEIGHTS);
+  const pt = foodPickRiverStreamSpawnPoint(map, band);
+  foodReconfigureItem(f, kind, pt.x, pt.y);
+  f.riverDrift = true;
+  f.riverStream = band.id;
+  f.groupId = 'river_stream_' + band.id;
+  f.active = true;
+  f.landed = true;
+  f.spawnStartMs = null;
+  if (idx != null && map._foodSpatial) foodGridUpdateItemPosition(map, idx, oldX, oldY);
+}
+
+function foodRiverStreamBandById(map, streamId) {
+  const bands = foodGetRiverStreamBands(map);
+  for (let bi = 0; bi < bands.length; bi++) {
+    if (bands[bi].id === streamId) return bands[bi];
+  }
+  return null;
+}
+
+function foodSpawnRiverStreamItem(map, items, band) {
+  const kind = foodPickWeightedKind(RIVER_STREAM_KIND_WEIGHTS);
+  const pt = foodPickRiverStreamSpawnPoint(map, band);
+  const item = foodMakeItem(kind, pt.x, pt.y, {
+    riverDrift: true,
+    riverStream: band.id,
+    groupId: 'river_stream_' + band.id
+  });
+  items.push(item);
+  const idx = items.length - 1;
+  if (map._foodSpatial) foodGridAddItem(map, idx);
+  return item;
+}
+
+function foodRiverStreamNeedsReset(map, f, band) {
+  if (!foodRiverPointIsWater(map, f.x, f.y)) return true;
+  if (band.id === 'upper' && f.x >= band.endX) return true;
+  if (band.id === 'lower' && f.x <= band.endX) return true;
+  return false;
+}
+
+function foodProcessRiverStreamLoop(map, items) {
+  const bands = foodGetRiverStreamBands(map);
+  if (!bands.length) return;
+  const bandById = Object.create(null);
+  for (let bi = 0; bi < bands.length; bi++) bandById[bands[bi].id] = bands[bi];
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active || !f.riverStream) continue;
+    const band = bandById[f.riverStream];
+    if (!band) continue;
+    if (foodRiverStreamNeedsReset(map, f, band)) {
+      foodRespawnRiverStreamItemAtHead(map, f, band, i);
+    }
+  }
+}
+
+function foodInitRiverStreams(map, items) {
+  const bands = foodGetRiverStreamBands(map);
+  for (let bi = 0; bi < bands.length; bi++) {
+    const band = bands[bi];
+    const target = RIVER_STREAM_MAX_PER_RIVER;
+    for (let n = 0; n < target; n++) {
+      const pt = foodPickRiverStreamSpawnPoint(map, band);
+      const kind = foodPickWeightedKind(RIVER_STREAM_KIND_WEIGHTS);
+      items.push(
+        foodMakeItem(kind, pt.x, pt.y, {
+          riverDrift: true,
+          riverStream: band.id,
+          groupId: 'river_stream_' + band.id
+        })
+      );
+    }
+  }
+}
+
+const RIVER_DRIFT_FOOD_KINDS = new Set([
+  'mushroom_brown',
+  'mushroom_red',
+  'seaweed',
+  'kelp',
+  'starfish',
+  'clam'
+]);
+
+function foodIsRiverDriftItem(f) {
+  return f && f.riverDrift && RIVER_DRIFT_FOOD_KINDS.has(f.kind) && !f.riverStream;
 }
 
 function foodIsRiverMushroomItem(f) {
-  return (
-    f &&
-    f.riverDrift &&
-    (f.kind === 'mushroom_brown' || f.kind === 'mushroom_red')
-  );
+  return foodIsRiverDriftItem(f);
 }
 
 function foodIsRiverMushroomInOcean(map, x, y) {
@@ -2214,16 +3933,13 @@ function foodApplyRiverDrift(map, items, mushroomBushes, dt) {
   }
   const bushes = mushroomBushes || map.mushroomBushes;
   if (!bushes) return;
-  let mushMoved = false;
   for (let bi = 0; bi < bushes.length; bi++) {
     const mb = bushes[bi];
     if (!mb.riverDrift && !map.isInRiver(mb.x, mb.y)) continue;
     const cur = map.getRiverCurrent(mb.x, mb.y, false);
     if (cur.vx === 0 && cur.vy === 0) continue;
-    moveMushroomBushBy(mb, cur.vx * dt, cur.vy * dt);
-    mushMoved = true;
+    moveMushroomBushBy(mb, cur.vx * dt, cur.vy * dt, map);
   }
-  if (mushMoved) foodRebuildMushroomBushGrid(map);
 }
 
 function foodPickWeightedKind(pairs) {
@@ -2315,7 +4031,8 @@ function foodPickPovKindWeighted(map, x, y) {
   }
   if (biome === BIOMES.MUD) {
     return foodPickWeightedKind([
-      { kind: 'mushroom_brown', w: 10 },
+      { kind: 'mushroom_brown', w: 14 },
+      { kind: 'mushroom_red', w: 3 },
       { kind: 'land_berry', w: 2 },
       { kind: 'water_drop', w: 1 }
     ]);
@@ -2368,6 +4085,7 @@ function foodKindAllowedAtPoint(map, x, y, kind) {
   }
   if (kind === 'plankton') return map.getBiome(x, y) === BIOMES.OCEAN;
   if (kind === 'seaweed' || kind === 'kelp' || kind === 'starfish' || kind === 'clam' || kind === 'conch') {
+    if (map.isInRiver(x, y)) return !foodPointBlocked(map, x, y, r, { allowRiver: true });
     return !foodPointBlockedOcean(map, x, y, r);
   }
   if (kind === 'water_drop') return !foodPointBlockedForScatteredWaterDrop(map, x, y, r);
@@ -2455,6 +4173,23 @@ function foodTryPlaceMudCarrot(map, item, mudIndex, items) {
   return false;
 }
 
+function foodTryPlaceMudMushroom(map, item, mudIndex, items, kind) {
+  const mud = map.mudPatches[mudIndex];
+  if (!mud || !FOOD_KINDS[kind]) return false;
+  const r = FOOD_KINDS[kind].minSize / 2;
+  for (let att = 0; att < 55; att++) {
+    const a = Math.random() * Math.PI * 2;
+    const d = Math.random() * mud.radius * 0.75;
+    const x = mud.x + Math.cos(a) * d;
+    const y = mud.y + Math.sin(a) * d;
+    if (foodPointBlocked(map, x, y, r, { allowMudBiome: true })) continue;
+    foodReconfigureItem(item, kind, x, y);
+    item.groupId = 'mud_mush_' + mudIndex + '_' + (kind === 'mushroom_red' ? 'r' : 'b') + '_' + Math.floor(Math.random() * 1000);
+    return true;
+  }
+  return false;
+}
+
 function foodTryRespawnIslandPending(map, items, nowMs) {
   const pending = map._foodIslandPending;
   if (!pending || !pending.length) return false;
@@ -2511,6 +4246,23 @@ function foodTryRespawnMudCarrotPending(map, items, nowMs) {
   if (map._foodNextMudCarrotRegenMs != null && nowMs < map._foodNextMudCarrotRegenMs) return false;
 
   const item = pending[0];
+  if (foodIsMudMushroomItem(item) || item._mudMushKind) {
+    const mi = item._mudIndex ?? foodParseMudMushGroupId(item.groupId);
+    const kind = item._mudMushKind || item.kind;
+    if (mi == null || !FOOD_KINDS[kind]) {
+      pending.shift();
+      return true;
+    }
+    if (foodTryPlaceMudMushroom(map, item, mi, items, kind)) {
+      pending.shift();
+      foodGridSyncItem(map, item);
+      foodScheduleMudCarrotRespawnDelay(map, nowMs);
+      return true;
+    }
+    map._foodNextMudCarrotRegenMs = nowMs + 400;
+    return false;
+  }
+
   const mi = item.mudIndex;
   if (mi == null || map._foodMudCarrotMax[mi] == null) {
     pending.shift();
@@ -2744,7 +4496,8 @@ function convertRandomCoconutTreesToBanana(fruitTrees, items, map, rng, zone, co
 }
 
 function bushFoodAnchorPoints(bush) {
-  const centers = bushCircleCentersWorld(bush);
+  // Use drawn (90° CCW) circle centers so fruit sits on the visible bush, not the pre-rotate layout.
+  const centers = bushCircleCentersDrawnWorld(bush);
   const pts = centers.slice();
   for (let i = 0; i < 4; i++) {
     for (let j = i + 1; j < 4; j++) {
@@ -2950,61 +4703,7 @@ function collectLowerBiomeHillIndices(map, rng, needCount, usedHi) {
 }
 
 function placeRiverMushroomsAndBushes(map, items, mushroomBushes, rng) {
-  const ts = map.tileSize;
-  const landLeft = map.landLeft != null ? map.landLeft : MAP_CONFIG.landStart * ts;
-  const landRight = map.landRight != null ? map.landRight : MAP_CONFIG.landEnd * ts;
-  const brownTarget = 95;
-  const redTarget = 52;
-  const bushTarget = 38;
-  let brown = 0;
-  let red = 0;
-  let bushN = 0;
-  for (let att = 0; att < 4200 && (brown < brownTarget || red < redTarget || bushN < bushTarget); att++) {
-    const x = landLeft + rng() * (landRight - landLeft);
-    const y = rng() * map.height;
-    if (!map.isInRiver(x, y)) continue;
-    const roll = rng();
-    if (brown < brownTarget && roll < 0.42) {
-      const r = FOOD_KINDS.mushroom_brown.minSize / 2;
-      if (foodPointBlocked(map, x, y, r, { allowRiver: true })) continue;
-      items.push(
-        foodMakeItem('mushroom_brown', x, y, {
-          groupId: 'river_mb_' + Math.floor(x) + '_' + Math.floor(y),
-          respawnMs: FOOD_KINDS.mushroom_brown.respawnMs,
-          riverDrift: true
-        })
-      );
-      brown++;
-    } else if (red < redTarget && roll < 0.58) {
-      const r = FOOD_KINDS.mushroom_red.minSize / 2;
-      if (foodPointBlocked(map, x, y, r, { allowRiver: true })) continue;
-      items.push(
-        foodMakeItem('mushroom_red', x, y, {
-          groupId: 'river_mr_' + Math.floor(x) + '_' + Math.floor(y),
-          respawnMs: FOOD_KINDS.mushroom_red.respawnMs,
-          riverDrift: true
-        })
-      );
-      red++;
-    } else if (bushN < bushTarget && roll < 0.74) {
-      if (foodPointBlocked(map, x, y, ts * 1.1, { allowRiver: true })) continue;
-      const template = buildStandardBushAt(x, y, rng);
-      const bushScale = mushroomBushCircleScalePx(ts, template);
-      mushroomBushes.push(
-        attachMushroomBushMeta(
-          {
-            x,
-            y,
-            groupId: 'river_mushbush_' + bushN,
-            riverDrift: true,
-            bush: scaleBushLayout(template, bushScale)
-          },
-          map
-        )
-      );
-      bushN++;
-    }
-  }
+  /* River food uses the continuous stream system (foodInitRiverStreams / foodProcessRiverStreamSpawns). */
 }
 
 function placeFruitTreeOnHill(map, hi, fruitKind, rng, items, fruitTrees) {
@@ -3166,7 +4865,7 @@ function generateLandFoodStaticLayout(map) {
     }
   }
 
-  // Island mushroom bushes, blackberries, and pears on every lake island
+  // Island blackberries and pears on every lake island (mushroom bushes are dynamic)
   for (let li = 0; li < map.lakes.length; li++) {
     const lake = map.lakes[li];
     const islands = lake.islands || [];
@@ -3174,20 +4873,6 @@ function generateLandFoodStaticLayout(map) {
       const isl = islands[ii];
       const islandR = 3 * ts + 10;
       const irng = seededRandom(66101 + li * 503 + ii * 911);
-      const template = buildStandardBushAt(isl.x, isl.y, irng);
-      const bushScale = mushroomBushCircleScalePx(ts, template);
-      mushroomBushes.push(
-        attachMushroomBushMeta(
-          {
-            x: isl.x,
-            y: isl.y,
-            groupId: 'isl_mb_' + li + '_' + ii,
-            islandFood: true,
-            bush: scaleBushLayout(template, bushScale)
-          },
-          map
-        )
-      );
       const berryN = 3 + Math.floor(irng() * 3);
       const pearN = 2 + Math.floor(irng() * 3);
       for (let k = 0; k < berryN; k++) {
@@ -3264,6 +4949,42 @@ function generateLandFoodStaticLayout(map) {
         ok = true;
       }
     }
+    const mudBrownN = 3 + Math.floor(rng() * 5);
+    const mudRedN = 1 + Math.floor(rng() * 2);
+    for (let k = 0; k < mudBrownN; k++) {
+      for (let att = 0; att < 40; att++) {
+        const a = rng() * Math.PI * 2;
+        const d = rng() * mud.radius * 0.75;
+        const x = mud.x + Math.cos(a) * d;
+        const y = mud.y + Math.sin(a) * d;
+        const r = FOOD_KINDS.mushroom_brown.minSize / 2;
+        if (foodPointBlocked(map, x, y, r, { allowMudBiome: true })) continue;
+        items.push(
+          foodMakeItem('mushroom_brown', x, y, {
+            groupId: 'mud_mush_' + mi + '_b_' + k,
+            respawnMs: FOOD_KINDS.mushroom_brown.respawnMs
+          })
+        );
+        break;
+      }
+    }
+    for (let k = 0; k < mudRedN; k++) {
+      for (let att = 0; att < 40; att++) {
+        const a = rng() * Math.PI * 2;
+        const d = rng() * mud.radius * 0.75;
+        const x = mud.x + Math.cos(a) * d;
+        const y = mud.y + Math.sin(a) * d;
+        const r = FOOD_KINDS.mushroom_red.minSize / 2;
+        if (foodPointBlocked(map, x, y, r, { allowMudBiome: true })) continue;
+        items.push(
+          foodMakeItem('mushroom_red', x, y, {
+            groupId: 'mud_mush_' + mi + '_r_' + k,
+            respawnMs: FOOD_KINDS.mushroom_red.respawnMs
+          })
+        );
+        break;
+      }
+    }
   }
 
   // Scattered land food by chunk
@@ -3272,8 +4993,8 @@ function generateLandFoodStaticLayout(map) {
     if (ch.dominantBiome !== 'land') continue;
     if (chunkFullyCoveredByVolcano(map, ch)) continue;
     const crng = seededRandom(55123 + ch.ci * 991 + ch.cj * 1777);
-    const brownN = 4 + Math.floor(crng() * 10);
-    const redN = 2 + Math.floor(crng() * 6);
+    const brownN = 8 + Math.floor(crng() * 12);
+    const redN = 2 + Math.floor(crng() * 5);
     const berryN = 4 + Math.floor(crng() * 9);
     const waterDropN = 1 + Math.floor(crng() * 2);
     const tryPlace = (kind, count, opts) => {
@@ -3291,12 +5012,9 @@ function generateLandFoodStaticLayout(map) {
           const inRiver = map.isInRiver(x, y);
           const inMud = map.getBiome(x, y) === BIOMES.MUD;
           const inLake = map.getBiome(x, y) === BIOMES.LAKE;
-          if (kind === 'mushroom_brown' && inRiver) {
-            /* always try in rivers */
-          } else if (kind === 'mushroom_brown' && !(inRiver || inMud) && crng() > 0.35) continue;
-          if (kind === 'mushroom_red' && inRiver) {
-            /* always try in rivers */
-          } else if (kind === 'mushroom_red' && !(inLake || inMud || inRiver) && crng() > 0.3) continue;
+          if (inRiver && (kind === 'mushroom_brown' || kind === 'mushroom_red')) continue;
+          if (kind === 'mushroom_brown' && !(inRiver || inMud) && crng() > 0.2) continue;
+          if (kind === 'mushroom_red' && !(inLake || inMud || inRiver) && crng() > 0.35) continue;
           const placeOpts =
             inRiver && (kind === 'mushroom_brown' || kind === 'mushroom_red')
               ? { allowRiver: true }
@@ -3306,7 +5024,6 @@ function generateLandFoodStaticLayout(map) {
             groupId: 'scatter_' + ch.ci + '_' + ch.cj + '_' + kind + '_' + k,
             respawnMs: 5500 + Math.floor(crng() * 18000)
           };
-          if (inRiver && (kind === 'mushroom_brown' || kind === 'mushroom_red')) extra.riverDrift = true;
           if (kind === 'land_berry') {
             extra.minDiamTiles = 0.5 + crng() * 0.25;
             extra.maxDiamTiles = extra.minDiamTiles * FOOD_PULSE_MAX_OVER_MIN;
@@ -3337,41 +5054,15 @@ function generateLandFoodStaticLayout(map) {
         break;
       }
     }
-    if (crng() < 0.18) {
-      for (let att = 0; att < 40; att++) {
-        const x = ch.bounds.minX + crng() * (ch.bounds.maxX - ch.bounds.minX);
-        const y = ch.bounds.minY + crng() * (ch.bounds.maxY - ch.bounds.minY);
-        const onIsland = map.isOnLakeIsland(x, y);
-        const inRiver = map.isInRiver(x, y);
-        if (!onIsland && !inRiver && crng() > 0.25) continue;
-        const blockOpts = onIsland ? { allowLakeIsland: true } : inRiver ? { allowRiver: true } : null;
-        if (foodPointBlocked(map, x, y, ts * 1.2, blockOpts)) continue;
-        const template = buildStandardBushAt(x, y, crng);
-        const bushScale = mushroomBushCircleScalePx(ts, template);
-        mushroomBushes.push(
-          attachMushroomBushMeta(
-            {
-              x,
-              y,
-              groupId: 'mb_' + ch.ci + '_' + ch.cj,
-              riverDrift: inRiver,
-              bush: scaleBushLayout(template, bushScale)
-            },
-            map
-          )
-        );
-        break;
-      }
-    }
   }
 
-  // Scattered arctic food by chunk — mushrooms & mushroom bushes nearly as frequent as land
+  // Scattered arctic food by chunk
   for (const ch of chunks) {
     if (ch.dominantBiome !== 'arctic') continue;
     if (chunkFullyCoveredByVolcano(map, ch)) continue;
     const crng = seededRandom(58123 + ch.ci * 991 + ch.cj * 1877);
-    const brownN = 4 + Math.floor(crng() * 10);
-    const redN = 2 + Math.floor(crng() * 6);
+    const brownN = 8 + Math.floor(crng() * 12);
+    const redN = 2 + Math.floor(crng() * 5);
     const tryPlaceArctic = (kind, count) => {
       for (let k = 0; k < count; k++) {
         for (let att = 0; att < 30; att++) {
@@ -3393,28 +5084,6 @@ function generateLandFoodStaticLayout(map) {
     };
     tryPlaceArctic('arctic_mushroom_brown', brownN);
     tryPlaceArctic('arctic_mushroom_red', redN);
-    if (crng() < 0.18) {
-      for (let att = 0; att < 40; att++) {
-        const x = ch.bounds.minX + crng() * (ch.bounds.maxX - ch.bounds.minX);
-        const y = ch.bounds.minY + crng() * (ch.bounds.maxY - ch.bounds.minY);
-        if (map.getBaseBiome(x, y) !== BIOMES.ARCTIC) continue;
-        if (foodPointBlocked(map, x, y, ts * 1.2, null)) continue;
-        const template = buildStandardBushAt(x, y, crng);
-        const bushScale = mushroomBushCircleScalePx(ts, template);
-        mushroomBushes.push(
-          attachMushroomBushMeta(
-            {
-              x,
-              y,
-              groupId: 'arctic_mb_' + ch.ci + '_' + ch.cj,
-              bush: scaleBushLayout(template, bushScale)
-            },
-            map
-          )
-        );
-        break;
-      }
-    }
   }
 
   // Scattered ocean food by chunk (density matched to land analogs vs ocean area)
@@ -3721,8 +5390,9 @@ function initDynamicFoodGroups(map) {
   map._foodNextOceanMushroomDespawnMs = null;
   map._foodSpawnQueue = [];
   map._foodLavaLakeMax = [];
+  const ts = map.tileSize;
   for (let li = 0; li < map.lavaLakes.length; li++) {
-    map._foodLavaLakeMax[li] = 5 + Math.floor(Math.random() * 4);
+    map._foodLavaLakeMax[li] = foodLavaLakeFoodCap(map.lavaLakes[li], ts, Math.random);
   }
 }
 
@@ -3974,6 +5644,56 @@ function seedDynamicFoodItems(map) {
   }
 }
 
+function foodInFlightSpawnScale(f, nowMs) {
+  if (f.spawnStartMs == null || f.landed) return 1;
+  if (f.playerSpit) return foodSpitVisualScale(f, nowMs);
+  const flight =
+    typeof WATER_PELLET_SPAWN_FLIGHT_MS !== 'undefined' ? WATER_PELLET_SPAWN_FLIGHT_MS : 380;
+  const t = Math.min(1, (nowMs - f.spawnStartMs) / flight);
+  const e = 1 - Math.pow(1 - t, 3);
+  return 0.08 + 0.92 * e;
+}
+
+function foodSpitDropSpawnScale(f, nowMs) {
+  if (!f.playerSpit || f.spawnStartMs == null || f.landed) return 1;
+  return foodInFlightSpawnScale(f, nowMs);
+}
+
+function foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH) {
+  const spec = FOOD_KINDS[f.kind];
+  if (!spec) return;
+  const ts = map.tileSize;
+  const ext = getFoodWorldHalfExtentsPx(ts, timeSec, f, spec);
+  const nowMs = performance.now();
+  const spawnScale =
+    f.playerSpit || f.burstSpawn || (f.spawnStartMs != null && !f.landed)
+      ? foodInFlightSpawnScale(f, nowMs)
+      : 1;
+  const sx = (f.x - camX) * scale + screenW / 2;
+  const sy = (f.y - camY) * scale + screenH / 2;
+  const sw = ext.halfW * scale * spawnScale;
+  const sh = ext.halfH * scale * spawnScale;
+  const img = FoodImages.getForTier(f.kind, playerTier);
+  if (img && img.width > 0) {
+    const ang = f.drawAngleRad != null ? f.drawAngleRad : 0;
+    if (spec.noRotate || Math.abs(ang) < 1e-6) {
+      ctx.drawImage(img, sx - sw, sy - sh, sw * 2, sh * 2);
+    } else {
+      ctx.save();
+      ctx.translate(sx, sy);
+      ctx.rotate(ang);
+      ctx.drawImage(img, -sw, -sh, sw * 2, sh * 2);
+      ctx.restore();
+    }
+  } else {
+    const def = FOOD_TYPES[spec.xpKey];
+    ctx.fillStyle = def ? def.color : '#fff';
+    ctx.beginPath();
+    ctx.ellipse(sx, sy, sw, sh, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+}
+
 const FoodSystem = {
   init(map) {
     let layout = tryLoadLandFoodLayout(map);
@@ -3990,16 +5710,10 @@ const FoodSystem = {
       };
       trySaveLandFoodLayout(map, layout);
     }
-    map.mushroomBushes = (layout.mushroomBushes || []).map((mb, i) => {
-      if (mb.bush) return attachMushroomBushMeta(mb, map);
-      const mrng = seededRandom(77201 + i * 131);
-      const template = buildStandardBushAt(mb.x, mb.y, mrng);
-      const bushScale = mushroomBushCircleScalePx(TILE_SIZE, template);
-      return attachMushroomBushMeta(
-        { x: mb.x, y: mb.y, groupId: mb.groupId, bush: scaleBushLayout(template, bushScale) },
-        map
-      );
-    });
+    map.mushroomBushes = [];
+    foodInitMushroomBushes(map);
+    map.healingStones = [];
+    foodInitHealingStones(map);
     map.fruitTrees = (layout.fruitTrees || []).map((tree) => {
       const hill = map.hills[tree.hillIndex];
       if (!hill) return tree;
@@ -4046,6 +5760,7 @@ const FoodSystem = {
         delete item.pulseMaxDiamTiles;
         assignFoodPulseParams(item, spec, map.tileSize);
       }
+      foodEnsureWaterFeedState(item);
       return item;
     });
     initDynamicFoodGroups(map);
@@ -4053,10 +5768,12 @@ const FoodSystem = {
       map._foodLavaLakeMax = layout.lavaLakeFoodMax.slice();
     }
     foodEnsureLavaLakeFoodAtInit(map);
+    foodInitRiverStreams(map, map.foodItems);
     seedDynamicFoodItems(map);
     foodBootstrapFruitTreeRegen(map, map.foodItems);
     foodRebuildSpatialGrid(map);
     foodRebuildMushroomBushGrid(map);
+    foodRebuildHealingStoneGrid(map);
     FoodImages.prewarmAll();
     map._foodSpawnQueue = [];
     map._foodLastUpdateMs = performance.now();
@@ -4116,64 +5833,13 @@ const FoodSystem = {
     return this.getViewBounds(camera, screenW, screenH, FOOD_LOAD_MARGIN_PX);
   },
 
-  resolvePlayerMushroomBushCollision(map, x, y, angle, spriteMeta, player) {
+  resolvePlayerMushroomBushCollision(map, x, y, angle, spriteMeta, player, iceSliding, dt, prevX, prevY) {
     const list = map.mushroomBushes;
-    if (!list || !list.length) return { x, y };
-    const ts = map.tileSize || TILE_SIZE;
-    const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
-    const eps = 0.2;
-    const SMOOTH = 0.38;
-    const MAX_PASSES = 18;
-    const margin = contourRadiusWorld + eps + TILE_SIZE * 2;
-    let px = x;
-    let py = y;
-    let knockDx = 0;
-    let knockDy = 0;
-    const isDashing = player && player._dashPeakSpeed > 0;
-    const knockback = isDashing ? MUSHROOM_BUSH_PLAYER_KNOCKBACK_DASH : MUSHROOM_BUSH_PLAYER_KNOCKBACK_RAM;
-    for (let pass = 0; pass < MAX_PASSES; pass++) {
-      const cwx = px;
-      const cwy = py;
-      let totalDx = 0;
-      let totalDy = 0;
-      const nearIdx = foodQueryMushroomBushIndices(
-        map,
-        cwx - margin,
-        cwy - margin,
-        cwx + margin,
-        cwy + margin
-      );
-      for (let ni = 0; ni < nearIdx.length; ni++) {
-        const mb = list[nearIdx[ni]];
-        const body = mushroomBushCollisionCircle(mb, ts);
-        if (Math.hypot(cwx - body.x, cwy - body.y) > body.r + contourRadiusWorld + eps + 8) continue;
-        const push = circleCircleSeparationPush(cwx, cwy, contourRadiusWorld, eps, body);
-        if (!push) continue;
-        totalDx += push.dx;
-        totalDy += push.dy;
-        mushroomBushApplyPlayerHit(mb, push, player);
-        const pm = Math.hypot(push.dx, push.dy);
-        if (pm > 1e-6) {
-          knockDx += (push.dx / pm) * knockback;
-          knockDy += (push.dy / pm) * knockback;
-        }
-      }
-      if (totalDx === 0 && totalDy === 0) break;
-      px += totalDx * SMOOTH;
-      py += totalDy * SMOOTH;
-    }
-    return { x: px, y: py, knockDx, knockDy };
-  },
-
-  /**
-   * Non-edible food: circle collision, move food with player velocity, then separate player.
-   */
-  resolvePlayerNonEdibleFoodCollision(map, x, y, player, timeSec, iceSliding, dt, prevX, prevY) {
-    const items = map.foodItems;
-    if (!items || !items.length || !player) return { x, y };
+    if (!list || !list.length || !player) return { x, y };
     const step = dt != null && dt > 0 ? dt : 1 / 60;
     const ts = map.tileSize || TILE_SIZE;
-    const playerTier = typeof player.getTier === 'function' ? player.getTier() : getTier(player.xp);
+    const playerTier = foodPlayerFeatureTier(player);
+    const canConsume = foodCanConsumeByTier('mushroom_bush', playerTier);
     const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
     const eps = FOOD_PLAYER_COLLISION_EPS;
     const margin = contourRadiusWorld + eps + TILE_SIZE * 2;
@@ -4181,6 +5847,298 @@ const FoodSystem = {
     let py = y;
     const frameDx = prevX != null ? px - prevX : 0;
     const frameDy = prevY != null ? py - prevY : 0;
+    const isDashing = player._dashPeakSpeed > 0;
+    const contactByIdx = new Map();
+
+    const nearIdx = foodQueryMushroomBushIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (!nearIdx.length) return { x, y };
+
+    for (let ni = 0; ni < nearIdx.length; ni++) {
+      const idx = nearIdx[ni];
+      const mb = list[idx];
+      const pushed = mushroomBushPushFromCircle(
+        px,
+        py,
+        contourRadiusWorld,
+        eps,
+        mb,
+        ts,
+        prevX,
+        prevY
+      );
+      if (!pushed.hit) continue;
+      contactByIdx.set(idx, {
+        mb,
+        push: { dx: pushed.totalDx, dy: pushed.totalDy }
+      });
+    }
+
+    let maxSlowRate = 0;
+    let dragged = false;
+    let edibleHitTriggered = false;
+    contactByIdx.forEach(function (hit) {
+      if (canConsume) {
+        if (!edibleHitTriggered && typeof player.triggerMushroomBushSpeedEnvelope === 'function') {
+          player.triggerMushroomBushSpeedEnvelope(isDashing);
+          edibleHitTriggered = true;
+        }
+        const bounced = mushroomBushApplyEdibleBounce(
+          hit.mb,
+          player,
+          px,
+          py,
+          hit.push,
+          !!iceSliding,
+          step,
+          frameDx,
+          frameDy,
+          isDashing,
+          map
+        );
+        if (bounced.moved) dragged = true;
+      } else {
+        const friction = mushroomBushApplyHeavyPhysics(
+          hit.mb,
+          player,
+          px,
+          py,
+          hit.push,
+          !!iceSliding,
+          step,
+          frameDx,
+          frameDy,
+          map
+        );
+        if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
+        if (friction.moved) dragged = true;
+      }
+    });
+
+    if (!contactByIdx.size && !dragged) return { x, y };
+
+    const sepSmooth = isDashing
+      ? FOOD_PLAYER_COLLISION_SMOOTH
+      : dragged
+        ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH
+        : FOOD_PLAYER_COLLISION_SMOOTH;
+    for (let pass = 0; pass < FOOD_PLAYER_COLLISION_MAX_PASSES; pass++) {
+      const cwx = px;
+      const cwy = py;
+      let totalDx = 0;
+      let totalDy = 0;
+      const indices = foodQueryMushroomBushIndices(
+        map,
+        cwx - margin,
+        cwy - margin,
+        cwx + margin,
+        cwy + margin
+      );
+      for (let ni = 0; ni < indices.length; ni++) {
+        const mb = list[indices[ni]];
+        const pushed = mushroomBushPushFromCircle(
+          cwx,
+          cwy,
+          contourRadiusWorld,
+          eps,
+          mb,
+          ts,
+          prevX,
+          prevY
+        );
+        if (!pushed.hit) continue;
+        totalDx += pushed.totalDx;
+        totalDy += pushed.totalDy;
+      }
+      if (totalDx === 0 && totalDy === 0) break;
+      const pushMag = Math.hypot(totalDx, totalDy);
+      if (pass > 0 && pushMag < FOOD_PLAYER_COLLISION_MIN_PASS_PUSH) break;
+      px += totalDx * sepSmooth;
+      py += totalDy * sepSmooth;
+    }
+
+    if (maxSlowRate > 0) {
+      foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+      const keep = 1 - maxSlowRate;
+      player._foodDragMult =
+        player._foodDragMult != null && player._foodDragMult < 1
+          ? Math.min(player._foodDragMult, keep)
+          : keep;
+    }
+
+    return { x: px, y: py };
+  },
+
+  /**
+   * Healing stones: same circle collision as non-edible food, then separate the player.
+   * Stones take a weaker shove than pellets (lower coupling / max slide).
+   */
+  resolvePlayerHealingStoneCollision(map, x, y, player, iceSliding, dt, prevX, prevY) {
+    const list = map.healingStones;
+    if (!list || !list.length || !player) return { x, y };
+    const step = dt != null && dt > 0 ? dt : 1 / 60;
+    const ts = map.tileSize || TILE_SIZE;
+    const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+    const eps = FOOD_PLAYER_COLLISION_EPS;
+    const margin = contourRadiusWorld + eps + TILE_SIZE * 3;
+    let px = x;
+    let py = y;
+    const frameDx = prevX != null ? px - prevX : 0;
+    const frameDy = prevY != null ? py - prevY : 0;
+    const frameMag = Math.hypot(frameDx, frameDy);
+    const forceYield =
+      player._foodUpgradeOverlapGraceUntil != null &&
+      performance.now() < player._foodUpgradeOverlapGraceUntil;
+    const contactByIdx = new Map();
+
+    const nearIdx = foodQueryHealingStoneIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (!nearIdx.length) return { x, y };
+
+    for (let ni = 0; ni < nearIdx.length; ni++) {
+      const idx = nearIdx[ni];
+      const hs = list[idx];
+      const pushed = healingStonePushFromCircle(
+        px,
+        py,
+        contourRadiusWorld,
+        eps,
+        hs,
+        ts,
+        forceYield ? null : prevX,
+        forceYield ? null : prevY
+      );
+      if (!pushed.hit) continue;
+      const pen = Math.hypot(pushed.totalDx, pushed.totalDy);
+      const staticOverlap =
+        forceYield ||
+        (pen >= FOOD_STATIC_OVERLAP_PEN_PX &&
+          (frameMag < 1.5 || pen >= frameMag * 1.35 + FOOD_STATIC_OVERLAP_PEN_PX * 0.35));
+      contactByIdx.set(idx, {
+        hs,
+        push: { dx: pushed.totalDx, dy: pushed.totalDy },
+        staticOverlap
+      });
+    }
+
+    if (!contactByIdx.size) return { x, y };
+
+    let maxSlowRate = 0;
+    let dragged = false;
+    let anyStatic = false;
+    contactByIdx.forEach(function (hit) {
+      if (forceYield && hit.staticOverlap) {
+        anyStatic = true;
+        if (healingStoneYieldFromPlayerOverlap(map, hit.hs, px, py, contourRadiusWorld, eps)) {
+          dragged = true;
+        }
+      }
+      const friction = healingStoneApplyFrictionPhysics(
+        hit.hs,
+        player,
+        px,
+        py,
+        hit.push,
+        !!iceSliding,
+        step,
+        frameDx,
+        frameDy,
+        map
+      );
+      if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
+      if (friction.moved) dragged = true;
+    });
+
+    if (anyStatic) {
+      if (maxSlowRate > 0) {
+        foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+        const keep = 1 - maxSlowRate;
+        player._foodDragMult =
+          player._foodDragMult != null && player._foodDragMult < 1
+            ? Math.min(player._foodDragMult, keep)
+            : keep;
+      }
+      return { x: px, y: py };
+    }
+
+    const smooth = dragged ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH : FOOD_PLAYER_COLLISION_SMOOTH;
+    let sepBudget = Math.max(FOOD_PLAYER_MAX_SEP_PER_FRAME, frameMag + 2);
+    for (let pass = 0; pass < FOOD_PLAYER_COLLISION_MAX_PASSES; pass++) {
+      if (sepBudget <= 0) break;
+      const cwx = px;
+      const cwy = py;
+      let totalDx = 0;
+      let totalDy = 0;
+      const indices = foodQueryHealingStoneIndices(
+        map,
+        cwx - margin,
+        cwy - margin,
+        cwx + margin,
+        cwy + margin
+      );
+      for (let ni = 0; ni < indices.length; ni++) {
+        const hs = list[indices[ni]];
+        const pushed = healingStonePushFromCircle(
+          cwx,
+          cwy,
+          contourRadiusWorld,
+          eps,
+          hs,
+          ts,
+          frameMag < 1.5 ? null : prevX,
+          frameMag < 1.5 ? null : prevY
+        );
+        if (!pushed.hit) continue;
+        totalDx += pushed.totalDx;
+        totalDy += pushed.totalDy;
+      }
+      if (totalDx === 0 && totalDy === 0) break;
+      const pushMag = Math.hypot(totalDx, totalDy);
+      if (pass > 0 && pushMag < FOOD_PLAYER_COLLISION_MIN_PASS_PUSH) break;
+      let applyDx = totalDx * smooth;
+      let applyDy = totalDy * smooth;
+      const applyMag = Math.hypot(applyDx, applyDy);
+      if (applyMag > sepBudget && applyMag > 1e-6) {
+        const s = sepBudget / applyMag;
+        applyDx *= s;
+        applyDy *= s;
+      }
+      px += applyDx;
+      py += applyDy;
+      sepBudget -= Math.hypot(applyDx, applyDy);
+    }
+
+    if (maxSlowRate > 0) {
+      foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+      const keep = 1 - maxSlowRate;
+      player._foodDragMult =
+        player._foodDragMult != null && player._foodDragMult < 1
+          ? Math.min(player._foodDragMult, keep)
+          : keep;
+    }
+
+    return { x: px, y: py };
+  },
+
+  /**
+   * Non-edible food: circle collision, move food with player velocity, then separate player.
+   * Spawn/upgrade overlaps move the food (not the player) to avoid teleports.
+   */
+  resolvePlayerNonEdibleFoodCollision(map, x, y, player, timeSec, iceSliding, dt, prevX, prevY) {
+    const items = map.foodItems;
+    if (!items || !items.length || !player) return { x, y };
+    const step = dt != null && dt > 0 ? dt : 1 / 60;
+    const ts = map.tileSize || TILE_SIZE;
+    const playerTier = foodPlayerFeatureTier(player);
+    const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+    const eps = FOOD_PLAYER_COLLISION_EPS;
+    const margin = contourRadiusWorld + eps + TILE_SIZE * 2;
+    let px = x;
+    let py = y;
+    const frameDx = prevX != null ? px - prevX : 0;
+    const frameDy = prevY != null ? py - prevY : 0;
+    const frameMag = Math.hypot(frameDx, frameDy);
+    const forceYield =
+      player._foodUpgradeOverlapGraceUntil != null &&
+      performance.now() < player._foodUpgradeOverlapGraceUntil;
     const contactByIdx = new Map();
 
     const probeIndices = foodQueryIndices(map, px - margin, py - margin, px + margin, py + margin);
@@ -4199,20 +6157,37 @@ const FoodSystem = {
           map,
           f,
           ts,
-          prevX,
-          prevY
+          forceYield ? null : prevX,
+          forceYield ? null : prevY
         );
         if (!pushed.hit) continue;
+        const pen = Math.hypot(pushed.totalDx, pushed.totalDy);
+        /** Deep overlap vs little approach, or post-upgrade grace: food yields, player stays. */
+        const staticOverlap =
+          forceYield ||
+          (pen >= FOOD_STATIC_OVERLAP_PEN_PX &&
+            (frameMag < 1.5 || pen >= frameMag * 1.35 + FOOD_STATIC_OVERLAP_PEN_PX * 0.35));
         contactByIdx.set(idx, {
           f,
-          push: { dx: pushed.totalDx, dy: pushed.totalDy }
+          push: { dx: pushed.totalDx, dy: pushed.totalDy },
+          staticOverlap,
+          pen
         });
       }
     }
 
+    if (!contactByIdx.size) return { x, y };
+
     let maxSlowRate = 0;
     let dragged = false;
+    let anyStatic = false;
     contactByIdx.forEach(function (hit, idx) {
+      if (hit.staticOverlap) {
+        anyStatic = true;
+        if (foodYieldFromPlayerOverlap(map, hit.f, idx, px, py, contourRadiusWorld, eps)) {
+          dragged = true;
+        }
+      }
       const friction = foodApplyFrictionPhysics(
         hit.f,
         player,
@@ -4231,8 +6206,23 @@ const FoodSystem = {
       }
     });
 
+    /** Keep the player still for spawn/upgrade/deep overlaps; food takes the separation. */
+    if (anyStatic) {
+      if (maxSlowRate > 0) {
+        foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+        const keep = 1 - maxSlowRate;
+        player._foodDragMult =
+          player._foodDragMult != null && player._foodDragMult < 1
+            ? Math.min(player._foodDragMult, keep)
+            : keep;
+      }
+      return { x: px, y: py };
+    }
+
     const smooth = dragged ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH : FOOD_PLAYER_COLLISION_SMOOTH;
+    let sepBudget = Math.max(FOOD_PLAYER_MAX_SEP_PER_FRAME, frameMag + 2);
     for (let pass = 0; pass < FOOD_PLAYER_COLLISION_MAX_PASSES; pass++) {
+      if (sepBudget <= 0) break;
       const cwx = px;
       const cwy = py;
       let totalDx = 0;
@@ -4254,8 +6244,9 @@ const FoodSystem = {
           map,
           f,
           ts,
-          prevX,
-          prevY
+          /** Ignore segment sweeps for deep static overlaps — they cause teleports. */
+          frameMag < 1.5 ? null : prevX,
+          frameMag < 1.5 ? null : prevY
         );
         if (!pushed.hit) continue;
         totalDx += pushed.totalDx;
@@ -4263,8 +6254,19 @@ const FoodSystem = {
       }
 
       if (totalDx === 0 && totalDy === 0) break;
-      px += totalDx * smooth;
-      py += totalDy * smooth;
+      const pushMag = Math.hypot(totalDx, totalDy);
+      if (pass > 0 && pushMag < FOOD_PLAYER_COLLISION_MIN_PASS_PUSH) break;
+      let applyDx = totalDx * smooth;
+      let applyDy = totalDy * smooth;
+      const applyMag = Math.hypot(applyDx, applyDy);
+      if (applyMag > sepBudget && applyMag > 1e-6) {
+        const s = sepBudget / applyMag;
+        applyDx *= s;
+        applyDy *= s;
+      }
+      px += applyDx;
+      py += applyDy;
+      sepBudget -= Math.hypot(applyDx, applyDy);
     }
 
     if (maxSlowRate > 0) {
@@ -4279,7 +6281,7 @@ const FoodSystem = {
     return { x: px, y: py };
   },
 
-  update(map, nowMs, viewBounds, timeSec, povBounds, playerX, playerY) {
+  update(map, nowMs, viewBounds, timeSec, povBounds, player) {
     const items = map.foodItems;
     const flight = WATER_PELLET_SPAWN_FLIGHT_MS;
     const dt =
@@ -4290,6 +6292,10 @@ const FoodSystem = {
     for (let i = 0; i < items.length; i++) {
       const f = items[i];
       if (!f.active || f.landed) continue;
+      if (f.playerSpit) {
+        foodUpdateSpitWaterFlight(map, f, i, dt > 0 ? dt : 1 / 60, nowMs);
+        continue;
+      }
       if (f.spawnStartMs != null) {
         const t = Math.min(1, (nowMs - f.spawnStartMs) / flight);
         const e = 1 - Math.pow(1 - t, 3);
@@ -4306,24 +6312,29 @@ const FoodSystem = {
 
     foodProcessSourceRegenQueues(map, items, nowMs, vb, FOOD_SOURCE_REGEN_PER_FRAME);
     foodProcessFruitTreeTopUp(map, items, nowMs);
+    foodUpdateWaterGrowAnims(items, nowMs);
     foodUpdateItemSlide(map, dt, timeSec);
-    if (foodUpdateMushroomBushSlide(map, dt)) foodRebuildMushroomBushGrid(map);
+    foodUpdateMushroomBushSlide(map, dt);
+    foodUpdateHealingStoneSlide(map, dt);
     foodApplyRiverDrift(map, items, map.mushroomBushes, dt);
+    foodProcessRiverStreamLoop(map, items);
     if (FOOD_HILL_COLLISION_ENABLED && vb) {
       const hvb = foodExpandHillViewBounds(vb);
       const obstacles = foodGetHillObstaclesForView(map, hvb);
       if (obstacles) {
         foodResolveItemsHillCollision(map, items, timeSec, vb, obstacles);
-        if (foodResolveMushroomBushHillCollision(map, vb, obstacles)) {
-          foodRebuildMushroomBushGrid(map);
-        }
+        foodResolveMushroomBushHillCollision(map, vb, obstacles);
+        foodResolveHealingStoneHillCollision(map, vb, obstacles);
       }
     }
     foodProcessOceanRiverMushroomDespawn(map, items, nowMs);
+    foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player);
+    foodProcessMushroomBushRegen(map, nowMs);
+    foodProcessHealingStoneRegen(map, nowMs);
 
     foodTryRespawnMudCarrotPending(map, items, nowMs);
     foodTryRespawnIslandPending(map, items, nowMs);
-    foodTryRespawnPendingInPov(map, povBounds || viewBounds, items, nowMs, playerX, playerY);
+    foodTryRespawnPendingInPov(map, povBounds || viewBounds, items, nowMs, player ? player.x : null, player ? player.y : null);
 
     if (map._foodNextSpawnMs != null && nowMs >= map._foodNextSpawnMs) {
       map._foodNextSpawnMs = nowMs + FOOD_DYNAMIC_SPAWN_POLL_MS;
@@ -4356,54 +6367,83 @@ const FoodSystem = {
         kindsNeeded.add(f.kind);
       }
     }
+    const allItems = map.foodItems;
+    if (allItems) {
+      for (let i = 0; i < allItems.length; i++) {
+        const f = allItems[i];
+        if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+        if (itemFilter && !itemFilter(f)) continue;
+        if (f.playerSpit) continue;
+        kindsNeeded.add(f.kind);
+      }
+    }
     FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
 
     const drawList = indices;
-    if (!drawList) return;
     const buckets = Object.create(null);
-    for (let di = 0; di < drawList.length; di++) {
-      const f = map.foodItems[drawList[di]];
-      if (!f || !f.active) continue;
+    if (drawList) {
+      for (let di = 0; di < drawList.length; di++) {
+        const f = map.foodItems[drawList[di]];
+        if (!f || !f.active) continue;
+        if (itemFilter && !itemFilter(f)) continue;
+        if (f.kind === 'banana' || f.kind === 'coconut') continue;
+        const spec = FOOD_KINDS[f.kind];
+        if (!spec) continue;
+        const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
+        if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
+        const k = f.kind;
+        if (!buckets[k]) buckets[k] = [];
+        buckets[k].push(f);
+      }
+    }
+    for (const kind in buckets) {
+      const list = buckets[kind];
+      for (let i = 0; i < list.length; i++) {
+        foodDrawOneItem(ctx, list[i], map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
+      }
+    }
+    if (allItems) {
+      for (let i = 0; i < allItems.length; i++) {
+        const f = allItems[i];
+        if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+        if (itemFilter && !itemFilter(f)) continue;
+        if (f.playerSpit) continue;
+        if (f.kind === 'banana' || f.kind === 'coconut') continue;
+        const spec = FOOD_KINDS[f.kind];
+        if (!spec) continue;
+        const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
+        if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
+        foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
+      }
+    }
+  },
+
+  drawInFlightFoodItems(ctx, map, camera, timeSec, left, top, right, bottom, playerTier, itemFilter) {
+    const items = map.foodItems;
+    if (!items || !items.length) return;
+    const ts = map.tileSize;
+    const scale = camera.scale;
+    const camX = Math.round(camera.x * 1e4) / 1e4;
+    const camY = Math.round(camera.y * 1e4) / 1e4;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const kindsNeeded = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
       if (itemFilter && !itemFilter(f)) continue;
-      if (f.kind === 'banana' || f.kind === 'coconut') continue;
+      kindsNeeded.add(f.kind);
+    }
+    FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+      if (itemFilter && !itemFilter(f)) continue;
       const spec = FOOD_KINDS[f.kind];
       if (!spec) continue;
       const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
       if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
-      const k = f.kind;
-      if (!buckets[k]) buckets[k] = [];
-      buckets[k].push(f);
-    }
-    for (const kind in buckets) {
-      const spec = FOOD_KINDS[kind];
-      const img = FoodImages.getForTier(kind, playerTier);
-      const list = buckets[kind];
-      for (let i = 0; i < list.length; i++) {
-        const f = list[i];
-        const ext = getFoodWorldHalfExtentsPx(ts, timeSec, f, spec);
-        const sx = (f.x - camX) * scale + screenW / 2;
-        const sy = (f.y - camY) * scale + screenH / 2;
-        const sw = ext.halfW * scale;
-        const sh = ext.halfH * scale;
-        if (img && img.width > 0) {
-          const ang = f.drawAngleRad != null ? f.drawAngleRad : 0;
-          if (spec.noRotate || Math.abs(ang) < 1e-6) {
-            ctx.drawImage(img, sx - sw, sy - sh, sw * 2, sh * 2);
-          } else {
-            ctx.save();
-            ctx.translate(sx, sy);
-            ctx.rotate(ang);
-            ctx.drawImage(img, -sw, -sh, sw * 2, sh * 2);
-            ctx.restore();
-          }
-        } else {
-          const def = FOOD_TYPES[spec.xpKey];
-          ctx.fillStyle = def ? def.color : '#fff';
-          ctx.beginPath();
-          ctx.ellipse(sx, sy, sw, sh, 0, 0, Math.PI * 2);
-          ctx.fill();
-        }
-      }
+      foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
     }
   },
 
@@ -4507,6 +6547,31 @@ const FoodSystem = {
     }, playerTier);
   },
 
+  drawHealingStones(ctx, map, camera, timeSec, left, top, right, bottom) {
+    const ts = map.tileSize;
+    const scale = camera.scale;
+    const camX = Math.round(camera.x * 1e4) / 1e4;
+    const camY = Math.round(camera.y * 1e4) / 1e4;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const list = map.healingStones || [];
+    const hsIndices = foodQueryHealingStoneIndices(map, left, top, right, bottom);
+    for (let ii = 0; ii < hsIndices.length; ii++) {
+      const hs = list[hsIndices[ii]];
+      const half = healingStoneWorldHalfSizePx(ts, hs);
+      if (hs.x + half < left || hs.x - half > right || hs.y + half < top || hs.y - half > bottom) {
+        continue;
+      }
+      const zone = healingStoneZoneAt(map, hs);
+      const kind = healingStoneKindForZone(zone, hs.isVolcano);
+      FoodImages.request(kind);
+      const img = FoodImages.get(kind);
+      const sx = (hs.x - camX) * scale + screenW / 2;
+      const sy = (hs.y - camY) * scale + screenH / 2;
+      drawHealingStoneIcon(ctx, sx, sy, ts, scale, img, hs);
+    }
+  },
+
   drawFruitTrees(ctx, map, camera, timeSec, left, top, right, bottom) {
     const scale = camera.scale;
     const camX = Math.round(camera.x * 1e4) / 1e4;
@@ -4546,6 +6611,44 @@ const FoodSystem = {
     }
   },
 
+  spawnPlayerSpitWaterDrop(map, player, nowMs) {
+    if (!map || !player) return false;
+    const mouth = typeof playerMouthWorldPos === 'function' ? playerMouthWorldPos(player) : null;
+    if (!mouth) return false;
+    const ts = map.tileSize;
+    const timing = foodSpitFlightTiming();
+    const travelPx = timing.travelTiles * ts;
+    const spawnMs = nowMs != null ? nowMs : performance.now();
+    const pickupDelay =
+      typeof SPIT_WATER_PICKUP_DELAY_MS !== 'undefined' ? SPIT_WATER_PICKUP_DELAY_MS : 450;
+    const fromX = mouth.x;
+    const fromY = mouth.y;
+    const dirMag = Math.hypot(mouth.dirX, mouth.dirY) || 1;
+    const dirX = mouth.dirX / dirMag;
+    const dirY = mouth.dirY / dirMag;
+    const targetX = fromX + dirX * travelPx;
+    const targetY = fromY + dirY * travelPx;
+    const item = foodMakeItem('water_drop', fromX, fromY, {
+      groupId: 'player_spit_' + spawnMs,
+      playerSpit: true,
+      landed: false,
+      fromX,
+      fromY,
+      targetX,
+      targetY,
+      spawnStartMs: spawnMs,
+      _spitDirX: dirX,
+      _spitDirY: dirY,
+      _spitTravelPx: travelPx,
+      _spitDist: 0,
+      _spitSpeed: 0,
+      _spitPhase: 'accel'
+    });
+    item._noPickupUntil = spawnMs + timing.totalMs + pickupDelay;
+    map.foodItems.push(item);
+    return true;
+  },
+
   consumeOverlapping(map, player, timeSec, spriteMeta, nowMs) {
     const ts = map.tileSize;
     const px = player.x;
@@ -4560,11 +6663,13 @@ const FoodSystem = {
     if (!indices) return;
     const nowEat = nowMs != null ? nowMs : performance.now();
 
-    const playerTier = typeof player.getTier === 'function' ? player.getTier() : getTier(player.xp);
+    const playerTier = foodPlayerFeatureTier(player);
+    let waterDropGain = 0;
 
     for (let i = 0; i < indices.length; i++) {
       const f = map.foodItems[indices[i]];
       if (!f || !f.active || !f.landed) continue;
+      if (f.playerSpit && f._noPickupUntil != null && nowEat < f._noPickupUntil) continue;
       const spec = FOOD_KINDS[f.kind];
       if (!spec) continue;
       if (!foodCanConsumeByTier(f.kind, playerTier)) continue;
@@ -4575,20 +6680,37 @@ const FoodSystem = {
       const dy = f.y - py;
       if (dx * dx + dy * dy > eatDistSq) continue;
 
-      const def = FOOD_TYPES[spec.xpKey];
-      const xpGain = def ? def.xp : 3;
-      if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xpGain);
-      else if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xpGain);
+      if (typeof grantFoodXp === 'function') grantFoodXp(player, f.kind);
       else {
-        player.xp += xpGain;
-        if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
-        if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
+        const def = FOOD_TYPES[spec.xpKey];
+        const xpGain = def ? def.xp : 3;
+        if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xpGain);
+        else if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xpGain);
+        else {
+          player.xp += xpGain;
+          if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
+          if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
+        }
+      }
+      if (f.kind === 'water_drop') {
+        waterDropGain +=
+          typeof WATER_DROP_DELTA !== 'undefined' ? WATER_DROP_DELTA : 10;
+      }
+      if (f.riverStream) {
+        const band = foodRiverStreamBandById(map, f.riverStream);
+        if (band) foodRespawnRiverStreamItemAtHead(map, f, band, indices[i]);
+        continue;
       }
       f.active = false;
       foodGridRemoveItem(map, indices[i]);
       if (foodIsSourceAttachedItem(f)) {
         foodScheduleSourceRegen(map, f, nowEat, spec);
       } else if (foodIsMudCarrotItem(f)) {
+        map._foodMudCarrotPending.push(f);
+        foodScheduleMudCarrotRespawnDelay(map, nowEat);
+      } else if (foodIsMudMushroomItem(f)) {
+        f._mudIndex = foodParseMudMushGroupId(f.groupId);
+        f._mudMushKind = f.kind;
         map._foodMudCarrotPending.push(f);
         foodScheduleMudCarrotRespawnDelay(map, nowEat);
       } else if (foodIsIslandItem(f)) {
@@ -4604,5 +6726,28 @@ const FoodSystem = {
         foodSchedulePovRespawnDelay(map, nowEat);
       }
     }
+
+    if (waterDropGain > 0 && typeof playerApplyWaterDropGain === 'function') {
+      playerApplyWaterDropGain(player, waterDropGain);
+    }
+  },
+
+  resolveUpgradeNonEdibleOverlaps(map, player) {
+    foodResolveUpgradeNonEdibleOverlaps(map, player);
+  },
+
+  processHealingStoneContactForPlayer(map, player, nowMs, dt) {
+    foodProcessHealingStoneContact(map, player, nowMs, dt);
   }
 };
+
+if (typeof window !== 'undefined') {
+  window.__foodGpu = {
+    foodQueryIndices,
+    FoodImages,
+    FOOD_KINDS,
+    getFoodWorldMaxRadiusPx,
+    getFoodWorldHalfExtentsPx,
+    foodCanConsumeByTier
+  };
+}
