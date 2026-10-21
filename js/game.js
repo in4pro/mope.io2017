@@ -16,6 +16,22 @@ function formatAnimalName(key) {
     .replace(/_/g, ' ').trim();
 }
 
+document.addEventListener(
+  'contextmenu',
+  e => {
+    e.preventDefault();
+    e.stopPropagation();
+  },
+  true
+);
+document.addEventListener(
+  'auxclick',
+  e => {
+    if (e.button === 2) e.preventDefault();
+  },
+  true
+);
+
 const canvas = document.getElementById('game-canvas');
 if (!canvas) {
   document.body.innerHTML = '<div style="color:#fff;padding:20px;font-family:sans-serif">Error: game-canvas element not found. Check that index.html is loaded correctly.</div>';
@@ -41,6 +57,13 @@ const TEMP_DISABLE_MINIMAP = false;
 const HUD_BAR_HEIGHT_RATIO = 0.030075188;
 const HUD_XP_BAR_WIDTH_RATIO = 0.901538462;
 const HUD_WATER_BAR_WIDTH_RATIO = 0.236538462;
+/** Ability square from 1024×573 reference: left 16, top 502, 50×49 (bottom 22). */
+const HUD_ABILITY_LEFT_RATIO = 16 / 1024;
+const HUD_ABILITY_BOTTOM_RATIO = 22 / 573;
+const HUD_ABILITY_WIDTH_RATIO = 50 / 1024;
+const HUD_ABILITY_HEIGHT_RATIO = 49 / 573;
+const HUD_DIVE_SIZE_DIVISOR = 1.5;
+const HUD_DIVE_GAP_PX = 6;
 if (minimapCanvas && TEMP_DISABLE_MINIMAP) {
   minimapCanvas.style.display = 'none';
 } else if (minimapCanvas) {
@@ -51,6 +74,7 @@ if (minimapCanvas && TEMP_DISABLE_MINIMAP) {
 function layoutHudBars() {
   const waterBar = document.getElementById('water-bar');
   const xpBar = document.getElementById('xp-bar');
+  const abilitySlot = document.getElementById('ability-slot');
   if (!waterBar || !xpBar) return;
   const w = canvas.clientWidth || canvas.width;
   const h = canvas.clientHeight || canvas.height;
@@ -59,6 +83,92 @@ function layoutHudBars() {
   xpBar.style.height = barH + 'px';
   waterBar.style.width = w * HUD_WATER_BAR_WIDTH_RATIO + 'px';
   xpBar.style.width = w * HUD_XP_BAR_WIDTH_RATIO + 'px';
+  if (abilitySlot) {
+    layoutAbilityAndDiveSlots(w, h, hudLayoutPlayer());
+  }
+}
+
+function playerShowsAbilitySlot(player) {
+  if (!player || typeof getAnimalTier !== 'function') return false;
+  return getAnimalTier(player.animal) > 1;
+}
+
+function hudLayoutPlayer() {
+  try {
+    return game.player;
+  } catch (e) {
+    return null;
+  }
+}
+
+function playerAbilityCooldownActive(player, nowMs) {
+  if (!player || !player._abilityCooldownUntilMs) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return now < player._abilityCooldownUntilMs;
+}
+
+function playerCrabOrTurtleHudDivePrimary(map, player) {
+  if (!map || !player) return false;
+  if (playerCrabOrTurtleShellEligible(map, player)) return false;
+  return playerIsInDiveWater(player, map);
+}
+
+function playerHudSlotsSwapped(player, nowMs) {
+  if (playerIsCrabOrTurtle(player)) {
+    try {
+      return playerCrabOrTurtleHudDivePrimary(game.map, player);
+    } catch (e) {
+      return false;
+    }
+  }
+  if (!playerShowsAbilitySlot(player) || !playerAbilityCooldownActive(player, nowMs)) return false;
+  try {
+    return !!(game.map && playerIsInDiveWater(player, game.map));
+  } catch (e) {
+    return false;
+  }
+}
+
+function applyHudSlotRect(el, rect) {
+  if (!el || !rect) return;
+  el.style.left = rect.left + 'px';
+  el.style.bottom = rect.bottom + 'px';
+  el.style.width = rect.w + 'px';
+  el.style.height = rect.h + 'px';
+}
+
+function layoutAbilityAndDiveSlots(w, h, player, nowMs) {
+  const abilitySlot = document.getElementById('ability-slot');
+  const diveSlot = document.getElementById('dive-slot');
+  const abilityW = w * HUD_ABILITY_WIDTH_RATIO;
+  const abilityH = h * HUD_ABILITY_HEIGHT_RATIO;
+  const abilityLeft = w * HUD_ABILITY_LEFT_RATIO;
+  const abilityBottom = h * HUD_ABILITY_BOTTOM_RATIO;
+  const aboveAbility = playerShowsAbilitySlot(player);
+  const diveW = aboveAbility ? abilityW / HUD_DIVE_SIZE_DIVISOR : abilityW;
+  const diveH = aboveAbility ? abilityH / HUD_DIVE_SIZE_DIVISOR : abilityH;
+  const abilityRect = {
+    left: abilityLeft,
+    bottom: abilityBottom,
+    w: abilityW,
+    h: abilityH
+  };
+  const diveRect = {
+    left: aboveAbility ? abilityLeft + (abilityW - diveW) / 2 : abilityLeft,
+    bottom: aboveAbility ? abilityBottom + abilityH + HUD_DIVE_GAP_PX : abilityBottom,
+    w: diveW,
+    h: diveH
+  };
+  const swap = playerHudSlotsSwapped(player, nowMs);
+  if (abilitySlot) {
+    applyHudSlotRect(abilitySlot, swap ? diveRect : abilityRect);
+    abilitySlot.classList.toggle('hud-slot-swapped', swap);
+  }
+  if (diveSlot) {
+    applyHudSlotRect(diveSlot, swap ? abilityRect : diveRect);
+    diveSlot.classList.toggle('dive-slot-full', !aboveAbility && !swap);
+    diveSlot.classList.toggle('hud-slot-swapped', swap);
+  }
 }
 
 function resize() {
@@ -337,6 +447,31 @@ const PlayerSprite = {
   }
 };
 
+const AbilityImages = {
+  _imgs: {},
+  _loading: {},
+  path(name) {
+    return 'animals/abilities/' + name + '.png';
+  },
+  get(name) {
+    return this._imgs[name] || null;
+  },
+  load(name) {
+    if (!name || this._imgs[name] || this._loading[name]) return;
+    this._loading[name] = true;
+    const img = new Image();
+    img.onload = () => {
+      this._imgs[name] = img;
+      delete this._loading[name];
+    };
+    img.onerror = () => {
+      delete this._loading[name];
+      console.warn('AbilityImages failed to load:', name);
+    };
+    img.src = this.path(name);
+  }
+};
+
 const MIN_SCALE = 0.25;  // capped zoom-out to avoid excessive tile draw cost
 const MAX_SCALE = typeof CAMERA_MAX_SCALE !== 'undefined' ? CAMERA_MAX_SCALE : 3;
 const ZOOM_FACTOR = 1.12;
@@ -418,12 +553,43 @@ function updateCameraPositionLerp(nowMs) {
   game.camera.x = lerp.fromX + (lerp.toX - lerp.fromX) * eased;
   game.camera.y = lerp.fromY + (lerp.toY - lerp.fromY) * eased;
   if (t >= 1) {
-    game.camera.x = game.player.x;
-    game.camera.y = game.player.y;
+    syncGameplayCameraToPlayer();
     game.camera.posLerp = null;
     return true;
   }
   return false;
+}
+
+function clearPlayerHillPinchHold(player) {
+  if (!player) return;
+  player._riverHillPinched = false;
+  player._pinchHoldX = null;
+  player._pinchHoldY = null;
+  player._pinchLastDx = null;
+  player._pinchLastDy = null;
+}
+
+function holdPlayerInHillPinch(player, x, y) {
+  if (!player) return;
+  player._riverHillPinched = true;
+  if (player._pinchHoldX == null) {
+    player._pinchHoldX = x;
+    player._pinchHoldY = y;
+  }
+}
+
+function setPlayerHillPinchHold(player, x, y) {
+  if (!player) return;
+  player._riverHillPinched = true;
+  player._pinchHoldX = x;
+  player._pinchHoldY = y;
+}
+
+function syncGameplayCameraToPlayer() {
+  const p = game.player;
+  if (!p) return;
+  game.camera.x = p.x;
+  game.camera.y = p.y;
 }
 
 /** Render camera — must match player position when the sprite is center-locked. */
@@ -440,12 +606,15 @@ const game = {
   keys: {},
   mouse: { x: 0, y: 0, worldX: 0, worldY: 0 },
   mouseLeftHeld: false,
+  mouseRightHeld: false,
   mouseInitialized: false,
   lastTime: 0,
   upgradeUI: null,
   cameraScaleInitialized: false,
   ready: false,
   floatingMessage: null,  // { text, until } - drawn above player in world
+  chatBubble: null,       // { text, until } - opaque chat box above health bar
+  causeWaves: [],         // killer whale Cause Wave entities in world space
   /** When true, minimap draws chunk border grid (see /sb, /hb). */
   showMinimapChunkBorders: false,
   /** When true, minimap draws resource-spawner tier (1–3) on each chunk (see /st, /ht). */
@@ -624,7 +793,8 @@ const DASH_WATER_COOLDOWN_SEC = 0.3;
 /** In water/mud, land animals refill just above continuous dash water loss. */
 const WATER_REFILL_PER_SEC = DASH_WATER_LOSS_PER_SEC * 1.1;
 const WATER_MUD_REFILL_PER_SEC = DASH_WATER_LOSS_PER_SEC * 0.72;
-const WATER_OCEAN_LAND_DRAIN_PER_SEC = 100 / 12;
+/** Ocean animals on dry land: full water bar empties in this many seconds (amphibious exempt). */
+const WATER_OCEAN_LAND_DRAIN_PER_SEC = 100 / 8;
 const WATER_OCEAN_REFILL_PER_SEC = 100 / 10;
 const WATER_OCEAN_MUD_REFILL_PER_SEC = 100 / 20;
 const WATER_DROP_DELTA = 5;
@@ -634,9 +804,13 @@ const WATER_DASH_MIN = 15;
 const SPIT_WATER_TRAVEL_TILES = 4;
 const SPIT_WATER_FLIGHT_MS = 420;
 /** Soft stop after the drop has traveled its flight distance. */
-const SPIT_WATER_DECEL_MS = 140;
+const SPIT_WATER_DECEL_MS = 320;
+/** Red blink overlay when an HP entity takes damage. */
+const DAMAGE_FLASH_DURATION_MS = 250;
 /** Minimum ms between spit attempts (prevents double-spit on a single tap). */
 const SPIT_WATER_COOLDOWN_MS = 180;
+/** Food vacuumed into mouth (elephant trunk ability). */
+const MOUTH_PULL_FLIGHT_MS = 280;
 const LOW_WATER_INDICATOR_BELOW_OFFSET_PX = 6;
 const LOW_WATER_INDICATOR_COLOR = '#4a6ed1';
 const LOW_WATER_INDICATOR_RADIUS_PX = 10;
@@ -644,6 +818,234 @@ const LOW_WATER_INDICATOR_RADIUS_PX = 10;
 const HEALING_STONE_AURA_RING_COLOR = '#80046d';
 const HEALING_STONE_AURA_MASK_RGBA = 'rgba(128, 4, 109, 0.14)';
 const HEALING_STONE_AURA_FADE_SEC = 0.5;
+/** Dive bubbles: same fade as the healing-stone mask. Unlisted animals keep the 6s (2× ocean-on-land) air bar. */
+const DIVING_COOLDOWN_SEC = 2;
+/** Mole Dig: same underground state as a water dive, on dry ground. */
+const MOLE_DIG_DURATION_SEC = 12;
+const MOLE_DIG_COOLDOWN_MS = 8000;
+const MOLE_DIG_BUBBLE_COLOR = '#866a34';
+const DONKEY_KICK_EXTEND_MS = 140;
+const DONKEY_KICK_HOLD_MS = 250;
+const DONKEY_KICK_FADE_MS = 200;
+const DONKEY_ABILITY_COOLDOWN_MS = 5000;
+const DONKEY_KICK_CIRCLE_ALPHA = 0.08;
+const DONKEY_KICK_IMAGE_SCALE = 1.6;
+const DONKEY_KICK_SLOW_SEC = 0.2;
+const DONKEY_KICK_CRAWL_TILES = 0.85;
+const DONKEY_KICK_END_INSET = 0.2;
+const ROAR_STYLE_ABILITY_COOLDOWN_MS = 8000;
+const ROAR_STYLE_RADIUS_TILES = 3;
+const ROAR_STYLE_CIRCLE_ALPHA = DONKEY_KICK_CIRCLE_ALPHA;
+const ROAR_STYLE_EXTEND_MS = 380;
+const ROAR_STYLE_HOLD_MS = 750;
+const ROAR_STYLE_FADE_MS = 200;
+const ROAR_STYLE_ANIMALS = {
+  lion: { slotLabel: 'Roar', chatLines: ['RAWR!!'] },
+  hippo: { slotLabel: 'Loud Noise', chatLines: ['GROAN!', 'GROOAAN!', 'Grrroooooan!'] },
+  wolverine: { slotLabel: 'Growl', chatLines: ['GROWL!'] }
+};
+const CAUSE_WAVE_ABILITY_COOLDOWN_MS = 8000;
+const CAUSE_WAVE_TRAVEL_MS = 5000;
+const CAUSE_WAVE_FADEIN_MS = 320;
+const CAUSE_WAVE_FADEOUT_MS = 650;
+const CAUSE_WAVE_SPEED_TILES = 2.48;
+const CAUSE_WAVE_START_SCALE = 0.42;
+const CAUSE_WAVE_END_SCALE = 0.96;
+const CAUSE_WAVE_BASE_WIDTH_TILES = 2.85;
+const CAUSE_WAVE_SIDE_TILT_RAD = (15 * Math.PI) / 180;
+const CAUSE_WAVE_IMG_W = 185;
+const CAUSE_WAVE_IMG_H = 185;
+const CAUSE_WAVE_HIT_ALPHA = 28;
+const CAUSE_WAVE_PLAYER_SLOW_MS = 1000;
+const CAUSE_WAVE_SLOW_BLEND_SEC = CAUSE_WAVE_PLAYER_SLOW_MS / 1000;
+const CAUSE_WAVE_SLOW_SPEED_FRAC = 0.62;
+const CAUSE_WAVE_SMOOTH_RECOVER_MS = 520;
+let causeWaveHitMask = null;
+const EXTRA_BOOST_COOLDOWN_MS = 4000;
+const EXTRA_BOOST_DURATION_SEC = 1.35;
+const EXTRA_BOOST_PEAK_SPEED_TILES = 5.2;
+const EXTRA_BOOST_RAMP_UP_SEC = 0.09;
+/** Dim hit-zone circle vs full contour outer radius (cheetah / snow leopard use 1). */
+const EXTRA_BOOST_DIM_RADIUS_MULT = {
+  seahorse: 0.62,
+  /** Slightly smaller dim circle than seahorse. */
+  trout: 0.55
+};
+
+function getExtraBoostDimRadiusMult(animal) {
+  const m = EXTRA_BOOST_DIM_RADIUS_MULT[animal];
+  return m != null ? m : 1;
+}
+const ZEBRA_KICK_LEGS = [
+  { anchorDeg: 45, rotateDeg: 45 },
+  { anchorDeg: -45, rotateDeg: -45 }
+];
+const ZEBRA_KICK_IMAGE_SCALE = 1.28;
+const ZEBRA_KICK_ANCHOR_INSET = 0.1;
+const ZEBRA_KICK_STOP_EXTEND = 0.52;
+const ZEBRA_KICK_CIRCLE_RADIUS_MULT = 0.5;
+const BLUE_WHALE_TAIL_IMAGE_SCALE = 1.65;
+/** Dim ability hit zone on blue whale tail slap and elephant trunk feast circle. */
+const ABILITY_AOE_CIRCLE_RADIUS_MULT = 1.12;
+const ELEPHANT_TRUNK_IMAGE_SCALE = 1.38;
+const ELEPHANT_TRUNK_ANCHOR_INSET = 0.12;
+const ELEPHANT_TRUNK_REACH_INNER_MULT = 0.22;
+const ELEPHANT_TRUNK_SWING_DEG = 20;
+const CHARGE_ABILITY_ANIMALS = {
+  muskox: 'muskox_ability',
+  swordfish: 'swordfish_ability',
+  rhino: 'rhino_ability'
+};
+const CHARGE_ABILITY_DURATION_MS = 4000;
+const CHARGE_ABILITY_COOLDOWN_MS = 5000;
+const CHARGE_ABILITY_SPEED_MULT = 3;
+const CHARGE_ABILITY_BLEND_MS = 280;
+const PUFFERFISH_INFLATE_IMAGE = 'pufferfish_ability';
+const PUFFERFISH_INFLATE_MS = 380;
+const PUFFERFISH_INFLATED_HOLD_MS = 8000;
+const PUFFERFISH_INFLATE_COOLDOWN_MS = 6000;
+const PUFFERFISH_INFLATE_SCALE_MULT = 1.85;
+const PUFFERFISH_INFLATE_SPEED_MULT = 0.38;
+const PUFFERFISH_INFLATE_INPUT_GRACE_MS = 120;
+const SHELL_ABILITY_IMAGES = { crab: 'crab_ability', turtle: 'turtle_ability' };
+const SHELL_TUCK_MS = 360;
+const TURTLE_SHELL_TUCK_MS = 250;
+const SHELL_SPEED_MULT = 0.25;
+const SHELL_INPUT_GRACE_MS = 120;
+/** Extra tuck past measured ability limbs so the composite meets turtle_ability.png. */
+const TURTLE_SHELL_EXTRA_TUCK_FRAC = 0.22;
+/** Normalized layout: limbs lerp to turtle_ability.png; shell stays fixed (ability shell pose). */
+const TURTLE_SHELL_LIMBS = {
+  headSrc: { x: 130 / 500, y: 392 / 500, w: 240 / 500, h: 108 / 500 },
+  tailSrc: { x: 178 / 500, y: 0, w: 144 / 500, h: 94 / 500 },
+  base: {
+    head: { cx: 0.499, cy: 0.895, hw: 166 / 500 / 2, hh: 104 / 500 / 2 },
+    tail: { cx: 0.499, cy: 0.089, hw: 104 / 500 / 2, hh: 90 / 500 / 2 }
+  },
+  shelled: {
+    head: { cx: 0.5081, cy: 0.8378, hw: 51 / 185 / 2, hh: 15 / 185 / 2 },
+    tail: { cx: 0.4973, cy: 0.1351, hw: 31 / 185 / 2, hh: 13 / 185 / 2 }
+  },
+  shelledAnchor: {
+    head: { cx: 0.5081, cy: 0.814, hw: 51 / 185 / 2 * 0.8, hh: 15 / 185 / 2 * 0.8 },
+    tail: { cx: 0.4973, cy: 0.152, hw: 31 / 185 / 2 * 0.8, hh: 13 / 185 / 2 * 0.8 }
+  }
+};
+let turtleShellOnlyCanvas = null;
+let turtleShellOnlyCanvasKey = '';
+/** Crab claws: full crop rotates + slides so finger aim/position match crab_ability (body stays fixed). */
+const CRAB_SHELL_BODY_DISK_RX = 0.36;
+const CRAB_SHELL_BODY_DISK_RY = 0.36;
+const CRAB_SHELL_FINGER_TOP_Y = 0.19;
+const CRAB_SHELL_FINGER_BOTTOM_Y = 0.81;
+/** Gentle slide + spin toward crab_ability (orbit pivot, no teleport / no snap phases). */
+const CRAB_SHELL_CLAW_TUCK_DEG = 64;
+const CRAB_SHELL_CLAW_NUDGE = 0.78;
+/** Right-claw tuck only; left claw mirrors this motion across sprite vertical center. */
+const CRAB_SHELL_CLAW_TUCK = {
+  transCx: 0.272,
+  transCy: 0.922,
+  rotDeg: CRAB_SHELL_CLAW_TUCK_DEG
+};
+/** Reference centroids inside each claw crop (sprite 0–1) for mirrored left-claw solve. */
+const CRAB_SHELL_CLAW_MIRROR_REF = {
+  topCentroid: { x: 0.5537969063643877, y: 0.08907427087023263 },
+  bottomCentroid: { x: 0.5343505698860228, y: 0.909995200959808 }
+};
+const CRAB_SHELL_CLAWS = {
+  top: {
+    base: {
+      drawSrc: { x: 0.365, y: 0, w: 0.315, h: 0.168 },
+      pivotCx: 0.5,
+      pivotCy: 0.14
+    }
+  },
+  bottom: {
+    base: {
+      drawSrc: { x: 0.345, y: 0.835, w: 0.318, h: 0.158 },
+      pivotCx: 0.5,
+      pivotCy: 0.86
+    }
+  }
+};
+/** Both eyes move as one sprite; `src` is the origin hole, `drawSrc` includes soft edges (nothing clipped). */
+const CRAB_SHELL_EYE_SPRITE = {
+  key: 'eyes',
+  base: {
+    src: { x: 0.294, y: 0.212, w: 0.244, h: 0.58 },
+    drawSrc: { x: 0.288, y: 0.172, w: 0.256, h: 0.624 }
+  },
+  ability: {
+    src: { x: 0.227, y: 0.286, w: 0.173, h: 0.411 },
+    drawSrc: { x: 0.221, y: 0.248, w: 0.185, h: 0.455 }
+  }
+};
+const CRAB_SHELL_CARAPACE_FILL_RGB = [190, 35, 7];
+/** Pad origin fill only (not the moving eye draw crop). */
+const CRAB_SHELL_EYE_FILL_PAD = 0.014;
+const CRAB_SHELL_CANVAS_CACHE_VER = 'finger-v19';
+let crabBodyOnlyCanvas = null;
+let crabBodyOnlyCanvasKey = '';
+const crabClawPartCanvasCache = Object.create(null);
+/** Max shove speed when surfacing inside a hill/rock/solid (tiles/sec). */
+const DIVE_UNSTUCK_SPEED_TILES = 7;
+const DIVING_AIR_DEFAULT_DURATION_SEC = 6;
+const DIVING_AIR_DURATION_SEC = {
+  octopus: 16,
+  rhino: 16,
+  wolverine: 16,
+  dragon: 16,
+  elephant: 48,
+  mammoth: 48,
+  crocodile: 60,
+  shark: 60,
+  hippo: 72,
+  killer_whale: 72,
+  blue_whale: 72,
+  kraken: 96
+};
+
+function getDivingAirDrainPerSec(animal) {
+  const duration = DIVING_AIR_DURATION_SEC[animal] || DIVING_AIR_DEFAULT_DURATION_SEC;
+  return 100 / duration;
+}
+const DIVING_VISUAL_FADE_SEC = 0.32;
+/** Lava pops use `time * 5.5`; slightly slower so diagonals stay in sync but pulse less often. */
+const DIVING_PULSE_TSPOTS = 4.4;
+const DIVING_PULSE_SIN_SCALE = 0.9;
+const DIVING_FILL = '#3A7FC1';
+/** Circles from diving.png, offsets from the 200×200 image center. TL–BR phase 0, TR–BL phase π.
+ *  Large dots = pulse max, small dots = pulse min. Positions are pushed out, then the cluster
+ *  is scaled down so max pulse still fits inside the inner contour circle. */
+const DIVING_CIRCLE_R_MAX = 41.5;
+const DIVING_CIRCLE_R_MIN = 29.5;
+const DIVING_CIRCLE_SPREAD = 1.28;
+const BLUE_WHALE_DIVE_DOT_COLOR = '#1f2b62';
+/** Sprite-space center of the black body dot on blue_whale.png (500×500). */
+const BLUE_WHALE_DIVE_DOT_OFFSET = { x: -0.5, y: 78.5 };
+const BLUE_WHALE_DIVE_DOT_R = 16.5;
+const KILLER_WHALE_DIVE_DOT_COLOR = '#504b4c';
+/** Sprite-space center of the gray body dot on killer_whale.png (500×500). */
+const KILLER_WHALE_DIVE_DOT_OFFSET = { x: 1.5, y: 32.5 };
+const KILLER_WHALE_DIVE_DOT_R = 18.83;
+/** shark_fin.png as a vector so rotation stays sharp. Local px around the fin bbox center. */
+const SHARK_FIN_COLOR = '#8C92BF';
+const SHARK_FIN_WIDTH_MULT = 1.24;
+const SHARK_FIN_LOCAL = [
+  { x: -33.5, y: -65.5 },
+  { x: -33.5, y: 64.5 },
+  { x: 33.5, y: 64.5 }
+];
+const DIVING_CIRCLES = [
+  { x: -50.51, y: -48.5, phase: 0 },
+  { x: 60.99, y: -48.51, phase: Math.PI },
+  { x: -55.5, y: 54.03, phase: Math.PI },
+  { x: 50.5, y: 53.5, phase: 0 }
+];
+const DIVING_IMAGE_EXTENT = DIVING_CIRCLES.reduce(function (max, c) {
+  const extent = Math.hypot(c.x, c.y) * DIVING_CIRCLE_SPREAD + DIVING_CIRCLE_R_MAX;
+  return extent > max ? extent : max;
+}, 0);
 const SPIT_WATER_PICKUP_DELAY_MS = 450;
 /** Tier ≥ 7 mushroom bush: match tier < 7 food-drag top speed (1 − FOOD_PLAYER_SLOW_RAM). */
 const MUSHROOM_BUSH_EDIBLE_DRAG_KEEP = 0.76;
@@ -765,15 +1167,61 @@ function playerTakesLavaDamage(player, map) {
   return typeof map.isLava === 'function' ? map.isLava(player.x, player.y) : false;
 }
 
+function playerIncomingDamageMult(player, nowMs) {
+  if (!playerShellAbilityActive(player)) return 1;
+  const blend = getShellSpeedBlend(
+    player._abilityFx,
+    nowMs != null ? nowMs : performance.now(),
+    player.animal
+  );
+  if (blend <= 0.001) return 1;
+  return 1 - 0.5 * Math.min(1, blend);
+}
+
 function getHealthDamageChunk(player) {
   if (!player || !(player.health > 0)) return 0;
-  return Math.min(player.health, HEALTH_DAMAGE_PER_TICK);
+  const chunk = Math.min(player.health, HEALTH_DAMAGE_PER_TICK);
+  return chunk * playerIncomingDamageMult(player, performance.now());
+}
+
+function startEntityDamageFlash(entity, nowMs) {
+  if (!entity) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  entity._damageFlashStartMs = now;
+  entity._damageFlashUntilMs = now + DAMAGE_FLASH_DURATION_MS;
+}
+
+function getEntityDamageFlashAlpha(entity, nowMs) {
+  if (!entity || entity._damageFlashUntilMs == null) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  const start = entity._damageFlashStartMs || now;
+  const duration = DAMAGE_FLASH_DURATION_MS;
+  const elapsed = now - start;
+  if (elapsed >= duration || elapsed < 0) return 0;
+  const t = elapsed / duration;
+  const peak = 0.52;
+  if (t < 0.38) return (t / 0.38) * peak;
+  return (1 - (t - 0.38) / 0.62) * peak;
+}
+
+/** Red hurt mask inside the inner collision disk (inside the green contour ring). */
+function drawEntityDamageFlashRing(ctx, cx, cy, innerRadiusPx, alpha) {
+  if (alpha <= 0.001 || !(innerRadiusPx > 0)) return;
+  const r = innerRadiusPx * 0.94;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.fillStyle = 'rgba(220, 36, 36, 0.88)';
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }
 
 function playerStartLavaDamagePulse(player) {
   if (!player || player.maxHealth <= 0 || player._died) return;
   const chunk = getHealthDamageChunk(player);
   if (!(chunk > 0)) return;
+  startEntityDamageFlash(player, performance.now());
   const maxH = player.maxHealth;
   const startRatio = Math.max(0, Math.min(1, player.health / maxH));
   const endRatio = Math.max(0, Math.min(1, (player.health - chunk) / maxH));
@@ -1021,15 +1469,10 @@ function drawHealingStoneContactAuraMask(
   ctx.restore();
 }
 
-function drawPlayerHealthBar(ctx, player, camera, timeSec) {
-  if (!player || player._died || isDeathSpectating()) return;
-  const now = performance.now();
-  const alpha = getHealthBarAlpha(player, now);
-  /** Keep fill anim in sync even on the first fade frame (alpha may be ~0). */
-  const fillRatio = updatePlayerHealthBarFill(player, now);
-  if (alpha <= 0.001 || player.maxHealth <= 0) return;
-  const sx = (player.x - camera.x) * camera.scale + ctx.canvas.width / 2;
-  const sy = (player.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+function getPlayerHealthBarLayout(player, camera, canvasW, canvasH, timeSec) {
+  if (!player || !camera) return null;
+  const sx = (player.x - camera.x) * camera.scale + canvasW / 2;
+  const sy = (player.y - camera.y) * camera.scale + canvasH / 2;
   const img = typeof PlayerSprite !== 'undefined' ? PlayerSprite.getImage(player.animal) : null;
   const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
   const visualTiles = getPlayerEffectiveVisualTileScale(player);
@@ -1051,15 +1494,109 @@ function drawPlayerHealthBar(ctx, player, camera, timeSec) {
   const barH = Math.max(4, barW * getHealthBarHeightToLength(player));
   const barX = sx - barW / 2;
   const barY = sy - outerR - barH - HEALTH_BAR_ABOVE_GAP_SCREEN_PX;
+  return { sx, sy, innerR, outerR, barX, barY, barW, barH };
+}
+
+function drawPlayerHealthBar(ctx, player, camera, timeSec) {
+  if (!player || player._died || isDeathSpectating()) return;
+  const now = performance.now();
+  const alpha = getHealthBarAlpha(player, now);
+  /** Keep fill anim in sync even on the first fade frame (alpha may be ~0). */
+  const fillRatio = updatePlayerHealthBarFill(player, now);
+  if (alpha <= 0.001 || player.maxHealth <= 0) return;
+  const layout = getPlayerHealthBarLayout(
+    player,
+    camera,
+    ctx.canvas.width,
+    ctx.canvas.height,
+    timeSec
+  );
+  if (!layout) return;
 
   ctx.save();
   ctx.globalAlpha = alpha;
   ctx.fillStyle = HEALTH_BAR_TRACK_RGBA;
-  ctx.fillRect(barX, barY, barW, barH);
+  ctx.fillRect(layout.barX, layout.barY, layout.barW, layout.barH);
   if (fillRatio > 0) {
     ctx.fillStyle = HEALTH_BAR_FILL_RGBA;
-    ctx.fillRect(barX, barY, barW * fillRatio, barH);
+    ctx.fillRect(layout.barX, layout.barY, layout.barW * fillRatio, layout.barH);
   }
+  ctx.restore();
+}
+
+const CHAT_BUBBLE_BG = '#08992f';
+const CHAT_BUBBLE_TEXT = '#e6c34a';
+const CHAT_BUBBLE_DURATION_MS = 5200;
+const CHAT_BUBBLE_FADE_MS = 700;
+const CHAT_BUBBLE_PAD_X = 10;
+const CHAT_BUBBLE_PAD_Y = 3;
+const CHAT_BUBBLE_ABOVE_BODY_PX = 20;
+const CHAT_BUBBLE_FONT_PX = 24;
+const CHAT_BUBBLE_RADIUS = 0;
+const CHAT_INPUT_ABOVE_CENTER_PX = 46;
+const CHAT_INPUT_WIDTH_TO_ANIMAL = 1.7;
+const CHAT_INPUT_MIN_W = 180;
+const CHAT_INPUT_MAX_W = 520;
+const CHAT_INPUT_HEIGHT_TO_ANIMAL = 0.28;
+const CHAT_INPUT_MIN_H = 32;
+const CHAT_INPUT_MAX_H = 46;
+
+function showPlayerChatBubble(text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) return;
+  game.chatBubble = {
+    text: trimmed,
+    until: performance.now() + CHAT_BUBBLE_DURATION_MS
+  };
+}
+
+function fillChatRoundRect(ctx, x, y, w, h, r) {
+  const radius = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(x, y, w, h, radius);
+  } else {
+    ctx.rect(x, y, w, h);
+  }
+  ctx.fill();
+}
+
+function drawPlayerChatBubble(ctx, player, camera, timeSec) {
+  const bubble = game.chatBubble;
+  if (!bubble || !player || player._died) {
+    if (bubble && (!player || player._died)) game.chatBubble = null;
+    return;
+  }
+  const now = performance.now();
+  if (now >= bubble.until) {
+    game.chatBubble = null;
+    return;
+  }
+  const layout = getPlayerHealthBarLayout(
+    player,
+    camera,
+    ctx.canvas.width,
+    ctx.canvas.height,
+    timeSec
+  );
+  if (!layout) return;
+  const timeLeft = bubble.until - now;
+  const opacity = timeLeft < CHAT_BUBBLE_FADE_MS ? Math.max(0, timeLeft / CHAT_BUBBLE_FADE_MS) : 1;
+
+  ctx.save();
+  ctx.font = CHAT_BUBBLE_FONT_PX + 'px Arial, Helvetica, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const textW = ctx.measureText(bubble.text).width;
+  const boxW = textW + CHAT_BUBBLE_PAD_X * 2;
+  const boxH = CHAT_BUBBLE_FONT_PX + CHAT_BUBBLE_PAD_Y * 2;
+  const boxX = layout.sx - boxW / 2;
+  const boxY = layout.sy - layout.outerR - CHAT_BUBBLE_ABOVE_BODY_PX - boxH;
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = CHAT_BUBBLE_BG;
+  fillChatRoundRect(ctx, boxX, boxY, boxW, boxH, CHAT_BUBBLE_RADIUS);
+  ctx.fillStyle = CHAT_BUBBLE_TEXT;
+  ctx.fillText(bubble.text, boxX + CHAT_BUBBLE_PAD_X, boxY + boxH / 2);
   ctx.restore();
 }
 
@@ -1072,19 +1609,184 @@ function playerDashRiverCurrent(map, x, y, dashDirX, dashDirY) {
   return map.getRiverCurrent(x, y, true);
 }
 
-function playerDashSpeedFactor(elapsedSec) {
-  if (elapsedSec <= 0 || elapsedSec >= DASH_DURATION_SEC) return 0;
-  if (elapsedSec < DASH_RAMP_UP_SEC) {
-    const t = elapsedSec / DASH_RAMP_UP_SEC;
+function playerDashDurationSec(player) {
+  if (player && player._dashDurationSec > 0) return player._dashDurationSec;
+  return DASH_DURATION_SEC;
+}
+
+function playerDashRampUpSec(player) {
+  if (player && player._dashRampUpSec > 0) return player._dashRampUpSec;
+  return DASH_RAMP_UP_SEC;
+}
+
+function playerDashSpeedFactor(elapsedSec, durationSec, rampUpSec) {
+  const dur = durationSec != null && durationSec > 0 ? durationSec : DASH_DURATION_SEC;
+  const ramp = rampUpSec != null && rampUpSec > 0 ? rampUpSec : DASH_RAMP_UP_SEC;
+  if (elapsedSec <= 0 || elapsedSec >= dur) return 0;
+  if (elapsedSec < ramp) {
+    const t = elapsedSec / ramp;
+    if (ramp < DASH_RAMP_UP_SEC - 0.01) return t * t * t;
     return t * t * (3 - 2 * t);
   }
-  const t = (elapsedSec - DASH_RAMP_UP_SEC) / (DASH_DURATION_SEC - DASH_RAMP_UP_SEC);
+  const t = (elapsedSec - ramp) / (dur - ramp);
   const u = 1 - t;
   return u * u * (3 - 2 * u);
 }
 
+function createExtraBoostFx(player, nowMs) {
+  const timeSec = nowMs / 1000;
+  const imgH = getPlayerSpriteImageHeight(player.animal);
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const drawScaleWorld = getPlayerDrawScaleWorld(visualTiles, imgH);
+  const ringOff = getPlayerContourRingOffsetSpritePx(player.animal);
+  const ox = ringOff.x * drawScaleWorld;
+  const oy = ringOff.y * drawScaleWorld;
+  const c = Math.cos(player.angle);
+  const s = Math.sin(player.angle);
+  return {
+    type: 'extra_boost',
+    startMs: nowMs,
+    worldCx: player.x + ox * c - oy * s,
+    worldCy: player.y + ox * s + oy * c,
+    dimRWorld:
+      getPlayerContourOuterRadiusWorld(player.animal, visualTiles, imgH, timeSec) *
+      getExtraBoostDimRadiusMult(player.animal)
+  };
+}
+
+function playerUsesExtraBoostAbility(animal) {
+  return (
+    animal === 'cheetah' ||
+    animal === 'snow_leopard' ||
+    animal === 'seahorse' ||
+    animal === 'trout'
+  );
+}
+
+function playerUsesRoarStyleAbility(animal) {
+  return !!ROAR_STYLE_ANIMALS[animal];
+}
+
+function playerUsesCauseWaveAbility(animal) {
+  return animal === 'killer_whale';
+}
+
+function roarStyleAbilityConfig(animal) {
+  return ROAR_STYLE_ANIMALS[animal] || null;
+}
+
+function pickRoarStyleChatLine(animal) {
+  const cfg = roarStyleAbilityConfig(animal);
+  if (!cfg || !cfg.chatLines.length) return 'RAWR!!';
+  const lines = cfg.chatLines;
+  return lines[Math.floor(Math.random() * lines.length)];
+}
+
+function playerExtraBoostActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'extra_boost');
+}
+
+function startExtraBoostCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + EXTRA_BOOST_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = EXTRA_BOOST_COOLDOWN_MS;
+  player.abilityCooldown = EXTRA_BOOST_COOLDOWN_MS / 1000;
+}
+
+function finishExtraBoostAbility(player, nowMs, startCooldown) {
+  if (!player || !playerExtraBoostActive(player)) return;
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (startCooldown !== false) startExtraBoostCooldown(player, nowMs);
+}
+
+function playerInterruptLeftClickDash(player) {
+  if (!player || playerExtraBoostActive(player)) return;
+  if (!playerIsDashActive(player)) return;
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
+  player._dashDurationSec = 0;
+  player._dashRampUpSec = 0;
+}
+
+function playerCanBeginDash(player, forAbility) {
+  if (!player) return false;
+  if (playerKickAbilityLocksMove(player)) return false;
+  if (!forAbility) {
+    if (playerIsDashActive(player)) return false;
+    if (player._dashRechargeUntilMs && performance.now() < player._dashRechargeUntilMs) return false;
+  } else if (playerExtraBoostActive(player)) {
+    return false;
+  }
+  if (!forAbility && playerIsIceSliding(player, game.map)) return false;
+  if (playerUsesWaterSystem(player) && player.water <= WATER_DASH_MIN) return false;
+  return true;
+}
+
+function playerTryBeginDash(player, peakSpeedTiles, durationSec, abilityFx, rampUpSec) {
+  if (!player || !game.map) return false;
+  const forAbility = !!abilityFx;
+  if (!playerCanBeginDash(player, forAbility)) return false;
+  if (forAbility) playerInterruptLeftClickDash(player);
+  const targetX = game.mouseInitialized ? game.mouse.worldX : player.x;
+  const targetY = game.mouseInitialized ? game.mouse.worldY : player.y;
+  const dx = targetX - player.x;
+  const dy = targetY - player.y;
+  const dist = Math.hypot(dx, dy);
+  if (dist <= 1) return false;
+  const nx = dx / dist;
+  const ny = dy / dist;
+  let dashSpeed = TILE_SIZE * peakSpeedTiles;
+  dashSpeed *= getPlayerTerrainDashMultiplier(player, game.map);
+  if (!playerIgnoresRiverCurrent(player.animal)) {
+    const current = game.map.getRiverCurrent(player.x, player.y, true);
+    if (current.vx !== 0 || current.vy !== 0) {
+      const currentMag = Math.hypot(current.vx, current.vy);
+      const cosAngle = (nx * current.vx + ny * current.vy) / currentMag;
+      const resistAgainst = playerResistsRiverCurrentWhenAgainst(player.animal) && cosAngle < 0;
+      if (!resistAgainst) {
+        const angleFactor = 0.5 + 0.5 * cosAngle;
+        dashSpeed *= 0.6 + 0.8 * angleFactor;
+      }
+    }
+  }
+  player._dashElapsed = 0;
+  player._dashPeakSpeed = dashSpeed;
+  player._dashDirX = nx;
+  player._dashDirY = ny;
+  player._dashMoveBlend = 0;
+  player._dashDurationSec = durationSec > 0 ? durationSec : DASH_DURATION_SEC;
+  player._dashRampUpSec = rampUpSec > 0 ? rampUpSec : DASH_RAMP_UP_SEC;
+  if (abilityFx) {
+    player._abilityFx = abilityFx;
+    player.abilityActive = true;
+  }
+  if (playerUsesWaterSystem(player)) {
+    player._dashWaterRemaining = DASH_WATER_SPIKE_AMOUNT;
+    startDashWaterHudAnim(player);
+  }
+  return true;
+}
+
 function playerIsDashActive(player) {
   return !!(player && player._dashPeakSpeed > 0);
+}
+
+function playerCancelDash(player) {
+  if (!player) return;
+  if (playerExtraBoostActive(player)) finishExtraBoostAbility(player, performance.now(), true);
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
+  player._dashDurationSec = 0;
+  player._dashRampUpSec = 0;
+  player.vx = 0;
+  player.vy = 0;
+  player.currentMoveSpeed = 0;
 }
 
 /** True while dash is still consuming its one-time water spike (refill blocked until this ends). */
@@ -1102,6 +1804,14 @@ function playerIsInWaterSource(map, player) {
 
 function playerIsCrabOrTurtle(player) {
   return !!(player && (player.animal === 'crab' || player.animal === 'turtle'));
+}
+
+/** Ocean animals that use the slow land water drain on shore (not the fast ocean-on-land drain). */
+function playerIsAmphibiousOceanAnimal(player) {
+  return !!(
+    player &&
+    (player.animal === 'crab' || player.animal === 'turtle' || player.animal === 'octopus')
+  );
 }
 
 function playerCrabOrTurtleOnLandFeature(map, player) {
@@ -1180,10 +1890,10 @@ function playerUsesLandWaterRefillSpikes(player, map) {
   return playerUsesLandWaterDrainRate(player, map);
 }
 
-/** Ocean animals on land drain fast; crab/turtle always use land drain rate. */
+/** Ocean animals on land drain fast; crab/turtle/octopus use the slower land spike drain. */
 function playerUsesLandWaterDrainRate(player, map) {
   if (player.biome !== 'ocean') return true;
-  if (playerIsCrabOrTurtle(player)) return true;
+  if (playerIsAmphibiousOceanAnimal(player)) return true;
   return false;
 }
 
@@ -1235,12 +1945,2039 @@ function playerUsesOceanSmoothWaterHud(player, map) {
   return playerUsesOceanContinuousDrain(player, map);
 }
 
+/** Healing-stone water refill: HUD tracks player.water 1:1 (same as HP/XP drip on stones). */
+function playerUsesHealingStoneSmoothWaterHud(player) {
+  return playerIsOnHealingStone(player);
+}
+
 function hudSetWaterDisplayInstant(channel, value) {
   channel.value = value;
   channel.target = value;
   channel.from = value;
   channel.startMs = null;
   channel._prevNowMs = null;
+}
+
+function hudClearWaterBarAnims(channel) {
+  if (!channel) return;
+  channel.startMs = null;
+  channel._animMs = null;
+  channel._prevNowMs = null;
+  channel._dashWaterAnim = false;
+  channel._waterDropHudAnim = false;
+  channel._spitWaterHudAnim = false;
+}
+
+function playerIsDiving(player) {
+  return !!(player && player.diving);
+}
+if (typeof console !== 'undefined' && console.log) {
+  console.log('mope dive-under ready', window.__MOPE_BUILD || 0);
+}
+
+function playerPhasesObstacles(player) {
+  return playerIsDiving(player);
+}
+
+function playerDiveUnstuckActive(player) {
+  return !!(player && player._diveUnstuck && !player.diving);
+}
+
+function playerApplyDiveUnstuck(player, dt) {
+  if (!playerDiveUnstuckActive(player) || !game.map) return;
+  const map = game.map;
+  const imgH =
+    typeof PlayerSprite !== 'undefined' && PlayerSprite.imgHeight
+      ? PlayerSprite.imgHeight
+      : MOUSE_SPRITE_REF_HEIGHT;
+  const radius = getPlayerContourOuterRadiusWorld(
+    player.animal,
+    getPlayerEffectiveVisualTileScale(player),
+    imgH,
+    0
+  );
+  const hillPush =
+    typeof map.getHillOverlapPush === 'function'
+      ? map.getHillOverlapPush(player.x, player.y, radius, getPlayerHillCollisionOpts(player.animal))
+      : { dx: 0, dy: 0 };
+  const foodPush =
+    typeof FoodSystem !== 'undefined' && FoodSystem.getSolidObstaclePush
+      ? FoodSystem.getSolidObstaclePush(map, player)
+      : { dx: 0, dy: 0 };
+  const dx = (hillPush.dx || 0) + (foodPush.dx || 0);
+  const dy = (hillPush.dy || 0) + (foodPush.dy || 0);
+  const mag = Math.hypot(dx, dy);
+  if (mag < 0.45) {
+    player._diveUnstuck = false;
+    return;
+  }
+  const maxStep = TILE_SIZE * DIVE_UNSTUCK_SPEED_TILES * (dt > 0 ? dt : 1 / 60);
+  const step = Math.min(mag, maxStep);
+  player.x += (dx / mag) * step;
+  player.y += (dy / mag) * step;
+  const pad = player.size || TILE_SIZE * 0.5;
+  player.x = Math.max(pad, Math.min(map.width - pad, player.x));
+  player.y = Math.max(pad, Math.min(map.height - pad, player.y));
+}
+
+function playerIsInDiveWater(player, map) {
+  if (!player || !map) return false;
+  if (playerPointInWaterSource(map, player.x, player.y)) return true;
+  return !!(typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(player.x, player.y));
+}
+
+/** Dry ground for mole Dig: anywhere the water dive cannot start. */
+function playerMoleCanDig(map, player) {
+  return !!(map && player && player.animal === 'mole' && !playerIsInDiveWater(player, map));
+}
+
+function playerUsesHoldDigAbility(animal) {
+  return animal === 'mole';
+}
+
+function playerCanStartDive(player, map) {
+  if (!player || player._died || isDeathSpectating()) return false;
+  if (player.diving) return false;
+  if (player._diveCooldownUntilMs && performance.now() < player._diveCooldownUntilMs) {
+    return false;
+  }
+  if (!map) return false;
+  if (playerIsInDiveWater(player, map)) return true;
+  if (player.animal === 'mole') return false;
+  if (player._diveReenterFromHill) {
+    if (player._diveUnstuck) return true;
+    if (typeof map.isPointNearHillOrRock === 'function') {
+      return map.isPointNearHillOrRock(player.x, player.y, TILE_SIZE * 1.75);
+    }
+    return !!map.isPointOnHillOrRock(player.x, player.y, true);
+  }
+  return false;
+}
+
+function playerUsesHoldChargeAbility(animal) {
+  return !!CHARGE_ABILITY_ANIMALS[animal];
+}
+
+function playerUsesHoldInflateAbility(animal) {
+  return animal === 'pufferfish';
+}
+
+function playerUsesHoldShellAbility(animal) {
+  return animal === 'crab' || animal === 'turtle';
+}
+
+function playerUsesHoldStyleAbility(animal) {
+  return (
+    playerUsesHoldChargeAbility(animal) ||
+    playerUsesHoldInflateAbility(animal) ||
+    playerUsesHoldShellAbility(animal) ||
+    playerUsesHoldDigAbility(animal)
+  );
+}
+
+function abilitySlotLabelForAnimal(animal) {
+  if (playerUsesHoldDigAbility(animal)) return 'Dig';
+  if (CHARGE_ABILITY_ANIMALS[animal]) return 'Charge';
+  if (playerUsesHoldInflateAbility(animal)) return 'Inflate';
+  if (playerUsesHoldShellAbility(animal)) return 'Hide in Shell';
+  if (playerUsesExtraBoostAbility(animal)) return 'Extra Boost';
+  const roarCfg = roarStyleAbilityConfig(animal);
+  if (roarCfg) return roarCfg.slotLabel;
+  if (playerUsesCauseWaveAbility(animal)) return 'Cause Wave';
+  return 'Ability';
+}
+
+function playerAbilityKeyHeld() {
+  if (typeof chatOpen !== 'undefined' && chatOpen) return false;
+  return !!game.keys['KeyW'];
+}
+
+function playerAbilityInputHeld() {
+  return !!(game.mouseRightHeld || playerAbilityKeyHeld());
+}
+
+function tryBeginAbilityInput() {
+  if (!game.ready || !game.player) return;
+  if (typeof chatOpen !== 'undefined' && chatOpen) return;
+  const player = game.player;
+  if (playerUsesHoldChargeAbility(player.animal)) {
+    if (tryStartChargeAbility()) player._skipDiveUntilRmbRelease = true;
+    else tryBeginDiveFromInput();
+  } else if (playerUsesHoldInflateAbility(player.animal)) {
+    tryStartInflateAbility();
+  } else if (playerUsesHoldShellAbility(player.animal)) {
+    if (playerCrabOrTurtleShellEligible(game.map, player)) {
+      if (tryStartShellAbility()) player._skipDiveUntilRmbRelease = true;
+    } else {
+      tryBeginDiveFromInput();
+    }
+  } else if (playerUsesHoldDigAbility(player.animal) && game.map && playerMoleCanDig(game.map, player)) {
+    tryStartMoleDig(player);
+  } else if (tryUsePlayerAbility()) {
+    player._skipDiveUntilRmbRelease = true;
+  } else {
+    tryBeginDiveFromInput();
+  }
+}
+
+function playerChargeAbilityActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'charge');
+}
+
+function playerChargeAbilitySpeedMult(player) {
+  return playerChargeAbilityActive(player) ? CHARGE_ABILITY_SPEED_MULT : 1;
+}
+
+function smoothstep01(t) {
+  const x = Math.max(0, Math.min(1, t));
+  return x * x * (3 - 2 * x);
+}
+
+function playerChargeAbilityBlend(player, nowMs) {
+  if (!player) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'charge') {
+    return smoothstep01((now - fx.startMs) / CHARGE_ABILITY_BLEND_MS);
+  }
+  if (player._chargeBlendOutMs != null) {
+    const t = 1 - (now - player._chargeBlendOutMs) / CHARGE_ABILITY_BLEND_MS;
+    if (t <= 0) {
+      player._chargeBlendOutMs = null;
+      return 0;
+    }
+    return smoothstep01(t);
+  }
+  return 0;
+}
+
+function stopChargeAbility(player, nowMs, startCooldown) {
+  if (!player || !playerChargeAbilityActive(player)) return;
+  player._chargeBlendOutMs = nowMs != null ? nowMs : performance.now();
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (startCooldown) {
+    const now = nowMs != null ? nowMs : performance.now();
+    player._abilityCooldownUntilMs = now + CHARGE_ABILITY_COOLDOWN_MS;
+    player._abilityCooldownTotalMs = CHARGE_ABILITY_COOLDOWN_MS;
+    player.abilityCooldown = CHARGE_ABILITY_COOLDOWN_MS / 1000;
+  }
+}
+
+function tryStartChargeAbility() {
+  if (!game.ready || !game.player) return false;
+  const player = game.player;
+  if (!playerUsesHoldChargeAbility(player.animal)) return false;
+  if (player._chargeBlockedUntilRmbRelease) return false;
+  if (playerChargeAbilityActive(player)) return true;
+  if (!playerCanUseAbility()) return false;
+  playerInterruptLeftClickDash(player);
+  const imageName = CHARGE_ABILITY_ANIMALS[player.animal];
+  AbilityImages.load(imageName);
+  player._abilityFx = { type: 'charge', startMs: performance.now(), image: imageName };
+  player.abilityActive = true;
+  player._chargeBlendOutMs = null;
+  return true;
+}
+
+function updateChargeAbilityState(nowMs) {
+  const player = game.player;
+  if (!player || player._died || isDeathSpectating()) return;
+  if (playerChargeAbilityActive(player)) {
+    const fx = player._abilityFx;
+    if (nowMs - fx.startMs >= CHARGE_ABILITY_DURATION_MS) {
+      stopChargeAbility(player, nowMs, true);
+      player._chargeBlockedUntilRmbRelease = true;
+      return;
+    }
+    if (!playerAbilityInputHeld()) {
+      stopChargeAbility(player, nowMs, true);
+      player._chargeBlockedUntilRmbRelease = false;
+    }
+    return;
+  }
+  if (
+    playerUsesHoldChargeAbility(player.animal) &&
+    playerAbilityInputHeld() &&
+    !player._chargeBlockedUntilRmbRelease &&
+    playerCanUseAbility()
+  ) {
+    tryStartChargeAbility();
+  }
+}
+
+function playerInflateAbilityActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'inflate');
+}
+
+function getInflateScale(fx, nowMs) {
+  if (!fx || fx.type !== 'inflate') return 1;
+  const elapsed = nowMs - fx.phaseStartMs;
+  const t = Math.min(1, elapsed / PUFFERFISH_INFLATE_MS);
+  const ease = smoothstep01(t);
+  if (fx.phase === 'inflate') {
+    return 1 + (PUFFERFISH_INFLATE_SCALE_MULT - 1) * ease;
+  }
+  if (fx.phase === 'inflated') {
+    return PUFFERFISH_INFLATE_SCALE_MULT;
+  }
+  if (fx.phase === 'deflate') {
+    const from = fx.deflateFromScale != null ? fx.deflateFromScale : PUFFERFISH_INFLATE_SCALE_MULT;
+    return from - (from - 1) * ease;
+  }
+  return 1;
+}
+
+function getPlayerInflateScale(player, nowMs) {
+  if (!playerInflateAbilityActive(player)) return 1;
+  return getInflateScale(player._abilityFx, nowMs != null ? nowMs : performance.now());
+}
+
+function playerInflateDrawUsesAbilityImage(fx) {
+  return !!(fx && fx.phase !== 'deflate');
+}
+
+function playerInflateAbilitySpeedMult(player, nowMs) {
+  const scale = getPlayerInflateScale(player, nowMs);
+  if (scale <= 1) return 1;
+  const t = (scale - 1) / (PUFFERFISH_INFLATE_SCALE_MULT - 1);
+  return 1 - (1 - PUFFERFISH_INFLATE_SPEED_MULT) * t;
+}
+
+function beginInflateDeflate(player, nowMs, fromScale, blockedUntilRelease) {
+  const fx = player._abilityFx;
+  if (!fx || fx.type !== 'inflate') return;
+  fx.phase = 'deflate';
+  fx.phaseStartMs = nowMs;
+  fx.deflateFromScale = fromScale;
+  if (blockedUntilRelease) player._inflateBlockedUntilRelease = true;
+}
+
+function stopInflateAbility(player, nowMs, startCooldown) {
+  if (!player || !playerInflateAbilityActive(player)) return;
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (player._skipDiveUntilRmbRelease && !playerKickAbilityLocksMove(player)) {
+    player._skipDiveUntilRmbRelease = false;
+  }
+  if (startCooldown) {
+    const now = nowMs != null ? nowMs : performance.now();
+    player._abilityCooldownUntilMs = now + PUFFERFISH_INFLATE_COOLDOWN_MS;
+    player._abilityCooldownTotalMs = PUFFERFISH_INFLATE_COOLDOWN_MS;
+    player.abilityCooldown = PUFFERFISH_INFLATE_COOLDOWN_MS / 1000;
+  }
+}
+
+function tryStartInflateAbility() {
+  if (!game.ready || !game.player) return false;
+  const player = game.player;
+  if (!playerUsesHoldInflateAbility(player.animal)) return false;
+  if (player._inflateBlockedUntilRelease) return false;
+  if (playerInflateAbilityActive(player)) return true;
+  if (!playerCanUseAbility()) return false;
+  playerInterruptLeftClickDash(player);
+  if (player.diving) playerStopDive(player, performance.now());
+  AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
+  const now = performance.now();
+  player._abilityFx = {
+    type: 'inflate',
+    phase: 'inflate',
+    phaseStartMs: now,
+    image: PUFFERFISH_INFLATE_IMAGE
+  };
+  player.abilityActive = true;
+  player._skipDiveUntilRmbRelease = true;
+  return true;
+}
+
+function updateInflateAbilityState(nowMs) {
+  const player = game.player;
+  if (!player || player._died || isDeathSpectating()) return;
+  if (!playerUsesHoldInflateAbility(player.animal)) return;
+
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'inflate') {
+    player.abilityActive = true;
+    const elapsed = nowMs - fx.phaseStartMs;
+    const inputHeld = playerAbilityInputHeld();
+
+    if (fx.phase === 'inflate') {
+      if (elapsed >= PUFFERFISH_INFLATE_MS) {
+        fx.phase = 'inflated';
+        fx.phaseStartMs = nowMs;
+      } else if (!inputHeld && elapsed >= PUFFERFISH_INFLATE_INPUT_GRACE_MS) {
+        beginInflateDeflate(player, nowMs, getInflateScale(fx, nowMs), false);
+      }
+      return;
+    }
+
+    if (fx.phase === 'inflated') {
+      if (!inputHeld) {
+        beginInflateDeflate(player, nowMs, PUFFERFISH_INFLATE_SCALE_MULT, false);
+      } else if (elapsed >= PUFFERFISH_INFLATED_HOLD_MS) {
+        beginInflateDeflate(player, nowMs, PUFFERFISH_INFLATE_SCALE_MULT, true);
+      }
+      return;
+    }
+
+    if (fx.phase === 'deflate') {
+      if (elapsed >= PUFFERFISH_INFLATE_MS) {
+        stopInflateAbility(player, nowMs, true);
+      }
+    }
+    return;
+  }
+
+  if (
+    playerAbilityInputHeld() &&
+    !player._inflateBlockedUntilRelease &&
+    playerCanUseAbility()
+  ) {
+    tryStartInflateAbility();
+  }
+}
+
+function playerShellAbilityActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'shell');
+}
+
+function getShellBlend(fx, nowMs) {
+  if (!fx || fx.type !== 'shell') return 0;
+  const elapsed = nowMs - fx.phaseStartMs;
+  const t = Math.min(1, elapsed / SHELL_TUCK_MS);
+  const ease = smoothstep01(t);
+  if (fx.phase === 'tuck_in') return ease;
+  if (fx.phase === 'shelled') return 1;
+  if (fx.phase === 'tuck_out') return smoothstep01(1 - t);
+  return 0;
+}
+
+function playerShellTuckMs(player) {
+  if (player && (player.animal === 'turtle' || player.animal === 'crab')) return TURTLE_SHELL_TUCK_MS;
+  return SHELL_TUCK_MS;
+}
+
+function getHideShellDrawState(fx, nowMs) {
+  const elapsed = nowMs - fx.phaseStartMs;
+  const tuckMs = TURTLE_SHELL_TUCK_MS;
+  if (fx.phase === 'tuck_in') {
+    const t = Math.min(1, elapsed / tuckMs);
+    return { retract: smoothstep01(t), abilityShow: 0 };
+  }
+  if (fx.phase === 'shelled') return { retract: 1, abilityShow: 1 };
+  if (fx.phase === 'tuck_out') {
+    const t = Math.min(1, elapsed / tuckMs);
+    return { retract: 1 - smoothstep01(t), abilityShow: 0 };
+  }
+  return { retract: 0, abilityShow: 0 };
+}
+
+function getTurtleShellDrawState(fx, nowMs) {
+  return getHideShellDrawState(fx, nowMs);
+}
+
+function getCrabShellDrawState(fx, nowMs) {
+  return getHideShellDrawState(fx, nowMs);
+}
+
+function getShellSpeedBlend(fx, nowMs, animal) {
+  if (animal === 'turtle' || animal === 'crab') {
+    const st = getHideShellDrawState(fx, nowMs);
+    return Math.max(st.retract * 0.9, st.abilityShow);
+  }
+  return getShellBlend(fx, nowMs);
+}
+
+function playerShellAbilitySpeedMult(player, nowMs) {
+  if (!playerShellAbilityActive(player)) return 1;
+  const now = nowMs != null ? nowMs : performance.now();
+  const blend = getShellSpeedBlend(player._abilityFx, now, player.animal);
+  return 1 - (1 - SHELL_SPEED_MULT) * blend;
+}
+
+function beginShellTuckOut(player, nowMs, blockedUntilRelease) {
+  const fx = player._abilityFx;
+  if (!fx || fx.type !== 'shell') return;
+  if (fx.phase === 'tuck_out') return;
+  fx.phase = 'tuck_out';
+  fx.phaseStartMs = nowMs;
+  if (blockedUntilRelease) player._shellBlockedUntilRelease = true;
+}
+
+function stopShellAbility(player) {
+  if (!player || !playerShellAbilityActive(player)) return;
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (player._skipDiveUntilRmbRelease && !playerKickAbilityLocksMove(player)) {
+    player._skipDiveUntilRmbRelease = false;
+  }
+}
+
+function tryStartShellAbility() {
+  if (!game.ready || !game.player || !game.map) return false;
+  const player = game.player;
+  if (!playerUsesHoldShellAbility(player.animal)) return false;
+  if (player._shellBlockedUntilRelease) return false;
+  if (!playerCrabOrTurtleShellEligible(game.map, player)) return false;
+  if (playerShellAbilityActive(player)) return true;
+  if (playerChargeAbilityActive(player) || playerInflateAbilityActive(player)) return false;
+  if (playerKickAbilityLocksMove(player)) return false;
+  playerInterruptLeftClickDash(player);
+  if (player.diving) playerStopDive(player, performance.now());
+  const imageName = SHELL_ABILITY_IMAGES[player.animal];
+  if (!imageName) return false;
+  AbilityImages.load(imageName);
+  const now = performance.now();
+  player._abilityFx = {
+    type: 'shell',
+    phase: 'tuck_in',
+    phaseStartMs: now,
+    image: imageName
+  };
+  player.abilityActive = true;
+  player._skipDiveUntilRmbRelease = true;
+  return true;
+}
+
+function playerCrabOrTurtleShellEligible(map, player) {
+  if (!playerIsCrabOrTurtle(player) || !map) return false;
+  if (map.isPointOnHillOrRock(player.x, player.y, true)) return true;
+  if (playerPointInWaterSource(map, player.x, player.y)) return false;
+  if (typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(player.x, player.y)) return false;
+  return true;
+}
+
+function updateShellAbilityState(nowMs) {
+  const player = game.player;
+  if (!player || player._died || isDeathSpectating()) return;
+  if (!playerUsesHoldShellAbility(player.animal)) return;
+
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'shell') {
+    player.abilityActive = true;
+    const elapsed = nowMs - fx.phaseStartMs;
+    const eligible = playerCrabOrTurtleShellEligible(game.map, player);
+    const inputHeld = playerAbilityInputHeld();
+
+    if (fx.phase === 'tuck_in') {
+      if (!eligible) {
+        beginShellTuckOut(player, nowMs, false);
+      } else if (!inputHeld && elapsed >= SHELL_INPUT_GRACE_MS) {
+        beginShellTuckOut(player, nowMs, false);
+      } else if (elapsed >= playerShellTuckMs(player)) {
+        fx.phase = 'shelled';
+        fx.phaseStartMs = nowMs;
+      }
+      return;
+    }
+
+    if (fx.phase === 'shelled') {
+      if (!eligible || !inputHeld) beginShellTuckOut(player, nowMs, false);
+      return;
+    }
+
+    if (fx.phase === 'tuck_out') {
+      if (elapsed >= playerShellTuckMs(player)) stopShellAbility(player);
+    }
+    return;
+  }
+
+  if (
+    playerAbilityInputHeld() &&
+    !player._shellBlockedUntilRelease &&
+    playerCrabOrTurtleShellEligible(game.map, player) &&
+    !playerChargeAbilityActive(player) &&
+    !playerInflateAbilityActive(player) &&
+    !playerKickAbilityLocksMove(player)
+  ) {
+    tryStartShellAbility();
+  }
+}
+
+function turtleAbilityPixelIsLimb(r, g, b, a) {
+  return a > 28 && g > 70 && g > r + 22 && g > b + 22;
+}
+
+function ensureTurtleShellOnlyCanvas(abilityImg) {
+  if (!abilityImg) return null;
+  const w = abilityImg.naturalWidth || abilityImg.width;
+  const h = abilityImg.naturalHeight || abilityImg.height;
+  if (!(w > 0 && h > 0)) return null;
+  const key = w + 'x' + h;
+  if (turtleShellOnlyCanvas && turtleShellOnlyCanvasKey === key) return turtleShellOnlyCanvas;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const cx = c.getContext('2d');
+  if (!cx) return null;
+  cx.drawImage(abilityImg, 0, 0, w, h);
+  const img = cx.getImageData(0, 0, w, h);
+  const d = img.data;
+  for (let i = 0; i < d.length; i += 4) {
+    if (turtleAbilityPixelIsLimb(d[i], d[i + 1], d[i + 2], d[i + 3])) {
+      d[i + 3] = 0;
+    }
+  }
+  cx.putImageData(img, 0, 0);
+  turtleShellOnlyCanvas = c;
+  turtleShellOnlyCanvasKey = key;
+  return turtleShellOnlyCanvas;
+}
+
+function drawTurtleFixedShellOverlay(ctx, abilityImg, x, y, w, h) {
+  const shell = ensureTurtleShellOnlyCanvas(abilityImg);
+  if (shell) ctx.drawImage(shell, x, y, w, h);
+  else if (abilityImg) ctx.drawImage(abilityImg, x, y, w, h);
+}
+
+function drawTurtleLimbFromRect(ctx, sprite, iw, ih, srcNorm, rect, x, y, w, h) {
+  const sx = srcNorm.x * iw;
+  const sy = srcNorm.y * ih;
+  const sw = srcNorm.w * iw;
+  const sh = srcNorm.h * ih;
+  const dx = x + (rect.cx - rect.hw) * w;
+  const dy = y + (rect.cy - rect.hh) * h;
+  const dw = rect.hw * 2 * w;
+  const dh = rect.hh * 2 * h;
+  if (dw <= 0.5 || dh <= 0.5) return;
+  ctx.drawImage(sprite, sx, sy, sw, sh, dx, dy, dw, dh);
+}
+
+function lerpTurtleLimbRect(from, to, t) {
+  const u = Math.max(0, Math.min(1, t));
+  return {
+    cx: from.cx + (to.cx - from.cx) * u,
+    cy: from.cy + (to.cy - from.cy) * u,
+    hw: from.hw + (to.hw - from.hw) * u,
+    hh: from.hh + (to.hh - from.hh) * u
+  };
+}
+
+function turtleEffectiveShelledRect(kind) {
+  const cfg = TURTLE_SHELL_LIMBS;
+  const measured = cfg.shelled[kind];
+  const deep = cfg.shelledAnchor[kind];
+  const f = TURTLE_SHELL_EXTRA_TUCK_FRAC;
+  return lerpTurtleLimbRect(measured, deep, f);
+}
+
+function drawTurtleLimbUniform(ctx, sprite, iw, ih, srcNorm, baseRect, shelledRect, t, x, y, w, h) {
+  const u = Math.max(0, Math.min(1, t));
+  const cx = baseRect.cx + (shelledRect.cx - baseRect.cx) * u;
+  const cy = baseRect.cy + (shelledRect.cy - baseRect.cy) * u;
+  const scaleX = (baseRect.hw + (shelledRect.hw - baseRect.hw) * u) / baseRect.hw;
+  const scaleY = (baseRect.hh + (shelledRect.hh - baseRect.hh) * u) / baseRect.hh;
+  const scale = Math.min(scaleX, scaleY);
+  const baseW = baseRect.hw * 2 * w;
+  const baseH = baseRect.hh * 2 * h;
+  const sx = srcNorm.x * iw;
+  const sy = srcNorm.y * ih;
+  const sw = srcNorm.w * iw;
+  const sh = srcNorm.h * ih;
+  if (scale <= 0.001) return;
+  ctx.save();
+  ctx.translate(x + cx * w, y + cy * h);
+  ctx.scale(scale, scale);
+  ctx.drawImage(sprite, sx, sy, sw, sh, -baseW / 2, -baseH / 2, baseW, baseH);
+  ctx.restore();
+}
+
+function drawTurtleLimbTuck(ctx, sprite, iw, ih, srcNorm, baseRect, kind, t, x, y, w, h) {
+  const shelledRect = turtleEffectiveShelledRect(kind);
+  const u = smoothstep01(Math.max(0, Math.min(1, t)));
+  drawTurtleLimbUniform(ctx, sprite, iw, ih, srcNorm, baseRect, shelledRect, u, x, y, w, h);
+}
+
+function drawTurtleShellTuck(ctx, sprite, abilityImg, x, y, w, h, state) {
+  if (!sprite) {
+    if (abilityImg && state.abilityShow > 0) ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+  const iw = sprite.naturalWidth || sprite.width || 500;
+  const ih = sprite.naturalHeight || sprite.height || 500;
+  const cfg = TURTLE_SHELL_LIMBS;
+  const t = state.retract;
+
+  if (state.abilityShow >= 0.999 && abilityImg) {
+    ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+
+  drawTurtleLimbTuck(ctx, sprite, iw, ih, cfg.tailSrc, cfg.base.tail, 'tail', t, x, y, w, h);
+  drawTurtleLimbTuck(ctx, sprite, iw, ih, cfg.headSrc, cfg.base.head, 'head', t, x, y, w, h);
+  drawTurtleFixedShellOverlay(ctx, abilityImg, x, y, w, h);
+}
+
+function crabBasePixelIsRed(r, g, b, a) {
+  return a > 28 && r > 90 && r > g + 12 && r > b + 5;
+}
+
+/** Only the pincer tips (outside the body disk) rotate — not the round body or claw stems. */
+function crabBasePixelIsClaw(r, g, b, a, x, y, w, h) {
+  if (!crabBasePixelIsRed(r, g, b, a)) return false;
+  const nx = x / w;
+  const ny = y / h;
+  const dx = (nx - 0.5) / CRAB_SHELL_BODY_DISK_RX;
+  const dy = (ny - 0.5) / CRAB_SHELL_BODY_DISK_RY;
+  if (dx * dx + dy * dy <= 1) return false;
+  return ny < CRAB_SHELL_FINGER_TOP_Y || ny > CRAB_SHELL_FINGER_BOTTOM_Y;
+}
+
+function crabNormInSrcRect(nx, ny, src) {
+  return nx >= src.x && nx <= src.x + src.w && ny >= src.y && ny <= src.y + src.h;
+}
+
+function crabNormInsideBodyDisk(nx, ny) {
+  const dx = (nx - 0.5) / CRAB_SHELL_BODY_DISK_RX;
+  const dy = (ny - 0.5) / CRAB_SHELL_BODY_DISK_RY;
+  return dx * dx + dy * dy <= 0.92;
+}
+
+function crabNormInClawDrawSrc(nx, ny) {
+  const top = CRAB_SHELL_CLAWS.top.base.drawSrc;
+  const bottom = CRAB_SHELL_CLAWS.bottom.base.drawSrc;
+  return crabNormInSrcRect(nx, ny, top) || crabNormInSrcRect(nx, ny, bottom);
+}
+
+function crabShellFillCarapacePixel(d, i) {
+  d[i] = CRAB_SHELL_CARAPACE_FILL_RGB[0];
+  d[i + 1] = CRAB_SHELL_CARAPACE_FILL_RGB[1];
+  d[i + 2] = CRAB_SHELL_CARAPACE_FILL_RGB[2];
+  d[i + 3] = 255;
+}
+
+function crabEyeOriginFillRect() {
+  const s = CRAB_SHELL_EYE_SPRITE.base.src;
+  const p = CRAB_SHELL_EYE_FILL_PAD;
+  const x = Math.max(0, s.x - p);
+  const y = Math.max(0, s.y - p);
+  return {
+    x,
+    y,
+    w: Math.min(1 - x, s.w + p * 2),
+    h: Math.min(1 - y, s.h + p * 2)
+  };
+}
+
+function ensureCrabBodyOnlyCanvas(sprite) {
+  if (!sprite) return null;
+  const w = sprite.naturalWidth || sprite.width;
+  const h = sprite.naturalHeight || sprite.height;
+  if (!(w > 0 && h > 0)) return null;
+  const key = CRAB_SHELL_CANVAS_CACHE_VER + ':' + w + 'x' + h;
+  if (crabBodyOnlyCanvas && crabBodyOnlyCanvasKey === key) return crabBodyOnlyCanvas;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const cx = c.getContext('2d');
+  if (!cx) return null;
+  cx.drawImage(sprite, 0, 0, w, h);
+  const img = cx.getImageData(0, 0, w, h);
+  const d = img.data;
+  const eyeFill = crabEyeOriginFillRect();
+  for (let py = 0; py < h; py++) {
+    for (let px = 0; px < w; px++) {
+      const i = (py * w + px) * 4;
+      const r = d[i];
+      const g = d[i + 1];
+      const b = d[i + 2];
+      const a = d[i + 3];
+      const nx = px / w;
+      const ny = py / h;
+      if (
+        crabNormInSrcRect(nx, ny, eyeFill) &&
+        crabNormInsideBodyDisk(nx, ny)
+      ) {
+        crabShellFillCarapacePixel(d, i);
+      } else if (
+        crabBasePixelIsClaw(r, g, b, a, px, py, w, h) ||
+        (crabBasePixelIsRed(r, g, b, a) && crabNormInClawDrawSrc(nx, ny))
+      ) {
+        d[i + 3] = 0;
+      }
+    }
+  }
+  cx.putImageData(img, 0, 0);
+  crabBodyOnlyCanvas = c;
+  crabBodyOnlyCanvasKey = key;
+  return crabBodyOnlyCanvas;
+}
+
+function drawCrabFixedBodyOverlay(ctx, sprite, x, y, w, h) {
+  const body = ensureCrabBodyOnlyCanvas(sprite);
+  if (body) ctx.drawImage(body, x, y, w, h);
+  else if (sprite) ctx.drawImage(sprite, x, y, w, h);
+}
+
+function crabSpriteCropPxRect(iw, ih, srcNorm) {
+  const x1 = Math.max(0, srcNorm.x * iw);
+  const y1 = Math.max(0, srcNorm.y * ih);
+  const x2 = Math.min(iw, (srcNorm.x + srcNorm.w) * iw);
+  const y2 = Math.min(ih, (srcNorm.y + srcNorm.h) * ih);
+  const sx = Math.max(0, Math.floor(x1));
+  const sy = Math.max(0, Math.floor(y1));
+  const sw = Math.max(0, Math.ceil(x2) - sx);
+  const sh = Math.max(0, Math.ceil(y2) - sy);
+  return { sx, sy, sw, sh };
+}
+
+function ensureCrabSpriteCropCanvas(sprite, partKey, srcNorm, sourceTag) {
+  if (!sprite) return null;
+  const iw = sprite.naturalWidth || sprite.width;
+  const ih = sprite.naturalHeight || sprite.height;
+  if (!(iw > 0 && ih > 0)) return null;
+  const tag = sourceTag || 'base';
+  const cacheKey =
+    CRAB_SHELL_CANVAS_CACHE_VER +
+    ':crop:' +
+    partKey +
+    ':' +
+    tag +
+    ':' +
+    srcNorm.x +
+    ',' +
+    srcNorm.y +
+    ',' +
+    srcNorm.w +
+    ',' +
+    srcNorm.h +
+    ':' +
+    iw +
+    'x' +
+    ih;
+  if (crabClawPartCanvasCache[cacheKey]) return crabClawPartCanvasCache[cacheKey];
+  const pxRect = crabSpriteCropPxRect(iw, ih, srcNorm);
+  const sx = pxRect.sx;
+  const sy = pxRect.sy;
+  const sw = pxRect.sw;
+  const sh = pxRect.sh;
+  if (sw <= 0 || sh <= 0) return null;
+  const c = document.createElement('canvas');
+  c.width = sw;
+  c.height = sh;
+  const cx = c.getContext('2d');
+  if (!cx) return null;
+  cx.drawImage(sprite, sx, sy, sw, sh, 0, 0, sw, sh);
+  crabClawPartCanvasCache[cacheKey] = { canvas: c, srcNorm, sw, sh };
+  return crabClawPartCanvasCache[cacheKey];
+}
+
+function lerpCrabShellSrcRect(from, to, u) {
+  return {
+    x: from.x + (to.x - from.x) * u,
+    y: from.y + (to.y - from.y) * u,
+    w: from.w + (to.w - from.w) * u,
+    h: from.h + (to.h - from.h) * u
+  };
+}
+
+function drawCrabSpriteCropAtRect(ctx, part, rectNorm, x, y, w, h, alpha) {
+  if (!(alpha > 0.001) || !part || !part.canvas) return;
+  const dx = x + rectNorm.x * w;
+  const dy = y + rectNorm.y * h;
+  const dw = rectNorm.w * w;
+  const dh = rectNorm.h * h;
+  if (dw <= 0.5 || dh <= 0.5) return;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.drawImage(part.canvas, 0, 0, part.sw, part.sh, dx, dy, dw, dh);
+  ctx.restore();
+}
+
+function crabClawTuckCentroidAfterTransform(px, py, pivotCx, pivotCy, transCx, transCy, rotRad, nudgeT) {
+  const vx = px - pivotCx;
+  const vy = py - pivotCy;
+  const c = Math.cos(rotRad);
+  const s = Math.sin(rotRad);
+  return {
+    x: pivotCx + transCx * nudgeT + (vx * c - vy * s),
+    y: pivotCy + transCy * nudgeT + (vx * s + vy * c)
+  };
+}
+
+function crabClawTuckTransForMirroredGoal(goalX, goalY, px, py, pivotCx, pivotCy, rotRad, nudgeT) {
+  if (nudgeT <= 1e-5) return { transCx: 0, transCy: 0 };
+  const vx = px - pivotCx;
+  const vy = py - pivotCy;
+  const c = Math.cos(rotRad);
+  const s = Math.sin(rotRad);
+  const rx = vx * c - vy * s;
+  const ry = vx * s + vy * c;
+  return {
+    transCx: (goalX - pivotCx - rx) / nudgeT,
+    transCy: (goalY - pivotCy - ry) / nudgeT
+  };
+}
+
+/** Right claw uses shared tuck; left claw mirrors the right claw path across x = 0.5. */
+function crabClawTuckMotion(partKey, clawCfg, u) {
+  const nudgeT = u * CRAB_SHELL_CLAW_NUDGE;
+  const tuck = CRAB_SHELL_CLAW_TUCK;
+  const rotRad = ((tuck.rotDeg * Math.PI) / 180) * u;
+  if (partKey === 'top') {
+    return { transCx: tuck.transCx, transCy: tuck.transCy, rotRad, nudgeT };
+  }
+  const topBase = CRAB_SHELL_CLAWS.top.base;
+  const botBase = clawCfg.base;
+  const ref = CRAB_SHELL_CLAW_MIRROR_REF;
+  const endTop = crabClawTuckCentroidAfterTransform(
+    ref.topCentroid.x,
+    ref.topCentroid.y,
+    topBase.pivotCx,
+    topBase.pivotCy,
+    tuck.transCx,
+    tuck.transCy,
+    rotRad,
+    nudgeT
+  );
+  const mirrored = crabClawTuckTransForMirroredGoal(
+    1 - endTop.x,
+    endTop.y,
+    ref.bottomCentroid.x,
+    ref.bottomCentroid.y,
+    botBase.pivotCx,
+    botBase.pivotCy,
+    -rotRad,
+    nudgeT
+  );
+  return { transCx: mirrored.transCx, transCy: mirrored.transCy, rotRad: -rotRad, nudgeT };
+}
+
+/** Orbit pivot: small slide + rotation together (matches crab_ability tuck, no body teleport). */
+function drawCrabClawFingerAlign(ctx, part, drawSrc, clawCfg, partKey, u, x, y, w, h) {
+  if (!part || !part.canvas) return;
+  const dw = drawSrc.w * w;
+  const dh = drawSrc.h * h;
+  if (dw <= 0.5 || dh <= 0.5) return;
+  const motion = crabClawTuckMotion(partKey, clawCfg, u);
+  const pivotCx = clawCfg.base.pivotCx;
+  const pivotCy = clawCfg.base.pivotCy;
+  const pivotX = x + pivotCx * w;
+  const pivotY = y + pivotCy * h;
+  const pivotLocalX = ((pivotCx - drawSrc.x) / drawSrc.w) * dw;
+  const pivotLocalY = ((pivotCy - drawSrc.y) / drawSrc.h) * dh;
+  ctx.save();
+  ctx.translate(
+    pivotX + motion.transCx * motion.nudgeT * w,
+    pivotY + motion.transCy * motion.nudgeT * h
+  );
+  ctx.rotate(motion.rotRad);
+  ctx.drawImage(part.canvas, 0, 0, part.sw, part.sh, -pivotLocalX, -pivotLocalY, dw, dh);
+  ctx.restore();
+}
+
+function drawCrabEyeTuck(ctx, baseSprite, abilityImg, t, x, y, w, h) {
+  const u = smoothstep01(Math.max(0, Math.min(1, t)));
+  const cfg = CRAB_SHELL_EYE_SPRITE;
+  const rect = lerpCrabShellSrcRect(cfg.base.drawSrc, cfg.ability.drawSrc, u);
+  const basePart = ensureCrabSpriteCropCanvas(baseSprite, cfg.key, cfg.base.drawSrc, 'base');
+  const abilPart = abilityImg
+    ? ensureCrabSpriteCropCanvas(abilityImg, cfg.key, cfg.ability.drawSrc, 'ability')
+    : null;
+  drawCrabSpriteCropAtRect(ctx, basePart, rect, x, y, w, h, 1 - u);
+  if (abilPart) drawCrabSpriteCropAtRect(ctx, abilPart, rect, x, y, w, h, u);
+}
+
+function drawCrabEyesTuck(ctx, baseSprite, abilityImg, t, x, y, w, h) {
+  drawCrabEyeTuck(ctx, baseSprite, abilityImg, t, x, y, w, h);
+}
+
+function drawCrabClawTuck(ctx, baseSprite, partKey, clawCfg, t, x, y, w, h) {
+  const u = smoothstep01(Math.max(0, Math.min(1, t)));
+  const b = clawCfg.base;
+  const part = ensureCrabSpriteCropCanvas(baseSprite, partKey, b.drawSrc, 'base');
+  drawCrabClawFingerAlign(ctx, part, b.drawSrc, clawCfg, partKey, u, x, y, w, h);
+}
+
+function drawCrabShellTuck(ctx, sprite, abilityImg, x, y, w, h, state, contourRing) {
+  if (!sprite) {
+    if (abilityImg && state.abilityShow > 0) ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+  const iw = sprite.naturalWidth || sprite.width || 500;
+  const ih = sprite.naturalHeight || sprite.height || 500;
+  const aiw = abilityImg ? abilityImg.naturalWidth || abilityImg.width || iw : iw;
+  const aih = abilityImg ? abilityImg.naturalHeight || abilityImg.height || ih : ih;
+  const cfg = CRAB_SHELL_CLAWS;
+  const t = state.retract;
+
+  if (state.abilityShow >= 0.999 && abilityImg) {
+    ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+
+  drawCrabFixedBodyOverlay(ctx, sprite, x, y, w, h);
+  if (contourRing) {
+    drawPlayerContourRingAnnulus(
+      ctx,
+      contourRing.contourColor,
+      contourRing.ringOffset,
+      contourRing.innerRadius,
+      contourRing.outerRadius
+    );
+  }
+  drawCrabClawTuck(ctx, sprite, 'top', cfg.top, t, x, y, w, h);
+  drawCrabClawTuck(ctx, sprite, 'bottom', cfg.bottom, t, x, y, w, h);
+  drawCrabEyesTuck(ctx, sprite, abilityImg, t, x, y, w, h);
+}
+
+function drawPlayerContourRingAnnulus(ctx, contourColor, ringOffset, innerRadius, outerRadius) {
+  ctx.save();
+  ctx.translate(ringOffset.x, ringOffset.y);
+  ctx.fillStyle = contourColor;
+  ctx.beginPath();
+  ctx.arc(0, 0, outerRadius, 0, Math.PI * 2);
+  ctx.arc(0, 0, innerRadius, 0, Math.PI * 2, true);
+  ctx.fill('evenodd');
+  ctx.restore();
+}
+
+function crabShellTuckNeedsRingOnTop(shellFx, nowMs) {
+  if (!shellFx || shellFx.type !== 'shell') return false;
+  const st = getCrabShellDrawState(shellFx, nowMs);
+  return st.retract > 0.02 || st.abilityShow > 0.02;
+}
+
+function drawPlayerShellSprite(ctx, shellFx, animal, sprite, abilityImg, x, y, w, h, nowMs, contourRing) {
+  if (animal === 'turtle') {
+    if (!shellFx || shellFx.type !== 'shell') {
+      if (sprite) ctx.drawImage(sprite, x, y, w, h);
+      return;
+    }
+    const st = getTurtleShellDrawState(shellFx, nowMs);
+    if (st.retract <= 0.001 && st.abilityShow <= 0.001) {
+      if (sprite) ctx.drawImage(sprite, x, y, w, h);
+      return;
+    }
+    drawTurtleShellTuck(ctx, sprite, abilityImg, x, y, w, h, st);
+    return;
+  }
+
+  if (animal === 'crab') {
+    if (!shellFx || shellFx.type !== 'shell') {
+      if (sprite) ctx.drawImage(sprite, x, y, w, h);
+      return;
+    }
+    const st = getCrabShellDrawState(shellFx, nowMs);
+    if (st.retract <= 0.001 && st.abilityShow <= 0.001) {
+      if (sprite) ctx.drawImage(sprite, x, y, w, h);
+      return;
+    }
+    drawCrabShellTuck(ctx, sprite, abilityImg, x, y, w, h, st, contourRing);
+    return;
+  }
+
+  const blend = getShellBlend(shellFx, nowMs);
+  if (blend <= 0.001) {
+    if (sprite) ctx.drawImage(sprite, x, y, w, h);
+    return;
+  }
+  if (blend >= 0.999 && abilityImg) {
+    ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+  if (sprite) {
+    ctx.save();
+    ctx.globalAlpha *= 1 - blend;
+    ctx.drawImage(sprite, x, y, w, h);
+    ctx.restore();
+  }
+  if (abilityImg) {
+    ctx.save();
+    ctx.globalAlpha *= blend;
+    ctx.drawImage(abilityImg, x, y, w, h);
+    ctx.restore();
+  }
+}
+
+function playerStopChargeOnPlayerHit(player) {
+  if (playerChargeAbilityActive(player)) stopChargeAbility(player, performance.now(), true);
+}
+
+function playerWantsDive() {
+  if (game.player && playerChargeAbilityActive(game.player)) return false;
+  if (game.player && playerInflateAbilityActive(game.player)) return false;
+  if (game.player && playerShellAbilityActive(game.player)) return false;
+  if (game.player && playerExtraBoostActive(game.player)) return false;
+  if (
+    game.player &&
+    game.player._skipDiveUntilRmbRelease &&
+    (playerKickAbilityLocksMove(game.player) || playerInflateAbilityActive(game.player))
+  ) {
+    return false;
+  }
+  if (
+    game.player &&
+    playerUsesHoldChargeAbility(game.player.animal) &&
+    playerAbilityInputHeld() &&
+    (playerChargeAbilityActive(game.player) || playerCanUseAbility())
+  ) {
+    return false;
+  }
+  if (
+    game.player &&
+    playerUsesHoldInflateAbility(game.player.animal) &&
+    playerAbilityInputHeld() &&
+    (playerInflateAbilityActive(game.player) || playerCanUseAbility())
+  ) {
+    return false;
+  }
+  if (
+    game.player &&
+    game.map &&
+    playerUsesHoldShellAbility(game.player.animal) &&
+    playerCrabOrTurtleShellEligible(game.map, game.player) &&
+    playerAbilityInputHeld()
+  ) {
+    return false;
+  }
+  return !!game.mouseRightHeld;
+}
+
+function tryBeginDiveFromInput() {
+  if (!game.ready || !game.player || !game.map) return;
+  if (playerWantsDive() && playerCanStartDive(game.player, game.map)) playerStartDive(game.player);
+}
+
+function playerCanUseAbility() {
+  if (!game.ready || !game.player || game.player._died || isDeathSpectating()) return false;
+  if (typeof chatOpen !== 'undefined' && chatOpen) return false;
+  if (playerChargeAbilityActive(game.player)) return false;
+  if (playerInflateAbilityActive(game.player)) return false;
+  if (playerShellAbilityActive(game.player)) return false;
+  if (playerExtraBoostActive(game.player)) return false;
+  if (playerKickAbilityLocksMove(game.player)) return false;
+  const now = performance.now();
+  if (game.player._abilityCooldownUntilMs && now < game.player._abilityCooldownUntilMs) return false;
+  return true;
+}
+
+function startKickAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + DONKEY_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = DONKEY_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = DONKEY_ABILITY_COOLDOWN_MS / 1000;
+}
+
+function startRoarStyleAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + ROAR_STYLE_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = ROAR_STYLE_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = ROAR_STYLE_ABILITY_COOLDOWN_MS / 1000;
+}
+
+function startCauseWaveAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + CAUSE_WAVE_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = CAUSE_WAVE_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = CAUSE_WAVE_ABILITY_COOLDOWN_MS / 1000;
+}
+
+function ensureCauseWaveHitMask() {
+  if (causeWaveHitMask) return true;
+  const img = AbilityImages.get('killer_whale_ability');
+  if (!img || !(img.naturalWidth || img.width)) return false;
+  const w = img.naturalWidth || img.width;
+  const h = img.naturalHeight || img.height;
+  const c = document.createElement('canvas');
+  c.width = w;
+  c.height = h;
+  const cx = c.getContext('2d');
+  if (!cx) return false;
+  cx.drawImage(img, 0, 0, w, h);
+  causeWaveHitMask = { w, h, data: cx.getImageData(0, 0, w, h).data };
+  return true;
+}
+
+function causeWaveSampleAlpha(ix, iy) {
+  const m = causeWaveHitMask;
+  if (!m || ix < 0 || iy < 0 || ix >= m.w || iy >= m.h) return 0;
+  return m.data[(iy * m.w + ix) * 4 + 3];
+}
+
+function causeWavePointInImage(rx, ry, scale, drawX, drawY) {
+  const ix = Math.floor((rx - drawX) / scale);
+  const iy = Math.floor((ry - drawY) / scale);
+  return causeWaveSampleAlpha(ix, iy) > CAUSE_WAVE_HIT_ALPHA;
+}
+
+function causeWavePointInSegment(lx, ly, scale, w, h, ox, oy, rot, drawX, drawY) {
+  const dx = lx - ox;
+  const dy = ly - oy;
+  const c = Math.cos(-rot);
+  const s = Math.sin(-rot);
+  const rx = dx * c - dy * s;
+  const ry = dx * s + dy * c;
+  return causeWavePointInImage(rx, ry, scale, drawX, drawY);
+}
+
+function causeWaveWorldPixelScale(wave) {
+  return (CAUSE_WAVE_BASE_WIDTH_TILES * TILE_SIZE * wave.scale) / CAUSE_WAVE_IMG_W;
+}
+
+function causeWaveHitsLocal(lx, ly, wave) {
+  if (!ensureCauseWaveHitMask()) return false;
+  const scale = causeWaveWorldPixelScale(wave);
+  const w = CAUSE_WAVE_IMG_W * scale;
+  const h = CAUSE_WAVE_IMG_H * scale;
+  const tilt = CAUSE_WAVE_SIDE_TILT_RAD;
+  if (causeWavePointInSegment(lx, ly, scale, w, h, 0, 0, 0, -w / 2, 0)) return true;
+  if (causeWavePointInSegment(lx, ly, scale, w, h, -w / 2, 0, -tilt, -w, 0)) return true;
+  if (causeWavePointInSegment(lx, ly, scale, w, h, w / 2, 0, tilt, 0, 0)) return true;
+  return false;
+}
+
+function causeWaveHitsWorldPoint(wave, wx, wy) {
+  if (!wave || wave.alpha <= 0.001) return false;
+  const dx = wx - wave.cx;
+  const dy = wy - wave.cy;
+  const heading = wave.angle;
+  const c = Math.cos(-heading);
+  const s = Math.sin(-heading);
+  const lx = dx * c - dy * s;
+  const ly = dx * s + dy * c;
+  return causeWaveHitsLocal(lx, -ly, wave);
+}
+
+function causeWaveHitsFood(wave, wx, wy, radius) {
+  if (causeWaveHitsWorldPoint(wave, wx, wy)) return true;
+  const r = radius > 0 ? radius : 0;
+  if (!r) return false;
+  const vx = wave.vx || 0;
+  const vy = wave.vy || 0;
+  const vm = Math.hypot(vx, vy);
+  if (vm > 1e-6) {
+    const nx = vx / vm;
+    const ny = vy / vm;
+    if (causeWaveHitsWorldPoint(wave, wx - nx * r, wy - ny * r)) return true;
+    if (causeWaveHitsWorldPoint(wave, wx - nx * r * 0.55, wy - ny * r * 0.55)) return true;
+  }
+  for (let i = 0; i < 8; i++) {
+    const a = (i / 8) * Math.PI * 2;
+    if (causeWaveHitsWorldPoint(wave, wx + Math.cos(a) * r, wy + Math.sin(a) * r)) return true;
+  }
+  return false;
+}
+
+function causeWaveVelocity(wave) {
+  return { vx: wave.vx, vy: wave.vy };
+}
+
+function playerCauseWaveSlowActive(player, nowMs) {
+  if (!player || !player._causeWaveSlowUntilMs) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return now < player._causeWaveSlowUntilMs;
+}
+
+function playerCauseWaveSmoothRecoverActive(player, nowMs) {
+  if (!player || !player._causeWaveSmoothRecoverUntilMs) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return now < player._causeWaveSmoothRecoverUntilMs;
+}
+
+function beginCauseWavePlayerSlow(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  playerInterruptLeftClickDash(player);
+  player._causeWaveSmoothRecoverUntilMs = null;
+  player._causeWaveSlowStartMs = now;
+  player._causeWaveSlowUntilMs = now + CAUSE_WAVE_PLAYER_SLOW_MS;
+  player._kickStopFromSpeed = Math.max(
+    player.currentMoveSpeed || 0,
+    Math.hypot(player.vx || 0, player.vy || 0),
+    Math.hypot(player.iceVx || 0, player.iceVy || 0)
+  );
+  player._kickLockAngle = player.angle;
+}
+
+function updateCauseWavePlayerSlow(player, nowMs) {
+  if (!player || !player._causeWaveSlowUntilMs) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (now < player._causeWaveSlowUntilMs) return;
+  player._causeWaveSlowUntilMs = null;
+  player._causeWaveSlowStartMs = null;
+  player._causeWaveSmoothRecoverUntilMs = now + CAUSE_WAVE_SMOOTH_RECOVER_MS;
+  playerInterruptLeftClickDash(player);
+  if (!playerKickAbilityActiveFx(player)) {
+    player._kickStopFromSpeed = null;
+    player._kickLockAngle = null;
+    player.vx = 0;
+    player.vy = 0;
+    player.iceVx = 0;
+    player.iceVy = 0;
+    player.currentMoveSpeed = 0;
+  }
+}
+
+function spawnCauseWave(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  AbilityImages.load('killer_whale_ability');
+  ensureCauseWaveHitMask();
+  beginCauseWavePlayerSlow(player, now);
+  const dir = playerAbilityForwardDir(player);
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const bodyR =
+    typeof getPlayerContourOuterRadiusWorld === 'function'
+      ? getPlayerContourOuterRadiusWorld(player.animal, visualTiles, imgH, now / 1000)
+      : getPlayerBodyRadiusWorld(player.animal, visualTiles, imgH) * 1.15;
+  const spawnDist = bodyR + TILE_SIZE * 0.55;
+  const speed = TILE_SIZE * CAUSE_WAVE_SPEED_TILES;
+  game.causeWaves.push({
+    cx: player.x + dir.x * spawnDist,
+    cy: player.y + dir.y * spawnDist,
+    angle: player.angle,
+    startMs: now,
+    vx: dir.x * speed,
+    vy: dir.y * speed,
+    scale: CAUSE_WAVE_START_SCALE,
+    alpha: 0
+  });
+  startCauseWaveAbilityCooldown(player, now);
+}
+
+function updateCauseWaves(dt, nowMs) {
+  const list = game.causeWaves;
+  if (!list.length) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let i = list.length - 1; i >= 0; i--) {
+    const wave = list[i];
+    const age = now - wave.startMs;
+    if (age >= CAUSE_WAVE_TRAVEL_MS + CAUSE_WAVE_FADEOUT_MS) {
+      list.splice(i, 1);
+      continue;
+    }
+    wave.cx += wave.vx * dt;
+    wave.cy += wave.vy * dt;
+    const travelT = Math.min(1, age / CAUSE_WAVE_TRAVEL_MS);
+    const grow = Math.pow(travelT, 2.45);
+    wave.scale = CAUSE_WAVE_START_SCALE + (CAUSE_WAVE_END_SCALE - CAUSE_WAVE_START_SCALE) * grow;
+    if (age < CAUSE_WAVE_FADEIN_MS) {
+      wave.alpha = age / CAUSE_WAVE_FADEIN_MS;
+    } else if (age > CAUSE_WAVE_TRAVEL_MS) {
+      wave.alpha = Math.max(0, 1 - (age - CAUSE_WAVE_TRAVEL_MS) / CAUSE_WAVE_FADEOUT_MS);
+    } else {
+      wave.alpha = 1;
+    }
+  }
+}
+
+function drawCauseWaveSegments(ctx, scale, alpha) {
+  const img = AbilityImages.get('killer_whale_ability');
+  if (!img) return;
+  const w = CAUSE_WAVE_IMG_W * scale;
+  const h = CAUSE_WAVE_IMG_H * scale;
+  const tilt = CAUSE_WAVE_SIDE_TILT_RAD;
+  ctx.save();
+  ctx.scale(1, -1);
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(img, -w / 2, 0, w, h);
+  ctx.save();
+  ctx.translate(-w / 2, 0);
+  ctx.rotate(-tilt);
+  ctx.drawImage(img, -w, 0, w, h);
+  ctx.restore();
+  ctx.save();
+  ctx.translate(w / 2, 0);
+  ctx.rotate(tilt);
+  ctx.drawImage(img, 0, 0, w, h);
+  ctx.restore();
+  ctx.restore();
+}
+
+function drawCauseWaves(ctx, camera, nowMs) {
+  const list = game.causeWaves;
+  if (!list.length) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let i = 0; i < list.length; i++) {
+    const wave = list[i];
+    if (wave.alpha <= 0.001) continue;
+    const sx = (wave.cx - camera.x) * camera.scale + ctx.canvas.width / 2;
+    const sy = (wave.cy - camera.y) * camera.scale + ctx.canvas.height / 2;
+    const scale = causeWaveWorldPixelScale(wave) * camera.scale;
+    ctx.save();
+    ctx.translate(sx, sy);
+    ctx.rotate(wave.angle);
+    drawCauseWaveSegments(ctx, scale, wave.alpha);
+    ctx.restore();
+  }
+}
+
+function startKickAbility(player, now, fxType) {
+  playerInterruptLeftClickDash(player);
+  player._kickStopFromSpeed = Math.max(
+    player.currentMoveSpeed || 0,
+    Math.hypot(player.vx || 0, player.vy || 0),
+    Math.hypot(player.iceVx || 0, player.iceVy || 0)
+  );
+  player._kickLockAngle = player.angle;
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
+  player._abilityFx = { type: fxType, startMs: now };
+  player.abilityActive = true;
+}
+
+function tryUsePlayerAbility() {
+  if (!playerCanUseAbility()) return false;
+  const player = game.player;
+  const now = performance.now();
+  if (player.animal === 'donkey') {
+    AbilityImages.load('donkey_ability');
+    startKickAbility(player, now, 'donkey_kick');
+    return true;
+  }
+  if (player.animal === 'zebra') {
+    AbilityImages.load('zebra_ability');
+    startKickAbility(player, now, 'zebra_kick');
+    return true;
+  }
+  if (player.animal === 'blue_whale') {
+    AbilityImages.load('blue_whale_ability');
+    startKickAbility(player, now, 'blue_whale_tail_slap');
+    return true;
+  }
+  if (player.animal === 'elephant') {
+    AbilityImages.load('elephant_ability');
+    startKickAbility(player, now, 'elephant_trunk_swing');
+    return true;
+  }
+  if (playerUsesRoarStyleAbility(player.animal)) {
+    startRoarAbility(player, now);
+    return true;
+  }
+  if (playerUsesCauseWaveAbility(player.animal)) {
+    spawnCauseWave(player, now);
+    return true;
+  }
+  if (playerUsesExtraBoostAbility(player.animal)) {
+    const ok = playerTryBeginDash(
+      player,
+      EXTRA_BOOST_PEAK_SPEED_TILES,
+      EXTRA_BOOST_DURATION_SEC,
+      createExtraBoostFx(player, now),
+      EXTRA_BOOST_RAMP_UP_SEC
+    );
+    return ok;
+  }
+  return false;
+}
+
+function isKickStyleAbilityFxType(type) {
+  return (
+    type === 'donkey_kick' ||
+    type === 'zebra_kick' ||
+    type === 'blue_whale_tail_slap' ||
+    type === 'elephant_trunk_swing'
+  );
+}
+
+function kickAbilityFadeAlpha(elapsed) {
+  const fadeAt = DONKEY_KICK_EXTEND_MS + DONKEY_KICK_HOLD_MS;
+  if (elapsed < fadeAt) return 1;
+  return Math.max(0, 1 - (elapsed - fadeAt) / DONKEY_KICK_FADE_MS);
+}
+
+function playerRoarAbilityActiveFx(player) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== 'roar_style') return null;
+  if (!player || !playerUsesRoarStyleAbility(player.animal)) return null;
+  return fx;
+}
+
+function roarAbilityFadeAlpha(elapsed) {
+  const fadeAt = ROAR_STYLE_EXTEND_MS + ROAR_STYLE_HOLD_MS;
+  if (elapsed < fadeAt) return 1;
+  return Math.max(0, 1 - (elapsed - fadeAt) / ROAR_STYLE_FADE_MS);
+}
+
+function playerRoarAbilityLocksMove(player) {
+  const fx = playerRoarAbilityActiveFx(player);
+  if (!fx) return false;
+  return roarAbilityFadeAlpha(performance.now() - fx.startMs) > 0.001;
+}
+
+function startRoarAbility(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  playerInterruptLeftClickDash(player);
+  player._kickStopFromSpeed = Math.max(
+    player.currentMoveSpeed || 0,
+    Math.hypot(player.vx || 0, player.vy || 0),
+    Math.hypot(player.iceVx || 0, player.iceVy || 0)
+  );
+  player._kickLockAngle = player.angle;
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
+  player._abilityFx = { type: 'roar_style', startMs: now };
+  player.abilityActive = true;
+  showPlayerChatBubble(pickRoarStyleChatLine(player.animal));
+}
+
+function finishRoarAbility(player, nowMs, startCooldown) {
+  if (!playerRoarAbilityActiveFx(player)) return;
+  if (startCooldown) startRoarStyleAbilityCooldown(player, nowMs);
+  player._abilityFx = null;
+  player.abilityActive = false;
+  player._kickStopFromSpeed = null;
+  player._kickLockAngle = null;
+}
+
+function updateRoarAbilityState(nowMs) {
+  const player = game.player;
+  const fx = playerRoarAbilityActiveFx(player);
+  if (!fx) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (roarAbilityFadeAlpha(now - fx.startMs) <= 0.001) {
+    finishRoarAbility(player, now, true);
+  }
+}
+
+function drawLionRoarFx(ctx, camera, player, nowMs, baseAlpha) {
+  const fx = playerRoarAbilityActiveFx(player);
+  if (!fx) return false;
+  const elapsed = nowMs - fx.startMs;
+  const fade = roarAbilityFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+
+  const center = player.getCenter();
+  const sx = (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const fullR = ROAR_STYLE_RADIUS_TILES * TILE_SIZE * camera.scale;
+  const expandT = Math.min(1, elapsed / ROAR_STYLE_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - expandT, 3);
+  const radius = fullR * eased;
+
+  ctx.save();
+  ctx.globalAlpha = baseAlpha * fade * ROAR_STYLE_CIRCLE_ALPHA;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  return true;
+}
+
+function playerKickAbilityActiveFx(player) {
+  const fx = player && player._abilityFx;
+  if (!fx || !isKickStyleAbilityFxType(fx.type)) return null;
+  return fx;
+}
+
+function playerKickAbilityLocksMove(player) {
+  if (playerRoarAbilityLocksMove(player)) return true;
+  if (playerCauseWaveSlowActive(player)) return true;
+  const fx = playerKickAbilityActiveFx(player);
+  if (!fx) return false;
+  return kickAbilityFadeAlpha(performance.now() - fx.startMs) > 0.001;
+}
+
+function playerAbilityHudActive(player, nowMs) {
+  if (!player) return false;
+  if (player._moleDigging) return true;
+  if (playerChargeAbilityActive(player)) return true;
+  if (playerInflateAbilityActive(player)) return true;
+  if (playerShellAbilityActive(player)) return true;
+  if (playerExtraBoostActive(player)) return true;
+  if (playerCauseWaveSlowActive(player, nowMs)) return true;
+  const roarFx = playerRoarAbilityActiveFx(player);
+  if (roarFx) {
+    const now = nowMs != null ? nowMs : performance.now();
+    return roarAbilityFadeAlpha(now - roarFx.startMs) > 0.001;
+  }
+  const fx = playerKickAbilityActiveFx(player);
+  if (!fx) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return kickAbilityFadeAlpha(now - fx.startMs) > 0.001;
+}
+
+function applyKickAbilityDecel(player, dt, iceSliding) {
+  const now = performance.now();
+  let startMs = null;
+  if (playerCauseWaveSlowActive(player, now)) {
+    startMs = player._causeWaveSlowStartMs != null ? player._causeWaveSlowStartMs : now;
+  } else {
+    const fx = player._abilityFx;
+    if (!fx) return;
+    startMs = fx.startMs;
+  }
+  const causeWaveSlow = playerCauseWaveSlowActive(player, now);
+  const elapsedSec = (now - startMs) / 1000;
+  const slowSec = causeWaveSlow ? CAUSE_WAVE_SLOW_BLEND_SEC : DONKEY_KICK_SLOW_SEC;
+  const t = Math.min(1, elapsedSec / slowSec);
+  const ease = t * t * (3 - 2 * t);
+  const from = player._kickStopFromSpeed > 0 ? player._kickStopFromSpeed : 0;
+  const crawl = TILE_SIZE * DONKEY_KICK_CRAWL_TILES;
+  let target;
+  if (causeWaveSlow) {
+    target = from <= 0 ? 0 : from * CAUSE_WAVE_SLOW_SPEED_FRAC;
+  } else {
+    target = from <= 0 ? 0 : Math.min(from, crawl);
+  }
+  const speed = from + (target - from) * ease;
+  player.currentMoveSpeed = speed;
+  const ang = player._kickLockAngle != null ? player._kickLockAngle : player.angle;
+  const nx = Math.cos(ang + Math.PI / 2);
+  const ny = Math.sin(ang + Math.PI / 2);
+  if (iceSliding) {
+    const v = Math.hypot(player.iceVx || 0, player.iceVy || 0);
+    if (v > 1e-4 && speed > 0.5) {
+      const s = speed / v;
+      player.iceVx *= s;
+      player.iceVy *= s;
+      player.x += player.iceVx * dt;
+      player.y += player.iceVy * dt;
+    } else if (speed > 0.5) {
+      player.iceVx = nx * speed;
+      player.iceVy = ny * speed;
+      player.x += player.iceVx * dt;
+      player.y += player.iceVy * dt;
+    } else {
+      player.iceVx = 0;
+      player.iceVy = 0;
+    }
+  } else if (speed > 0.5) {
+    player.vx = nx * speed;
+    player.vy = ny * speed;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+  } else {
+    player.vx = 0;
+    player.vy = 0;
+  }
+}
+
+function drawExtraBoostWorldMark(ctx, camera, fx, baseAlpha, nowMs) {
+  const elapsed = nowMs - fx.startMs;
+  if (elapsed >= EXTRA_BOOST_DURATION_SEC * 1000) return false;
+  const dimR = fx.dimRWorld * camera.scale;
+  const sx = (fx.worldCx - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (fx.worldCy - camera.y) * camera.scale + ctx.canvas.height / 2;
+  ctx.save();
+  ctx.globalAlpha = baseAlpha * DONKEY_KICK_CIRCLE_ALPHA;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(sx, sy, dimR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+  return true;
+}
+
+function drawDonkeyBackKickFx(ctx, innerRadius, outerRadius, ringOffset, scale, nowMs, fx, baseAlpha) {
+  const elapsed = nowMs - fx.startMs;
+  const fade = kickAbilityFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+  const img = AbilityImages.get('donkey_ability');
+  const kickScale = scale * DONKEY_KICK_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 185) * kickScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 123) * kickScale;
+  const endCy = -(innerRadius * (1 - DONKEY_KICK_END_INSET) + ah / 2);
+  const extendT = Math.min(1, elapsed / DONKEY_KICK_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - extendT, 3);
+  const cy = endCy * eased;
+  const dimR = outerRadius;
+  const alpha = baseAlpha * fade;
+
+  ctx.save();
+  ctx.translate(ringOffset.x, ringOffset.y);
+  ctx.globalAlpha = alpha * DONKEY_KICK_CIRCLE_ALPHA;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(0, -(outerRadius + dimR), dimR, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (img) {
+    ctx.globalAlpha = alpha;
+    ctx.translate(0, cy);
+    ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+  }
+  ctx.restore();
+  return true;
+}
+
+function drawZebraKickFx(ctx, innerRadius, outerRadius, ringOffset, scale, nowMs, fx, baseAlpha) {
+  const elapsed = nowMs - fx.startMs;
+  const fade = kickAbilityFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+  const img = AbilityImages.get('zebra_ability');
+  const kickScale = scale * ZEBRA_KICK_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 185) * kickScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 123) * kickScale;
+  const attachDist = innerRadius * (1 - ZEBRA_KICK_ANCHOR_INSET);
+  const endCy = -(ah / 2 + innerRadius * (DONKEY_KICK_END_INSET + ZEBRA_KICK_STOP_EXTEND));
+  const extendT = Math.min(1, elapsed / DONKEY_KICK_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - extendT, 3);
+  const cy = endCy * eased;
+  const dimR = outerRadius * ZEBRA_KICK_CIRCLE_RADIUS_MULT;
+  const alpha = baseAlpha * fade;
+
+  ctx.save();
+  ctx.translate(ringOffset.x, ringOffset.y);
+  for (let i = 0; i < ZEBRA_KICK_LEGS.length; i++) {
+    const leg = ZEBRA_KICK_LEGS[i];
+    const anchorRad = (leg.anchorDeg * Math.PI) / 180;
+    const dirX = Math.sin(anchorRad);
+    const dirY = -Math.cos(anchorRad);
+    const anchorX = dirX * attachDist;
+    const anchorY = dirY * attachDist;
+    const rotRad = (leg.rotateDeg * Math.PI) / 180;
+    const footLocalY = cy;
+    const footX = anchorX - footLocalY * Math.sin(rotRad);
+    const footY = anchorY + footLocalY * Math.cos(rotRad);
+
+    if (img) {
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.translate(anchorX, anchorY);
+      ctx.rotate(rotRad);
+      ctx.translate(0, cy);
+      ctx.translate(0, ah / 2);
+      ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+      ctx.restore();
+    }
+
+    ctx.save();
+    ctx.globalAlpha = alpha * DONKEY_KICK_CIRCLE_ALPHA;
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.arc(footX, footY, dimR, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+  ctx.restore();
+  return true;
+}
+
+function drawBlueWhaleTailSlapFx(ctx, innerRadius, outerRadius, ringOffset, scale, nowMs, fx, baseAlpha) {
+  const elapsed = nowMs - fx.startMs;
+  const fade = kickAbilityFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+  const img = AbilityImages.get('blue_whale_ability');
+  const kickScale = scale * BLUE_WHALE_TAIL_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 185) * kickScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 185) * kickScale;
+  const endCy = -(innerRadius * (1 - DONKEY_KICK_END_INSET) + ah / 2);
+  const extendT = Math.min(1, elapsed / DONKEY_KICK_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - extendT, 3);
+  const cy = endCy * eased;
+  const dimR = outerRadius * ABILITY_AOE_CIRCLE_RADIUS_MULT;
+  const alpha = baseAlpha * fade;
+
+  ctx.save();
+  ctx.translate(ringOffset.x, ringOffset.y);
+  ctx.globalAlpha = alpha * DONKEY_KICK_CIRCLE_ALPHA;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(0, -(outerRadius + dimR), dimR, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (img) {
+    ctx.globalAlpha = alpha;
+    ctx.translate(0, cy);
+    ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+  }
+  ctx.restore();
+  return true;
+}
+
+function playerAbilityForwardDir(player) {
+  const ang =
+    player && player._kickLockAngle != null ? player._kickLockAngle : player ? player.angle : 0;
+  return {
+    x: Math.cos(ang + Math.PI / 2),
+    y: Math.sin(ang + Math.PI / 2)
+  };
+}
+
+function getElephantAbilityFeastCircleWorld(player, nowMs, tileSize) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== 'elephant_trunk_swing') return null;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (kickAbilityFadeAlpha(now - fx.startMs) <= 0.001) return null;
+  const ts = tileSize || TILE_SIZE;
+  const innerR = foodPlayerBodyRadiusWorld(player, ts);
+  const contourR = foodPlayerContourRadiusWorld(player, ts);
+  const dimR = contourR * ABILITY_AOE_CIRCLE_RADIUS_MULT;
+  const forwardDist = innerR * (1 - ELEPHANT_TRUNK_ANCHOR_INSET) + dimR;
+  const dir = playerAbilityForwardDir(player);
+  return {
+    cx: player.x + dir.x * forwardDist,
+    cy: player.y + dir.y * forwardDist,
+    r: dimR
+  };
+}
+
+function elephantTrunkSwingMotion(elapsed) {
+  const activeMs = DONKEY_KICK_EXTEND_MS + DONKEY_KICK_HOLD_MS;
+  const maxSwing = (ELEPHANT_TRUNK_SWING_DEG * Math.PI) / 180;
+  const extendT = Math.min(1, elapsed / DONKEY_KICK_EXTEND_MS);
+  const reach = 1 - Math.pow(1 - extendT, 3);
+  if (elapsed < activeMs) {
+    const t = elapsed / activeMs;
+    const e = 1 - Math.pow(1 - t, 2);
+    return { reach, swingRad: maxSwing - 2 * maxSwing * e };
+  }
+  const fadeT = Math.min(1, (elapsed - activeMs) / DONKEY_KICK_FADE_MS);
+  return { reach: reach * (1 - fadeT), swingRad: -maxSwing };
+}
+
+function drawElephantTrunkSwingFx(ctx, innerRadius, outerRadius, ringOffset, scale, nowMs, fx, baseAlpha) {
+  const elapsed = nowMs - fx.startMs;
+  const fade = kickAbilityFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+  const img = AbilityImages.get('elephant_ability');
+  const trunkScale = scale * ELEPHANT_TRUNK_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 164) * trunkScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 185) * trunkScale;
+  const { reach, swingRad } = elephantTrunkSwingMotion(elapsed);
+  const attachDist = innerRadius * (1 - ELEPHANT_TRUNK_ANCHOR_INSET);
+  const reachPx = innerRadius * ELEPHANT_TRUNK_REACH_INNER_MULT * reach;
+  const dimR = outerRadius * ABILITY_AOE_CIRCLE_RADIUS_MULT;
+  const circleCy = attachDist + dimR;
+  const alpha = baseAlpha * fade;
+
+  ctx.save();
+  ctx.translate(ringOffset.x, ringOffset.y);
+  ctx.globalAlpha = alpha * DONKEY_KICK_CIRCLE_ALPHA;
+  ctx.fillStyle = '#000';
+  ctx.beginPath();
+  ctx.arc(0, circleCy, dimR, 0, Math.PI * 2);
+  ctx.fill();
+
+  if (img) {
+    ctx.save();
+    ctx.globalAlpha = alpha;
+    ctx.translate(0, attachDist);
+    ctx.rotate(swingRad);
+    ctx.translate(0, reachPx);
+    ctx.translate(0, ah / 2);
+    ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+    ctx.restore();
+  }
+  ctx.restore();
+  return true;
+}
+
+function drawPlayerAbilityFx(ctx, player, innerRadius, outerRadius, ringOffset, scale, nowMs, baseAlpha) {
+  const fx = player && player._abilityFx;
+  if (!fx) return;
+  if (fx.type === 'charge' || fx.type === 'inflate' || fx.type === 'extra_boost') return;
+  let alive = false;
+  if (fx.type === 'donkey_kick') {
+    alive = drawDonkeyBackKickFx(
+      ctx,
+      innerRadius,
+      outerRadius,
+      ringOffset,
+      scale,
+      nowMs,
+      fx,
+      baseAlpha
+    );
+  } else if (fx.type === 'zebra_kick') {
+    alive = drawZebraKickFx(
+      ctx,
+      innerRadius,
+      outerRadius,
+      ringOffset,
+      scale,
+      nowMs,
+      fx,
+      baseAlpha
+    );
+  } else if (fx.type === 'blue_whale_tail_slap') {
+    alive = drawBlueWhaleTailSlapFx(
+      ctx,
+      innerRadius,
+      outerRadius,
+      ringOffset,
+      scale,
+      nowMs,
+      fx,
+      baseAlpha
+    );
+  } else if (fx.type === 'elephant_trunk_swing') {
+    alive = drawElephantTrunkSwingFx(
+      ctx,
+      innerRadius,
+      outerRadius,
+      ringOffset,
+      scale,
+      nowMs,
+      fx,
+      baseAlpha
+    );
+  }
+  if (!alive && isKickStyleAbilityFxType(fx.type)) {
+    startKickAbilityCooldown(player, nowMs);
+    player._abilityFx = null;
+    player.abilityActive = false;
+    player._kickStopFromSpeed = null;
+    player._kickLockAngle = null;
+    if (player._skipDiveUntilRmbRelease) tryBeginDiveFromInput();
+  }
+}
+
+function tryStartMoleDig(player) {
+  if (!player || player.animal !== 'mole') return false;
+  if (player._moleDigging) return true;
+  if (player._digBlockedUntilRelease) return false;
+  if (player._died || isDeathSpectating()) return false;
+  if (!playerCanUseAbility()) return false;
+  if (!game.map || !playerMoleCanDig(game.map, player)) return false;
+  player.diving = true;
+  player._moleDigging = true;
+  player._diveHoldResume = true;
+  player._diveUnstuck = false;
+  player._diveReenterFromHill = false;
+  player._diveBubbleFill = MOLE_DIG_BUBBLE_COLOR;
+  player.breath = 100;
+  player.abilityActive = true;
+  const ch = game.hud && game.hud.water;
+  if (ch) {
+    hudClearWaterBarAnims(ch);
+    hudSetWaterDisplayInstant(ch, 100);
+  }
+  return true;
+}
+
+function playerStartDive(player) {
+  if (!player) return;
+  player.diving = true;
+  player._moleDigging = false;
+  player._diveBubbleFill = null;
+  player._diveHoldResume = true;
+  player._diveUnstuck = false;
+  player._diveReenterFromHill = false;
+  player.breath = 100;
+  const ch = game.hud && game.hud.water;
+  if (ch) {
+    hudClearWaterBarAnims(ch);
+    hudSetWaterDisplayInstant(ch, 100);
+  }
+  if (
+    (player.animal === 'killer_whale' || player.animal === 'blue_whale') &&
+    game.map &&
+    typeof FoodSystem !== 'undefined' &&
+    typeof FoodSystem.spawnWhaleDiveBurstFood === 'function'
+  ) {
+    FoodSystem.spawnWhaleDiveBurstFood(game.map, player, performance.now());
+  }
+}
+
+function playerStopDive(player, nowMs, opts) {
+  if (!player || !player.diving) return;
+  const moleDig = !!player._moleDigging;
+  player.diving = false;
+  player._moleDigging = false;
+  if (moleDig) player.abilityActive = false;
+  player.breath = 100;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (moleDig) {
+    player._abilityCooldownUntilMs = now + MOLE_DIG_COOLDOWN_MS;
+    player._abilityCooldownTotalMs = MOLE_DIG_COOLDOWN_MS;
+    player.abilityCooldown = MOLE_DIG_COOLDOWN_MS / 1000;
+    if (opts && opts.blockUntilRelease) player._digBlockedUntilRelease = true;
+  } else {
+    player._diveCooldownUntilMs = now + DIVING_COOLDOWN_SEC * 1000;
+  }
+  const ch = game.hud && game.hud.water;
+  if (ch && playerUsesWaterSystem(player)) {
+    hudClearWaterBarAnims(ch);
+    hudSetWaterDisplayInstant(ch, Math.max(0, Math.min(100, player.water)));
+  }
+  player._diveUnstuck = true;
+  const leftWater = !!(opts && opts.leftWater);
+  if (!leftWater && game.map && game.map.isPointOnHillOrRock(player.x, player.y, true)) {
+    player._diveReenterFromHill = true;
+  }
+}
+
+function updateDiveVisualAlpha(player, dt) {
+  if (!player) return;
+  const step = dt != null && dt > 0 ? dt : 1 / 60;
+  const rate = step / DIVING_VISUAL_FADE_SEC;
+  let alpha = player._diveVisualAlpha != null ? player._diveVisualAlpha : 0;
+  if (player.diving) alpha = Math.min(1, alpha + rate);
+  else alpha = Math.max(0, alpha - rate);
+  player._diveVisualAlpha = alpha;
+  if (!player.diving && alpha <= 0) player._diveBubbleFill = null;
+}
+
+function drawPlayerDivingCircles(ctx, innerRadius, timeSec, alpha, fill) {
+  if (alpha <= 0.001 || !(innerRadius > 0) || !(DIVING_IMAGE_EXTENT > 0)) return;
+  const diveScale = innerRadius / DIVING_IMAGE_EXTENT;
+  const tDive = timeSec * DIVING_PULSE_TSPOTS;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.fillStyle = fill || DIVING_FILL;
+  const rMin = DIVING_CIRCLE_R_MIN * diveScale;
+  const rMax = DIVING_CIRCLE_R_MAX * diveScale;
+  for (let i = 0; i < DIVING_CIRCLES.length; i++) {
+    const c = DIVING_CIRCLES[i];
+    const t = 0.5 + 0.5 * Math.sin(tDive * DIVING_PULSE_SIN_SCALE + c.phase);
+    const r = rMin + (rMax - rMin) * t;
+    if (r <= 0.15) continue;
+    ctx.beginPath();
+    ctx.arc(
+      c.x * DIVING_CIRCLE_SPREAD * diveScale,
+      c.y * DIVING_CIRCLE_SPREAD * diveScale,
+      r,
+      0,
+      Math.PI * 2
+    );
+    ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawDiveBodyDot(ctx, spriteScale, offset, radius, color) {
+  if (!(spriteScale > 0) || !(radius > 0) || !offset) return;
+  const r = radius * spriteScale;
+  if (r <= 0.2) return;
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  ctx.arc(offset.x * spriteScale, offset.y * spriteScale, r, 0, Math.PI * 2);
+  ctx.fill();
+}
+
+function drawBlueWhaleDiveDot(ctx, spriteScale) {
+  drawDiveBodyDot(
+    ctx,
+    spriteScale,
+    BLUE_WHALE_DIVE_DOT_OFFSET,
+    BLUE_WHALE_DIVE_DOT_R,
+    BLUE_WHALE_DIVE_DOT_COLOR
+  );
+}
+
+function drawKillerWhaleDiveDot(ctx, spriteScale) {
+  drawDiveBodyDot(
+    ctx,
+    spriteScale,
+    KILLER_WHALE_DIVE_DOT_OFFSET,
+    KILLER_WHALE_DIVE_DOT_R,
+    KILLER_WHALE_DIVE_DOT_COLOR
+  );
+}
+
+function drawSharkDiveFin(ctx, spriteScale) {
+  if (!(spriteScale > 0)) return;
+  ctx.fillStyle = SHARK_FIN_COLOR;
+  ctx.beginPath();
+  for (let i = 0; i < SHARK_FIN_LOCAL.length; i++) {
+    const p = SHARK_FIN_LOCAL[i];
+    const x = p.x * spriteScale * SHARK_FIN_WIDTH_MULT;
+    const y = p.y * spriteScale;
+    if (i === 0) ctx.moveTo(x, y);
+    else ctx.lineTo(x, y);
+  }
+  ctx.closePath();
+  ctx.fill();
 }
 
 function fillPlayerWaterInstant() {
@@ -1281,13 +4018,14 @@ function playerMouthWorldPos(player) {
   };
 }
 
+/** World target when food is eaten (sprite center). */
+function playerEatCenterWorldPos(player) {
+  if (!player) return { x: 0, y: 0 };
+  return { x: player.x, y: player.y };
+}
+
 function playerCanDash(player) {
-  if (!player) return false;
-  if (playerIsDashActive(player)) return false;
-  if (player._dashRechargeUntilMs && performance.now() < player._dashRechargeUntilMs) return false;
-  if (playerIsIceSliding(player, game.map)) return false;
-  if (playerUsesWaterSystem(player) && player.water <= WATER_DASH_MIN) return false;
-  return true;
+  return playerCanBeginDash(player, false);
 }
 
 function playerEndWaterDropDepletionPause(player) {
@@ -1419,6 +4157,8 @@ class Player {
     this._dashDirX = 0;
     this._dashDirY = 0;
     this._dashWaterRemaining = 0;
+    this._dashDurationSec = 0;
+    this._dashRampUpSec = 0;
     this._dashRechargeUntilMs = 0;
     this._landWaterSpikeNextMs = null;
     this._landWaterRefillSpikeNextMs = null;
@@ -1449,9 +4189,25 @@ class Player {
     this.color = '#8B4513';
     this.abilityCooldown = 0;
     this.abilityActive = false;
+    this._abilityFx = null;
+    this._abilityCooldownUntilMs = 0;
+    this._abilityCooldownTotalMs = 0;
     this.running = false;
     this.diving = false;
+    this._moleDigging = false;
+    this._digBlockedUntilRelease = false;
+    this._diveBubbleFill = null;
     this.breath = 100;
+    this._diveVisualAlpha = 0;
+    this._diveCooldownUntilMs = 0;
+    this._diveHoldResume = false;
+    this._skipDiveUntilRmbRelease = false;
+    this._chargeBlendOutMs = null;
+    this._chargeBlockedUntilRmbRelease = false;
+    this._inflateBlockedUntilRelease = false;
+    this._shellBlockedUntilRelease = false;
+    this._diveUnstuck = false;
+    this._diveReenterFromHill = false;
     this.stunned = 0;
     this.poisoned = 0;
     this.invulnerable = 120; // 2s spawn invuln
@@ -1459,6 +4215,14 @@ class Player {
     this.movedTowardCursor = false;
     this.currentMoveSpeed = 0;
     this._riverCurrentHillBlocked = false;
+    this._riverHillPinched = false;
+    this._pinchHoldX = null;
+    this._pinchHoldY = null;
+    this._pinchLastDx = null;
+    this._pinchLastDy = null;
+    this._hillPinchFrozen = false;
+    this._hillPinchSpeed = 1;
+    this._hillPinchBraking = false;
     this.visualTileScale = computePlayerVisualTileScale('mouse', 0);
     this.updateFromAnimal();
     this.maxHealth = getPlayerMaxHealthTarget(this);
@@ -1502,6 +4266,59 @@ class Player {
         getEffectiveXpForAnimalTier(this.animal, this.xp)
       );
     }
+    if (this.animal === 'donkey') AbilityImages.load('donkey_ability');
+    else if (this.animal === 'zebra') AbilityImages.load('zebra_ability');
+    else if (this.animal === 'blue_whale') AbilityImages.load('blue_whale_ability');
+    else if (this.animal === 'elephant') AbilityImages.load('elephant_ability');
+    else if (CHARGE_ABILITY_ANIMALS[this.animal]) AbilityImages.load(CHARGE_ABILITY_ANIMALS[this.animal]);
+    else if (this.animal === 'pufferfish') AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
+    else if (SHELL_ABILITY_IMAGES[this.animal]) AbilityImages.load(SHELL_ABILITY_IMAGES[this.animal]);
+    else if (this.animal === 'killer_whale') AbilityImages.load('killer_whale_ability');
+    const kickFxForAnimal =
+      this.animal === 'donkey'
+        ? 'donkey_kick'
+        : this.animal === 'zebra'
+          ? 'zebra_kick'
+          : this.animal === 'blue_whale'
+            ? 'blue_whale_tail_slap'
+            : this.animal === 'elephant'
+              ? 'elephant_trunk_swing'
+              : null;
+    if (kickFxForAnimal == null && this._abilityFx && isKickStyleAbilityFxType(this._abilityFx.type)) {
+      this._abilityFx = null;
+      this._kickStopFromSpeed = null;
+      this._kickLockAngle = null;
+    } else if (kickFxForAnimal && this._abilityFx && this._abilityFx.type !== kickFxForAnimal) {
+      this._abilityFx = null;
+      this._kickStopFromSpeed = null;
+      this._kickLockAngle = null;
+    }
+    if (
+      this._abilityFx &&
+      this._abilityFx.type === 'charge' &&
+      CHARGE_ABILITY_ANIMALS[this.animal] !== this._abilityFx.image
+    ) {
+      stopChargeAbility(this, performance.now(), false);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'inflate' && !playerUsesHoldInflateAbility(this.animal)) {
+      stopInflateAbility(this, performance.now(), false);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'shell') {
+      const shellImg = SHELL_ABILITY_IMAGES[this.animal];
+      if (!shellImg || this._abilityFx.image !== shellImg) stopShellAbility(this);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'extra_boost' && !playerUsesExtraBoostAbility(this.animal)) {
+      finishExtraBoostAbility(this, performance.now(), false);
+      playerCancelDash(this);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'roar_style' && !playerUsesRoarStyleAbility(this.animal)) {
+      finishRoarAbility(this, performance.now(), false);
+    }
+    if (!playerUsesCauseWaveAbility(this.animal)) {
+      this._causeWaveSlowUntilMs = null;
+      this._causeWaveSlowStartMs = null;
+      this._causeWaveSmoothRecoverUntilMs = null;
+    }
   }
 
   getTier() {
@@ -1519,39 +4336,7 @@ class Player {
   }
 
   dash() {
-    if (!playerCanDash(this)) return;
-    const targetX = game.mouseInitialized ? game.mouse.worldX : this.x;
-    const targetY = game.mouseInitialized ? game.mouse.worldY : this.y;
-    const dx = targetX - this.x;
-    const dy = targetY - this.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist > 1) {
-      const nx = dx / dist;
-      const ny = dy / dist;
-      let dashSpeed = TILE_SIZE * DASH_PEAK_SPEED_TILES;
-      dashSpeed *= getPlayerTerrainDashMultiplier(this, game.map);
-      if (!playerIgnoresRiverCurrent(this.animal)) {
-        const current = game.map.getRiverCurrent(this.x, this.y, true);
-        if (current.vx !== 0 || current.vy !== 0) {
-          const currentMag = Math.hypot(current.vx, current.vy);
-          const cosAngle = (nx * current.vx + ny * current.vy) / currentMag;
-          const resistAgainst = playerResistsRiverCurrentWhenAgainst(this.animal) && cosAngle < 0;
-          if (!resistAgainst) {
-            const angleFactor = 0.5 + 0.5 * cosAngle;
-            dashSpeed *= 0.6 + 0.8 * angleFactor;
-          }
-        }
-      }
-      this._dashElapsed = 0;
-      this._dashPeakSpeed = dashSpeed;
-      this._dashDirX = nx;
-      this._dashDirY = ny;
-      this._dashMoveBlend = 0;
-      if (playerUsesWaterSystem(this)) {
-        this._dashWaterRemaining = DASH_WATER_SPIKE_AMOUNT;
-        startDashWaterHudAnim(this);
-      }
-    }
+    playerTryBeginDash(this, DASH_PEAK_SPEED_TILES, DASH_DURATION_SEC, null);
   }
 
   updateWater(dt) {
@@ -1569,7 +4354,7 @@ class Player {
       if (this.water >= 100) {
         this.water = 100;
         this._healingStoneWaterRefillActive = false;
-      } else if (!playerIsDashWaterDraining(this) && !playerIsWaterDepletionPaused(this)) {
+      } else if (!playerIsDashWaterDraining(this)) {
         const rate = WATER_SOURCE_REFILL_PER_SEC * this._healingStoneHealMult;
         this.water = Math.min(100, this.water + rate * dt);
         this._healingStoneWaterRefillActive = true;
@@ -1784,7 +4569,6 @@ class Player {
       isDashing ? this._dashPeakSpeed || 0 : 0,
       TILE_SIZE * 2
     );
-    if (isNewHit && typeof grantFoodXp === 'function') grantFoodXp(this, 'mushroom_bush');
     this._mushroomBushHitSpeedCap = speedNow;
     this._mushroomBushEnvelopeKeep = MUSHROOM_BUSH_EDIBLE_DRAG_KEEP;
     this._mushroomBushEnvelopePhase = 'down';
@@ -1810,25 +4594,40 @@ class Player {
     foodDragKeep = Math.min(foodDragKeep, mushroomKeep);
     this._applyMushroomBushEnvelopeSpeed(iceSliding);
 
-    if (game.mouseLeftHeld && !iceSliding) this.dash();
+    const kickLock = playerKickAbilityLocksMove(this);
+    const causeWaveRecover = playerCauseWaveSmoothRecoverActive(this);
+    if (game.mouseLeftHeld && !iceSliding && !kickLock) this.dash();
 
     if (playerIsDashActive(this)) {
       this._dashElapsed += dt;
-      if (this._dashElapsed >= DASH_DURATION_SEC) {
+      const dashDur = playerDashDurationSec(this);
+      if (this._dashElapsed >= dashDur) {
+        const extraBoost = playerExtraBoostActive(this);
         this._dashPeakSpeed = 0;
         this._dashElapsed = 0;
         this._dashMoveBlend = 0;
         this._dashWaterRemaining = 0;
+        this._dashDurationSec = 0;
+        this._dashRampUpSec = 0;
         this._dashRechargeUntilMs = performance.now() + DASH_WATER_COOLDOWN_SEC * 1000;
+        if (extraBoost) finishExtraBoostAbility(this, performance.now(), true);
         if (!iceSliding) {
           this.vx = 0;
           this.vy = 0;
         }
       } else {
-        const factor = playerDashSpeedFactor(this._dashElapsed);
+        const factor = playerDashSpeedFactor(this._dashElapsed, dashDur, playerDashRampUpSec(this));
         const effectiveFactor = factor * foodDragKeep;
         this._dashMoveBlend = factor;
-        if (!iceSliding) {
+        if (iceSliding && playerExtraBoostActive(this)) {
+          const speed = this._dashPeakSpeed * effectiveFactor;
+          this.iceVx = this._dashDirX * speed;
+          this.iceVy = this._dashDirY * speed;
+          if (speed > 0.5) {
+            this.iceVelPhiPrev = Math.atan2(this.iceVy, this.iceVx);
+          }
+          this.currentMoveSpeed = speed;
+        } else if (!iceSliding && !causeWaveRecover) {
           let vx = this._dashDirX * this._dashPeakSpeed * effectiveFactor;
           let vy = this._dashDirY * this._dashPeakSpeed * effectiveFactor;
           if (!playerIgnoresRiverCurrent(this.animal)) {
@@ -1852,21 +4651,15 @@ class Player {
           this.vx = vx;
           this.vy = vy;
           this._applyMushroomBushEnvelopeSpeed(false);
+        } else if (!iceSliding && causeWaveRecover) {
+          this._dashMoveBlend = 0;
         }
       }
     } else {
       this._dashMoveBlend = 0;
     }
 
-    // Apply dash velocity (not while ice-sliding)
-    if (iceSliding) {
-      this.vx = 0;
-      this.vy = 0;
-    } else {
-      this._applyMushroomBushEnvelopeSpeed(false);
-      this.x += this.vx * dt;
-      this.y += this.vy * dt;
-    }
+    // Apply dash velocity after intersection brake so a dash can coast like a walk.
 
     const targetX = game.mouseInitialized ? game.mouse.worldX : this.x;
     const targetY = game.mouseInitialized ? game.mouse.worldY : this.y;
@@ -1887,7 +4680,7 @@ class Player {
     const ignoresRiver = playerIgnoresRiverCurrent(this.animal);
     const inRiver = game.map.isInRiver(this.x, this.y);
     const dashDecay = !iceSliding && !ignoresRiver && inRiver && !playerIsDashActive(this) ? 0.3 : 0.94;
-    if (!iceSliding && !playerIsDashActive(this)) {
+    if (!kickLock && !iceSliding && !playerIsDashActive(this)) {
       this.vx *= dashDecay;
       this.vy *= dashDecay;
     }
@@ -1912,7 +4705,7 @@ class Player {
           this._riverCurrentHillBlocked = false;
         }
       }
-      if (applyPush && !isDashing) {
+      if (applyPush && !isDashing && !kickLock) {
         this.x += current.vx * dt;
         this.y += current.vy * dt;
       }
@@ -1922,12 +4715,26 @@ class Player {
 
     const transitionWidth = this.size * 2;
     const useIceSlide = iceSliding;
-    const dashBlend = !useIceSlide && this._dashMoveBlend > 0 ? this._dashMoveBlend : 0;
+    const extraBoostOnIce = useIceSlide && playerExtraBoostActive(this);
+    const dashBlend =
+      this._dashMoveBlend > 0 && (!useIceSlide || extraBoostOnIce) && !causeWaveRecover
+        ? this._dashMoveBlend
+        : 0;
 
     // 1. First rotate towards cursor (nose points toward mouse)
-    if (game.mouseInitialized && dist > 1) {
+    if (!kickLock && game.mouseInitialized && dist > 1) {
       const rotSpeed = 10;
       this.angle += angleDiff * (1 - Math.exp(-rotSpeed * dt));
+    }
+    updatePlayerHillPinchBrake(this, game.map, dt);
+
+    if (iceSliding) {
+      this.vx = 0;
+      this.vy = 0;
+    } else if (!kickLock) {
+      this._applyMushroomBushEnvelopeSpeed(false);
+      this.x += this.vx * dt;
+      this.y += this.vy * dt;
     }
 
     // 2. Then move in the direction the player is facing
@@ -1939,12 +4746,26 @@ class Player {
     let targetVy = 0;
     let landTargetSpeed = 0;
 
-    if (dist > deadZone && (useIceSlide || aligned)) {
+    if (kickLock) {
+      this.movedTowardCursor = false;
+      applyKickAbilityDecel(this, dt, useIceSlide);
+    } else if (dist > deadZone && (useIceSlide || aligned)) {
       const excess = dist - deadZone;
       const t = Math.min(1, excess / transitionWidth);
       const smoothFactor = t * t * (3 - 2 * t);
       let terrainSlow = getPlayerTerrainSpeedMultiplier(this, game.map);
-      let maxSpeed = TILE_SIZE * 3 * smoothFactor * terrainSlow * foodDragKeep;  // px/s
+      const chargeMult = playerChargeAbilitySpeedMult(this);
+      const inflateSpeedMult = playerInflateAbilitySpeedMult(this);
+      const shellSpeedMult = playerShellAbilitySpeedMult(this);
+      let maxSpeed =
+        TILE_SIZE *
+        3 *
+        smoothFactor *
+        terrainSlow *
+        foodDragKeep *
+        chargeMult *
+        inflateSpeedMult *
+        shellSpeedMult; // px/s
       const moveCurrent = game.map.getRiverCurrent(this.x, this.y, false);
       if (!this._riverCurrentHillBlocked) {
         maxSpeed = applyRiverCurrentMoveSpeedBonus(maxSpeed, this, moveCurrent);
@@ -1962,7 +4783,9 @@ class Player {
       this.movedTowardCursor = false;
     }
 
-    if (useIceSlide) {
+    if (kickLock) {
+      /* Decel already applied above. */
+    } else if (useIceSlide) {
       const phi1 = this.angle + Math.PI / 2;
       const v0 = Math.hypot(this.iceVx, this.iceVy);
       const phi0 = this.iceVelPhiPrev != null
@@ -1979,7 +4802,7 @@ class Player {
       const speedCap = (landTargetSpeed > 0 ? landTargetSpeed : ICE_REF_SPEED) * foodDragKeep;
       const atSpeedCap = v0 >= speedCap;
 
-      const F2 = dist > deadZone && landTargetSpeed > 0 && !atSpeedCap
+      const F2 = dist > deadZone && landTargetSpeed > 0 && !atSpeedCap && !this._hillPinchBraking
         ? landTargetSpeed * ICE_F2_SCALE
         : 0;
       const F1 = v0 > 0.5 ? ICE_F1 * (v0 / ICE_REF_SPEED) : 0;
@@ -2020,6 +4843,12 @@ class Player {
         this.iceVx *= scale;
         this.iceVy *= scale;
       }
+      if (extraBoostOnIce && this._dashMoveBlend > 0 && !kickLock) {
+        const dashSpeed = this._dashPeakSpeed * this._dashMoveBlend * foodDragKeep;
+        this.iceVx = this._dashDirX * dashSpeed;
+        this.iceVy = this._dashDirY * dashSpeed;
+        this.iceVelPhiPrev = Math.atan2(this.iceVy, this.iceVx);
+      }
       this.x += this.iceVx * dt;
       this.y += this.iceVy * dt;
       this.iceAccelMag = Math.hypot(ax, ay);
@@ -2046,12 +4875,12 @@ class Player {
           if (residual > this.currentMoveSpeed) {
             this.currentMoveSpeed = Math.min(targetSpeed, residual, this._mushroomBushEnvelopeSpeedCap());
           }
-          if (dashBlend > 0) {
+          if (dashBlend > 0 && !this._hillPinchBraking) {
             const dashFloor =
               (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep;
             this.currentMoveSpeed = Math.max(this.currentMoveSpeed, Math.min(targetSpeed, dashFloor));
           }
-          const acceleration = targetSpeed * 12;
+          const acceleration = this._hillPinchBraking ? 0 : targetSpeed * 12;
           if (foodDragKeep < 1) {
             this.currentMoveSpeed = Math.min(this.currentMoveSpeed, targetSpeed * foodDragKeep);
           }
@@ -2064,7 +4893,7 @@ class Player {
       } else if (!useIceSlide) {
         this.movedTowardCursor = false;
         const residual = Math.hypot(this.vx, this.vy);
-        if (dashBlend > 0) {
+        if (dashBlend > 0 && !this._hillPinchBraking) {
           const dashFloor =
             (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep;
           this.currentMoveSpeed = Math.max(this.currentMoveSpeed, dashFloor);
@@ -2082,20 +4911,55 @@ class Player {
       }
     }
 
+    this._hillBodyCacheKey = null;
+    this._hillBodyCache = null;
+
     let px = this.x;
     let py = this.y;
-    if (!playerIsDragonTier(this.animal)) {
-      const hillResolved = game.map.resolvePlayerHillCollision(
-        px,
-        py,
-        this.angle,
-        getPlayerHillResolveSpriteMeta(this),
-        getPlayerHillCollisionOpts(this.animal)
-      );
-      px = hillResolved.x;
-      py = hillResolved.y;
+    const phaseObstacles = playerPhasesObstacles(this);
+    const diveUnstuck = playerDiveUnstuckActive(this);
+    if (diveUnstuck) {
+      playerApplyDiveUnstuck(this, dt);
+      px = this.x;
+      py = this.y;
     }
-    if (!playerIgnoresMushroomBushCollision(this.animal)) {
+    if (!phaseObstacles && !diveUnstuck && !playerIsDragonTier(this.animal)) {
+      const hillR = getPlayerHillContourRadius(this);
+      const hillOpts = getPlayerHillCollisionOpts(this.animal);
+      const hillBodies = getCachedPlayerHillBodies(
+        this,
+        game.map,
+        moveStartX,
+        moveStartY,
+        hillR + 80,
+        hillOpts
+      );
+      let dx = px - moveStartX;
+      let dy = py - moveStartY;
+      const cur = game.map.getRiverCurrent(moveStartX, moveStartY, false);
+      const cmag = Math.hypot(cur.vx || 0, cur.vy || 0);
+      const dashing = playerIsDashActive(this);
+      if (this._riverHillPinched && !dashing && cmag > 1e-6) {
+        const cnx = cur.vx / cmag;
+        const cny = cur.vy / cmag;
+        const along = dx * cnx + dy * cny;
+        if (along < 0) {
+          dx -= cnx * along;
+          dy -= cny * along;
+        }
+      }
+      const destPinched = (sx, sy) =>
+        typeof circlePinchedByBodies === 'function' &&
+        circlePinchedByBodies(sx, sy, hillR, hillBodies);
+      const startPinched = destPinched(moveStartX, moveStartY);
+      const clip = clipDisplacementAgainstBodies(moveStartX, moveStartY, dx, dy, hillR, hillBodies);
+      px = moveStartX + clip.dx;
+      py = moveStartY + clip.dy;
+      if (destPinched(px, py) || startPinched) holdPlayerInHillPinch(this, px, py);
+      else clearPlayerHillPinchHold(this);
+      this._hillPinchFrozen = !!this._hillPinchBraking && this.currentMoveSpeed < 4;
+    }
+    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && !playerIgnoresMushroomBushCollision(this.animal)) {
       const mushResolved = FoodSystem.resolvePlayerMushroomBushCollision(
         game.map,
         px,
@@ -2117,7 +4981,21 @@ class Player {
       px = mushResolved.x;
       py = mushResolved.y;
     }
-    if (!playerIgnoresHealingStoneCollision(this.animal)) {
+    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
+      const destructEdibleResolved = FoodSystem.resolvePlayerDestructibleEdibleFoodCollision(
+        game.map,
+        px,
+        py,
+        this,
+        iceSliding,
+        dt,
+        moveStartX,
+        moveStartY
+      );
+      px = destructEdibleResolved.x;
+      py = destructEdibleResolved.y;
+    }
+    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && !playerIgnoresHealingStoneCollision(this.animal)) {
       const stoneResolved = FoodSystem.resolvePlayerHealingStoneCollision(
         game.map,
         px,
@@ -2131,7 +5009,7 @@ class Player {
       px = stoneResolved.x;
       py = stoneResolved.y;
     }
-    if (typeof FoodSystem !== 'undefined') {
+    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
       const foodResolved = FoodSystem.resolvePlayerNonEdibleFoodCollision(
         game.map,
         px,
@@ -2173,7 +5051,55 @@ class Player {
       FoodSystem.processHealingStoneContactForPlayer(game.map, this, performance.now(), dt);
     }
     this.updateWater(dt);
+    this.updateDiving(dt);
     this.updateHealth(dt);
+  }
+
+  updateDiving(dt) {
+    if (this._died) {
+      if (this.diving) playerStopDive(this);
+      updateDiveVisualAlpha(this, dt);
+      return;
+    }
+    if (this._moleDigging) {
+      const held = playerAbilityInputHeld();
+      const onLand = playerMoleCanDig(game.map, this);
+      if (!held || !onLand) {
+        playerStopDive(this, null, { blockUntilRelease: !!(held && !onLand) });
+      } else {
+        const step = dt != null && dt > 0 ? dt : 1 / 60;
+        this.breath = Math.max(0, this.breath - (100 / MOLE_DIG_DURATION_SEC) * step);
+        if (this.breath <= 0) {
+          this.breath = 0;
+          playerStopDive(this, null, { blockUntilRelease: true });
+        }
+      }
+      updateDiveVisualAlpha(this, dt);
+      return;
+    }
+    const rightHeld = playerWantsDive();
+    if (this.diving) {
+      if (!rightHeld) {
+        playerStopDive(this);
+      } else if (!playerIsInDiveWater(this, game.map)) {
+        playerStopDive(this, null, { leftWater: true });
+      } else {
+        this.breath = Math.max(0, this.breath - getDivingAirDrainPerSec(this.animal) * dt);
+        if (this.breath <= 0) {
+          this.breath = 0;
+          playerStopDive(this);
+        }
+      }
+    } else if (rightHeld && playerCanStartDive(this, game.map)) {
+      playerStartDive(this);
+    } else if (
+      this.animal === 'mole' &&
+      playerAbilityInputHeld() &&
+      playerMoleCanDig(game.map, this)
+    ) {
+      tryStartMoleDig(this);
+    }
+    updateDiveVisualAlpha(this, dt);
   }
 
   // World position of the mouse body center (contour circle center) – offset from pivot
@@ -2202,73 +5128,168 @@ class Player {
     const drawH = tileOnScreen * visualTiles;
     const drawW = drawH * (imgW / imgH);
     const scale = drawH / imgH;
-    const innerRadius = computePlayerBodyRadiusScreenPx(
-      this.animal,
-      visualTiles,
-      imgH,
-      camera.scale
-    );
-    const ringThickness = computePlayerContourRingThicknessScreenPx(
-      timeSec,
-      camera.scale,
-      this.animal
-    );
+    const inflateScaleMult = getPlayerInflateScale(this, performance.now());
+    const innerRadius =
+      computePlayerBodyRadiusScreenPx(this.animal, visualTiles, imgH, camera.scale) * inflateScaleMult;
+    const ringThickness =
+      computePlayerContourRingThicknessScreenPx(timeSec, camera.scale, this.animal) * inflateScaleMult;
     const outerRadius = innerRadius + ringThickness;
     const imgOffsetX = -(imgW / 2) * scale;
     const imgOffsetY = -(imgH / 2) * scale;
-    const contourCx = 0;
-    const contourCy = 0;
+    const ringOffSprite =
+      typeof getPlayerContourRingOffsetSpritePx === 'function'
+        ? getPlayerContourRingOffsetSpritePx(this.animal)
+        : { x: 0, y: 0 };
+    const ringOffset = { x: ringOffSprite.x * scale, y: ringOffSprite.y * scale };
     const deathAlpha = this._died && this._deathDrawAlpha != null ? this._deathDrawAlpha : 1;
     if (deathAlpha <= 0.01) return;
+    const diveAlpha = this._diveVisualAlpha != null ? this._diveVisualAlpha : 0;
+    const animalAlpha = deathAlpha * (1 - diveAlpha);
+    const bubbleAlpha = deathAlpha * diveAlpha;
 
-    ctx.save();
-    ctx.globalAlpha = deathAlpha;
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.translate(sx, sy);
-    ctx.rotate(this.angle);
+    if (animalAlpha > 0.001) {
+      if (playerExtraBoostActive(this)) {
+        const boostFx = this._abilityFx;
+        const boostNow = performance.now();
+        if (!drawExtraBoostWorldMark(ctx, camera, boostFx, animalAlpha, boostNow)) {
+          finishExtraBoostAbility(this, boostNow, true);
+        }
+      }
+      if (playerUsesRoarStyleAbility(this.animal)) {
+        const roarNow = performance.now();
+        if (!drawLionRoarFx(ctx, camera, this, roarNow, animalAlpha)) {
+          finishRoarAbility(this, roarNow, true);
+        }
+      }
+      ctx.save();
+      ctx.globalAlpha = animalAlpha;
+      ctx.globalCompositeOperation = 'source-over';
+      ctx.translate(sx, sy);
+      ctx.rotate(this.angle);
 
-    const contourColor = game.map
-      ? game.map.getPlayerContourColor(this.x, this.y, this)
-      : '#09992f';
-    ctx.fillStyle = contourColor;
-    ctx.beginPath();
-    ctx.arc(contourCx, contourCy, outerRadius, 0, Math.PI * 2);
-    ctx.arc(contourCx, contourCy, innerRadius, 0, Math.PI * 2, true);
-    ctx.fill('evenodd');
-    /** Deer (and similar skins): terrain-colored fill in the sprite–ring gap. */
-    ctx.beginPath();
-    ctx.arc(contourCx, contourCy, innerRadius, 0, Math.PI * 2);
-    ctx.fill();
+      const contourColor = game.map
+        ? game.map.getPlayerContourColor(this.x, this.y, this)
+        : '#09992f';
+      const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
 
-    const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
-    if (auraAlpha > 0.001) {
-      drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
-    }
-
-    const sprite = PlayerSprite.getImage(this.animal);
-    if (sprite) {
-      ctx.drawImage(sprite, imgOffsetX, imgOffsetY, drawW, drawH);
-    } else {
-      ctx.fillStyle = this.color;
+      ctx.save();
+      ctx.translate(ringOffset.x, ringOffset.y);
+      ctx.fillStyle = contourColor;
       ctx.beginPath();
-      ctx.ellipse(0, 0, drawW / 2, drawH / 2, 0, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    if (auraAlpha > 0.001) {
-      drawHealingStoneContactAuraMask(
-        ctx,
-        outerRadius,
-        ringThickness,
-        imgOffsetX,
-        imgOffsetY,
-        drawW,
-        drawH,
-        auraAlpha
-      );
-    }
-    ctx.restore();
+      ctx.arc(0, 0, outerRadius, 0, Math.PI * 2);
+      ctx.arc(0, 0, innerRadius, 0, Math.PI * 2, true);
+      ctx.fill('evenodd');
+      if (auraAlpha > 0.001) {
+        drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
+      }
+      ctx.restore();
 
-    if (!this._died && playerUsesWaterSystem(this) && this.water <= WATER_LOW_THRESHOLD) {
+      drawPlayerAbilityFx(
+        ctx,
+        this,
+        innerRadius,
+        outerRadius,
+        ringOffset,
+        scale,
+        performance.now(),
+        animalAlpha
+      );
+
+      const sprite = PlayerSprite.getImage(this.animal);
+      const inflateFx = playerInflateAbilityActive(this) ? this._abilityFx : null;
+      const shellFx = !inflateFx && playerShellAbilityActive(this) ? this._abilityFx : null;
+      const chargeImgName = CHARGE_ABILITY_ANIMALS[this.animal];
+      const chargeImg =
+        !inflateFx && !shellFx && playerChargeAbilityActive(this) && chargeImgName
+          ? AbilityImages.get(chargeImgName)
+          : null;
+      let spriteDrawX = imgOffsetX;
+      let spriteDrawY = imgOffsetY;
+      let spriteDrawW = drawW;
+      let spriteDrawH = drawH;
+      if (inflateFx) {
+        const drawImg = playerInflateDrawUsesAbilityImage(inflateFx)
+          ? AbilityImages.get(PUFFERFISH_INFLATE_IMAGE)
+          : sprite;
+        spriteDrawW = drawW * inflateScaleMult;
+        spriteDrawH = drawH * inflateScaleMult;
+        spriteDrawX = imgOffsetX - (spriteDrawW - drawW) / 2;
+        spriteDrawY = imgOffsetY - (spriteDrawH - drawH) / 2;
+        if (drawImg) {
+          ctx.drawImage(drawImg, spriteDrawX, spriteDrawY, spriteDrawW, spriteDrawH);
+        }
+      } else if (shellFx) {
+        const shellImg = AbilityImages.get(shellFx.image);
+        const shellNow = performance.now();
+        const crabContourRing =
+          this.animal === 'crab' && crabShellTuckNeedsRingOnTop(shellFx, shellNow)
+            ? { contourColor, ringOffset, innerRadius, outerRadius }
+            : null;
+        drawPlayerShellSprite(
+          ctx,
+          shellFx,
+          this.animal,
+          sprite,
+          shellImg,
+          imgOffsetX,
+          imgOffsetY,
+          drawW,
+          drawH,
+          shellNow,
+          crabContourRing
+        );
+        spriteDrawX = imgOffsetX;
+        spriteDrawY = imgOffsetY;
+        spriteDrawW = drawW;
+        spriteDrawH = drawH;
+      } else if (chargeImg) {
+        ctx.drawImage(chargeImg, imgOffsetX, imgOffsetY, drawW, drawH);
+      } else if (sprite) {
+        ctx.drawImage(sprite, imgOffsetX, imgOffsetY, drawW, drawH);
+      } else {
+        ctx.fillStyle = this.color;
+        ctx.beginPath();
+        ctx.ellipse(0, 0, drawW / 2, drawH / 2, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      const dmgFlash = getEntityDamageFlashAlpha(this, performance.now());
+      if (dmgFlash > 0.001) {
+        ctx.save();
+        ctx.globalCompositeOperation = 'source-atop';
+        drawEntityDamageFlashRing(ctx, 0, 0, innerRadius, dmgFlash * animalAlpha);
+        ctx.restore();
+      }
+      if (auraAlpha > 0.001) {
+        ctx.save();
+        ctx.translate(ringOffset.x, ringOffset.y);
+        drawHealingStoneContactAuraMask(
+          ctx,
+          outerRadius,
+          ringThickness,
+          spriteDrawX - ringOffset.x,
+          spriteDrawY - ringOffset.y,
+          spriteDrawW,
+          spriteDrawH,
+          auraAlpha
+        );
+        ctx.restore();
+      }
+      ctx.restore();
+    }
+
+    if (bubbleAlpha > 0.001) {
+      ctx.save();
+      ctx.globalAlpha = bubbleAlpha;
+      ctx.translate(sx, sy);
+      ctx.rotate(this.angle);
+      drawPlayerDivingCircles(ctx, innerRadius, timeSec, 1, this._diveBubbleFill);
+      if (this.animal === 'blue_whale') drawBlueWhaleDiveDot(ctx, scale);
+      if (this.animal === 'killer_whale') drawKillerWhaleDiveDot(ctx, scale);
+      if (this.animal === 'shark') drawSharkDiveFin(ctx, scale);
+      ctx.restore();
+    }
+
+    if (!this._died && !this.diving && playerUsesWaterSystem(this) && this.water <= WATER_LOW_THRESHOLD) {
       const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
       const bodyRScreen =
         getPlayerBodyRadiusWorld(this.animal, getPlayerEffectiveVisualTileScale(this), imgH) *
@@ -2563,29 +5584,172 @@ function getPlayerHillResolveSpriteMeta(player) {
   };
 }
 
-/**
- * True when a river-current step cannot move the player (still against a hill).
- * Avoids current-vs-collision fighting that jitters the camera.
- */
-function riverCurrentBlockedByHill(player, map, current, dt) {
-  if (!player || !map || !current) return false;
-  if (playerIsDragonTier(player.animal)) return false;
-  const stepX = current.vx * dt;
-  const stepY = current.vy * dt;
-  const stepMag2 = stepX * stepX + stepY * stepY;
-  if (stepMag2 < 1e-6) return false;
-  const resolved = map.resolvePlayerHillCollision(
-    player.x + stepX,
-    player.y + stepY,
-    player.angle,
-    getPlayerHillResolveSpriteMeta(player),
+function getPlayerHillContourRadius(player) {
+  if (typeof computePlayerContourRadiusWorld !== 'function') return TILE_SIZE;
+  let r = computePlayerContourRadiusWorld(
+    player.animal,
+    player.xp ?? 0,
+    TILE_SIZE,
+    undefined,
+    getPlayerEffectiveVisualTileScale(player)
+  );
+  if (typeof getPlayerInflateScale === 'function') {
+    r *= getPlayerInflateScale(player, performance.now());
+  }
+  return r;
+}
+
+function playerHillOverlapPushAt(player, map, x, y) {
+  if (!player || !map || typeof map.getHillOverlapPush !== 'function') return { dx: 0, dy: 0 };
+  return map.getHillOverlapPush(
+    x,
+    y,
+    getPlayerHillContourRadius(player),
     getPlayerHillCollisionOpts(player.animal)
   );
-  const netX = resolved.x - player.x;
-  const netY = resolved.y - player.y;
-  const progress = (netX * stepX + netY * stepY) / stepMag2;
-  const blockedMin = player._riverCurrentHillBlocked ? 0.4 : 0.18;
-  return progress < blockedMin;
+}
+
+function playerHillOverlapMagAt(player, map, x, y) {
+  const push = playerHillOverlapPushAt(player, map, x, y);
+  return Math.hypot(push.dx || 0, push.dy || 0);
+}
+
+/** Two (or more) hills leave no legal circle — one-pass push still overlaps. */
+function playerIsHillPinchedAt(player, map, x, y) {
+  const push = playerHillOverlapPushAt(player, map, x, y);
+  const mag = Math.hypot(push.dx || 0, push.dy || 0);
+  if (mag < 0.45) return false;
+  const after = playerHillOverlapMagAt(player, map, x + (push.dx || 0), y + (push.dy || 0));
+  return after > 0.7;
+}
+
+const HILL_PINCH_CHECK_INTERVAL_MS = 48;
+
+function hillOptsCacheKey(hillOpts) {
+  if (!hillOpts) return '';
+  return (hillOpts.skipNonRockHills ? 'h' : '') + (hillOpts.skipRocks ? 'r' : '');
+}
+
+/** Per-frame cache for collectHillBodiesNear (move + pinch share one query). */
+function getCachedPlayerHillBodies(player, map, x, y, radiusPx, hillOpts) {
+  if (!player || !map || typeof map.collectHillBodiesNear !== 'function') return [];
+  const frame = game._simFrame | 0;
+  const cacheKey =
+    frame +
+    ':' +
+    Math.round(x * 0.05) +
+    ':' +
+    Math.round(y * 0.05) +
+    ':' +
+    Math.round(radiusPx * 0.05) +
+    ':' +
+    hillOptsCacheKey(hillOpts);
+  if (player._hillBodyCacheKey === cacheKey && player._hillBodyCache) {
+    return player._hillBodyCache;
+  }
+  const bodies = map.collectHillBodiesNear(x, y, radiusPx, hillOpts);
+  player._hillBodyCacheKey = cacheKey;
+  player._hillBodyCache = bodies;
+  return bodies;
+}
+
+/** True only while overlapping two hills you cannot fit between. */
+function playerAtTwoHillIntersection(player, map) {
+  if (!player || !map || typeof map.collectHillBodiesNear !== 'function') return false;
+  if (typeof circlePinchedByBodies !== 'function') return false;
+  const hillR = getPlayerHillContourRadius(player);
+  const hillOpts = getPlayerHillCollisionOpts(player.animal);
+  const bodies = getCachedPlayerHillBodies(player, map, player.x, player.y, hillR + 80, hillOpts);
+  return circlePinchedByBodies(player.x, player.y, hillR, bodies);
+}
+
+/** Brake when facing into a two-hill pinch; ease off when looking away. */
+function updatePlayerHillPinchBrake(player, map, dt) {
+  if (!player) return;
+  player._hillPinchBraking = false;
+  if (!map || playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) {
+    player._hillPinchSpeed = 1;
+    return;
+  }
+  const hillR = getPlayerHillContourRadius(player);
+  const hillOpts = getPlayerHillCollisionOpts(player.animal);
+  const bodies = getCachedPlayerHillBodies(player, map, player.x, player.y, hillR + 80, hillOpts);
+  const pinched =
+    typeof circlePinchedByBodies === 'function' &&
+    circlePinchedByBodies(player.x, player.y, hillR, bodies);
+  if (!pinched) {
+    player._hillPinchSpeed += (1 - (player._hillPinchSpeed || 1)) * (1 - Math.exp(-8 * dt));
+    if (player._hillPinchSpeed > 0.98) player._hillPinchSpeed = 1;
+    return;
+  }
+  const dashing = playerIsDashActive(player);
+  const toward = dashing
+    ? typeof movementTowardHillPinch === 'function' &&
+      movementTowardHillPinch(
+        player.x,
+        player.y,
+        player._dashDirX || 0,
+        player._dashDirY || 0,
+        hillR,
+        bodies
+      )
+    : typeof facingTowardHillPinch === 'function' &&
+      facingTowardHillPinch(player.x, player.y, player.angle, hillR, bodies);
+  if (toward) {
+    player._hillPinchBraking = true;
+    const t = Math.min(Math.max(dt, 0), 0.05);
+    const keep = Math.exp(-4.8 * t);
+    const dashSpd = Math.hypot(player.vx || 0, player.vy || 0);
+    if (dashSpd > player.currentMoveSpeed) player.currentMoveSpeed = dashSpd;
+    player.currentMoveSpeed *= keep;
+    player.vx = (player.vx || 0) * keep;
+    player.vy = (player.vy || 0) * keep;
+    player.iceVx = (player.iceVx || 0) * keep;
+    player.iceVy = (player.iceVy || 0) * keep;
+    if (player._dashPeakSpeed > 0) player._dashPeakSpeed *= keep;
+    player._hillPinchSpeed = keep;
+    if (dashing && player._dashPeakSpeed < 12 && player.currentMoveSpeed < 12) {
+      player._dashPeakSpeed = 0;
+      player._dashElapsed = 0;
+      player._dashMoveBlend = 0;
+      player._dashWaterRemaining = 0;
+    }
+  } else {
+    player._hillPinchSpeed += (1 - (player._hillPinchSpeed || 0)) * (1 - Math.exp(-5.5 * dt));
+    if (player._hillPinchSpeed > 0.98) player._hillPinchSpeed = 1;
+  }
+}
+
+/**
+ * Current stays off while latched in a two-hill wedge so walk and current
+ * cannot fight. Unlatches only after a current step would also be free.
+ */
+function riverCurrentBlockedByHill(player, map, current, dt) {
+  if (!player || !map) {
+    if (player) clearPlayerHillPinchHold(player);
+    return false;
+  }
+  if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) {
+    clearPlayerHillPinchHold(player);
+    return false;
+  }
+  const cmag = Math.hypot(current.vx || 0, current.vy || 0);
+  if (cmag < 1e-6) {
+    clearPlayerHillPinchHold(player);
+    return false;
+  }
+  if (!player._riverHillPinched) {
+    const now = performance.now();
+    if (player._hillPinchCheckNextMs != null && now < player._hillPinchCheckNextMs) {
+      clearPlayerHillPinchHold(player);
+      return false;
+    }
+    player._hillPinchCheckNextMs = now + HILL_PINCH_CHECK_INTERVAL_MS;
+  }
+  const pinched = playerAtTwoHillIntersection(player, map);
+  if (pinched) holdPlayerInHillPinch(player, player.x, player.y);
+  else clearPlayerHillPinchHold(player);
+  return pinched;
 }
 
 function playerIgnoresMushroomBushCollision(animal) {
@@ -2640,6 +5804,7 @@ function getPlayerTerrainSpeedMultiplier(player, map) {
 
   const animal = player.animal;
   if (playerIsDragonTier(animal)) return 1;
+  if (player._moleDigging) return 1;
 
   const inRiver = map.isInRiver(player.x, player.y);
   const inWaterMain = map.isInWaterOrLavaMainArea(player.x, player.y);
@@ -3212,6 +6377,104 @@ function tryUpgradeClickAt(canvasX, canvasY) {
 function setHudBarsVisible(visible) {
   const hud = document.getElementById('hud-bottom');
   if (hud) hud.classList.toggle('hud-hidden', !visible);
+  if (!visible) {
+    const slot = document.getElementById('ability-slot');
+    if (slot) slot.classList.add('ability-slot-hidden');
+    const dive = document.getElementById('dive-slot');
+    if (dive) dive.classList.add('dive-slot-hidden');
+  }
+}
+
+function updateAbilitySlot(nowMs) {
+  const slot = document.getElementById('ability-slot');
+  const img = document.getElementById('ability-slot-animal');
+  if (!slot) return;
+  const player = game.player;
+  const hud = document.getElementById('hud-bottom');
+  const hudHidden = !!(hud && hud.classList.contains('hud-hidden'));
+  const tier =
+    player && typeof getAnimalTier === 'function' ? getAnimalTier(player.animal) : 1;
+  const show = !!(
+    player &&
+    !player._died &&
+    !isDeathSpectating() &&
+    !hudHidden &&
+    tier > 1
+  );
+  const now = nowMs != null ? nowMs : performance.now();
+  slot.classList.toggle('ability-slot-hidden', !show);
+  const abilityHudActive = show && playerAbilityHudActive(player, now);
+  slot.classList.toggle('ability-slot-active', abilityHudActive);
+  slot.classList.toggle(
+    'ability-slot-charge-active',
+    abilityHudActive && player && playerUsesHoldStyleAbility(player.animal)
+  );
+  const labelEl = document.getElementById('ability-slot-label');
+  if (labelEl) labelEl.textContent = player ? abilitySlotLabelForAnimal(player.animal) : 'Ability';
+  const cd = document.getElementById('ability-slot-cd');
+  const cdFill = document.getElementById('ability-slot-cd-fill');
+  const until = player && player._abilityCooldownUntilMs ? player._abilityCooldownUntilMs : 0;
+  const remaining = until - now;
+  const total =
+    (player && player._abilityCooldownTotalMs) ||
+    CHARGE_ABILITY_COOLDOWN_MS ||
+    PUFFERFISH_INFLATE_COOLDOWN_MS ||
+    DONKEY_ABILITY_COOLDOWN_MS ||
+    ROAR_STYLE_ABILITY_COOLDOWN_MS ||
+    CAUSE_WAVE_ABILITY_COOLDOWN_MS ||
+    EXTRA_BOOST_COOLDOWN_MS;
+  const onCd = show && remaining > 0;
+  if (cd) cd.classList.toggle('ability-slot-cd-hidden', !onCd);
+  if (cdFill) {
+    cdFill.style.width = onCd ? Math.max(0, Math.min(1, remaining / total)) * 100 + '%' : '0%';
+  }
+  const canvasW = canvas.clientWidth || canvas.width;
+  const canvasH = canvas.clientHeight || canvas.height;
+  layoutAbilityAndDiveSlots(canvasW, canvasH, player, now);
+  if (!show || !img || typeof PlayerSprite === 'undefined') return;
+  const path = PlayerSprite.spritePath(player.animal);
+  if (img.getAttribute('src') !== path) img.src = path;
+}
+
+function updateDiveSlot(nowMs) {
+  const slot = document.getElementById('dive-slot');
+  const fill = document.getElementById('dive-slot-cooldown');
+  if (!slot) return;
+  const player = game.player;
+  const hud = document.getElementById('hud-bottom');
+  const hudHidden = !!(hud && hud.classList.contains('hud-hidden'));
+  let inWater = false;
+  try {
+    inWater = !!(player && game.map && playerIsInDiveWater(player, game.map));
+  } catch (e) {
+    inWater = false;
+  }
+  const show = !!(player && !player._died && !isDeathSpectating() && !hudHidden && inWater);
+  slot.classList.toggle('dive-slot-hidden', !show);
+  if (!show) {
+    slot.classList.remove('dive-slot-active');
+    if (fill) fill.style.width = '0%';
+    return;
+  }
+  const canvasW = canvas.clientWidth || canvas.width;
+  const canvasH = canvas.clientHeight || canvas.height;
+  const now = nowMs != null ? nowMs : performance.now();
+  layoutAbilityAndDiveSlots(canvasW, canvasH, player, now);
+  const diving = playerIsDiving(player);
+  slot.classList.toggle('dive-slot-active', diving);
+  if (!fill) return;
+  if (diving) {
+    fill.style.width = '0%';
+    return;
+  }
+  const until = player._diveCooldownUntilMs || 0;
+  const remaining = until - now;
+  if (remaining <= 0) {
+    fill.style.width = '0%';
+    return;
+  }
+  const total = DIVING_COOLDOWN_SEC * 1000;
+  fill.style.width = Math.max(0, Math.min(1, remaining / total)) * 100 + '%';
 }
 
 function isDeathSpectating() {
@@ -3346,6 +6609,37 @@ function pickRandomSpawnInBiome(map, biome, animal) {
   return { x: map.width / 2, y: Math.max(minLandY, map.height * 0.55) };
 }
 
+function playerRefreshAfterUpgrade(player) {
+  if (!player) return;
+  if (player.diving) {
+    player.diving = false;
+    player.breath = 100;
+    player._diveHoldResume = false;
+    player._diveUnstuck = false;
+    player._diveReenterFromHill = false;
+    player._diveVisualAlpha = 0;
+    player._moleDigging = false;
+    player._digBlockedUntilRelease = false;
+    player._diveBubbleFill = null;
+  }
+  player._diveCooldownUntilMs = 0;
+  player._abilityFx = null;
+  player.abilityActive = false;
+  player._abilityCooldownUntilMs = 0;
+  player._abilityCooldownTotalMs = 0;
+  player.abilityCooldown = 0;
+  player._kickStopFromSpeed = null;
+  player._kickLockAngle = null;
+  player._chargeBlendOutMs = null;
+  player._chargeBlockedUntilRmbRelease = false;
+  player._inflateBlockedUntilRelease = false;
+  player._shellBlockedUntilRelease = false;
+  player._digBlockedUntilRelease = false;
+  player._moleDigging = false;
+  player._skipDiveUntilRmbRelease = false;
+  syncHudBarsToPlayer(player);
+}
+
 function syncHudBarsToPlayer(player) {
   if (!player) return;
   player.water = 100;
@@ -3371,12 +6665,20 @@ function die() {
 
   const player = game.player;
   player._died = true;
+  if (typeof closeChat === 'function') closeChat();
+  if (player.diving) playerStopDive(player);
+  if (playerChargeAbilityActive(player)) stopChargeAbility(player, performance.now(), false);
+  if (playerInflateAbilityActive(player)) stopInflateAbility(player, performance.now(), false);
   player.health = 0;
   player._lavaDrainRemaining = 0;
   player._lavaDrainRate = 0;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
   player._deathDrawAlpha = 1;
+  game.causeWaves = [];
+  player._causeWaveSlowUntilMs = null;
+  player._causeWaveSlowStartMs = null;
+  player._causeWaveSmoothRecoverUntilMs = null;
 
   const keptXp = Math.max(0, player.xp * DEATH_XP_KEEP_FRAC);
   player.xp = keptXp;
@@ -3468,9 +6770,14 @@ function doUpgrade(choice) {
   const fromX = game.player.x;
   const fromY = game.player.y;
   const fromAngle = game.player.angle;
+  const onOcean =
+    !!(game.map && game.map.getBaseBiome(fromX, fromY) === BIOMES.OCEAN);
+  /** Ocean animal on land (or switching into ocean) — pull to nearest ocean like land→ocean. */
+  const pullToOcean = choice.biome === 'ocean' && !onOcean;
+  const biomeChanged = choice.biome !== prevBiome;
   game.player.animal = choice.name;
   game.player.biome = choice.biome;
-  if (choice.biome !== prevBiome) {
+  if (pullToOcean || biomeChanged) {
     if (choice.biome === 'ocean') {
       repositionPlayerToClosestOcean(game.player, prevBiome);
     } else if (choice.biome === 'land') {
@@ -3482,14 +6789,16 @@ function doUpgrade(choice) {
   }
   game.player.angle = fromAngle;
   game.player.updateFromAnimal();
-  fillPlayerWaterInstant();
+  playerRefreshAfterUpgrade(game.player);
   /** Keep current visual size and ease toward the new animal — no instant snap. */
   PlayerSprite.setAnimal(choice.name);
   if (typeof FoodSystem !== 'undefined' && FoodSystem.resolveUpgradeNonEdibleOverlaps) {
     FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, game.player);
   }
-  game.player.x = choice.biome === prevBiome ? fromX : game.player.x;
-  game.player.y = choice.biome === prevBiome ? fromY : game.player.y;
+  if (!pullToOcean && !biomeChanged) {
+    game.player.x = fromX;
+    game.player.y = fromY;
+  }
   game.player.angle = fromAngle;
   const movedDist = Math.hypot(game.player.x - fromX, game.player.y - fromY);
   if (movedDist >= TILE_SIZE * 0.5) {
@@ -3540,11 +6849,77 @@ document.addEventListener('keydown', e => {
 document.addEventListener('keyup', e => {
   game.keys[e.code] = false;
   if (e.code === 'Space') game.player.running = false;
+  if (e.code === 'KeyW' && game.player) {
+    if (playerChargeAbilityActive(game.player) && !game.mouseRightHeld) {
+      stopChargeAbility(game.player, performance.now(), true);
+    }
+    if (!playerAbilityInputHeld()) {
+      game.player._chargeBlockedUntilRmbRelease = false;
+      game.player._inflateBlockedUntilRelease = false;
+      game.player._shellBlockedUntilRelease = false;
+      game.player._digBlockedUntilRelease = false;
+      game.player._diveHoldResume = false;
+      game.player._skipDiveUntilRmbRelease = false;
+    }
+  }
 });
+function syncMouseFromPointerEvent(e) {
+  const local = canvasLocalFromEvent(e);
+  syncMouseFromCanvas(local.x, local.y);
+  /** Recover a held right button; never clear it here (Firefox often reports buttons=0 while RMB is down). */
+  if (typeof e.buttons === 'number' && (e.buttons & 2)) setMouseRightHeld(true);
+  if (game.upgradeUI?.active) {
+    updateUpgradeUiHover(local.x, local.y, performance.now());
+  }
+}
+
+function setMouseRightHeld(held) {
+  const wasHeld = !!game.mouseRightHeld;
+  game.mouseRightHeld = !!held;
+  if (held && !wasHeld) tryBeginAbilityInput();
+  if (!held && wasHeld && game.player) {
+    if (playerChargeAbilityActive(game.player) && !playerAbilityKeyHeld()) {
+      stopChargeAbility(game.player, performance.now(), true);
+    }
+    if (!playerAbilityInputHeld()) {
+      game.player._chargeBlockedUntilRmbRelease = false;
+      game.player._inflateBlockedUntilRelease = false;
+      game.player._shellBlockedUntilRelease = false;
+      game.player._digBlockedUntilRelease = false;
+      game.player._diveHoldResume = false;
+      game.player._skipDiveUntilRmbRelease = false;
+    }
+  }
+}
+
+document.addEventListener(
+  'pointerdown',
+  e => {
+    syncMouseFromPointerEvent(e);
+    if (e.button === 2) setMouseRightHeld(true);
+  },
+  true
+);
+document.addEventListener(
+  'pointerup',
+  e => {
+    if (e.button === 2) setMouseRightHeld(false);
+    else if (e.button === 0) game.mouseLeftHeld = false;
+  },
+  true
+);
+document.addEventListener(
+  'pointercancel',
+  e => {
+    if (e.button === 2) setMouseRightHeld(false);
+  },
+  true
+);
+document.addEventListener('pointermove', syncMouseFromPointerEvent, { passive: true });
 canvas.addEventListener('mousedown', e => {
+  const local = canvasLocalFromEvent(e);
+  syncMouseFromCanvas(local.x, local.y);
   if (e.button === 0) {
-    const local = canvasLocalFromEvent(e);
-    syncMouseFromCanvas(local.x, local.y);
     if (tryUpgradeClickAt(local.x, local.y)) return;
     game.mouseLeftHeld = true;
     game.player.dash();
@@ -3553,8 +6928,21 @@ canvas.addEventListener('mousedown', e => {
     game.camera.povLerp = null;
     game.camera.scale = getDefaultScale();
     game.cameraScaleInitialized = true;
+  } else if (e.button === 2) {
+    e.preventDefault();
+    setMouseRightHeld(true);
   }
 });
+document.addEventListener(
+  'mousedown',
+  e => {
+    if (e.button === 2) {
+      e.preventDefault();
+      setMouseRightHeld(true);
+    }
+  },
+  true
+);
 const gameContainer = document.getElementById('game-container');
 gameContainer.addEventListener('wheel', e => {
   e.preventDefault();
@@ -3569,33 +6957,91 @@ gameContainer.addEventListener('wheel', e => {
 }, { passive: false });
 document.addEventListener('mouseup', e => {
   if (e.button === 0) game.mouseLeftHeld = false;
+  if (e.button === 2) setMouseRightHeld(false);
 });
 canvas.addEventListener('mousemove', e => {
-  const local = canvasLocalFromEvent(e);
-  syncMouseFromCanvas(local.x, local.y);
-  if (game.upgradeUI?.active) {
-    updateUpgradeUiHover(local.x, local.y, performance.now());
-  }
+  syncMouseFromPointerEvent(e);
 });
 
 // Ability (W)
 document.addEventListener('keydown', e => {
-  if (e.code === 'KeyW' && game.player.abilityCooldown <= 0) {
-    game.player.abilityCooldown = 2;
-    // Placeholder for abilities
-  }
+  if (e.code !== 'KeyW' || e.repeat) return;
+  if (typeof chatOpen !== 'undefined' && chatOpen) return;
+  tryBeginAbilityInput();
 });
 
 // Chat / commands: T to open, Enter to submit, Escape to close
 const chatContainer = document.getElementById('chat-container');
 const chatInput = document.getElementById('chat-input');
+const chatCaret = document.getElementById('chat-caret');
 let chatOpen = false;
+let chatCaretMeasureCtx = null;
+
+function updateChatInputPosition() {
+  if (!chatOpen || !chatContainer || !game.player || !game.camera) return;
+  const cam = game.camera;
+  const x = (game.player.x - cam.x) * cam.scale + canvas.width / 2;
+  const y = (game.player.y - cam.y) * cam.scale + canvas.height / 2 - CHAT_INPUT_ABOVE_CENTER_PX;
+  chatContainer.style.left = x + 'px';
+  chatContainer.style.top = y + 'px';
+  if (!chatInput) return;
+  const layout = getPlayerHealthBarLayout(
+    game.player,
+    cam,
+    canvas.width,
+    canvas.height,
+    performance.now() / 1000
+  );
+  if (!layout) return;
+  const diam = layout.outerR * 2;
+  const w = Math.max(
+    CHAT_INPUT_MIN_W,
+    Math.min(CHAT_INPUT_MAX_W, diam * CHAT_INPUT_WIDTH_TO_ANIMAL)
+  );
+  const h = Math.max(
+    CHAT_INPUT_MIN_H,
+    Math.min(CHAT_INPUT_MAX_H, diam * CHAT_INPUT_HEIGHT_TO_ANIMAL)
+  );
+  chatInput.style.width = w + 'px';
+  chatInput.style.height = h + 'px';
+}
+
+function updateChatCaretPosition() {
+  if (!chatCaret || !chatInput) return;
+  if (!chatOpen) {
+    chatCaret.style.display = 'none';
+    return;
+  }
+  chatCaret.style.display = 'block';
+  const cs = getComputedStyle(chatInput);
+  if (!chatCaretMeasureCtx) {
+    chatCaretMeasureCtx = document.createElement('canvas').getContext('2d');
+  }
+  chatCaretMeasureCtx.font = cs.font;
+  const pos = chatInput.selectionStart != null ? chatInput.selectionStart : chatInput.value.length;
+  const before = chatInput.value.slice(0, pos);
+  const padLeft = parseFloat(cs.paddingLeft) || 0;
+  const x = padLeft + chatCaretMeasureCtx.measureText(before).width - (chatInput.scrollLeft || 0);
+  chatCaret.style.left = x + 'px';
+}
+
+function restartChatCaretBlink() {
+  if (!chatCaret) return;
+  chatCaret.style.animation = 'none';
+  void chatCaret.offsetWidth;
+  chatCaret.style.animation = '';
+}
 
 function openChat() {
   if (!chatContainer || !chatInput || !game.ready) return;
+  if (game.player && game.player._died) return;
   chatOpen = true;
   chatContainer.style.display = 'block';
   chatInput.value = '';
+  chatInput.placeholder = 'Chat here...';
+  updateChatInputPosition();
+  updateChatCaretPosition();
+  restartChatCaretBlink();
   chatInput.focus();
 }
 
@@ -3605,6 +7051,17 @@ function closeChat() {
   chatContainer.style.display = 'none';
   chatInput.value = '';
   chatInput.blur();
+  updateChatCaretPosition();
+}
+
+function submitChat(raw) {
+  const text = String(raw || '').trim();
+  if (!text) return;
+  if (text.charAt(0) === '/') {
+    executeCommand(text);
+    return;
+  }
+  showPlayerChatBubble(text);
 }
 
 function executeCommand(cmd) {
@@ -3626,6 +7083,7 @@ function executeCommand(cmd) {
     game.player.y = worldY;
     game.player.vx = 0;
     game.player.vy = 0;
+    clearPlayerHillPinchHold(game.player);
     game.camera.x = worldX;
     game.camera.y = worldY;
     if (game.map) {
@@ -3726,19 +7184,23 @@ document.addEventListener('keydown', e => {
 });
 
 if (chatInput) {
-  const defaultPlaceholder =
-    'Commands: /tp x y, /pos, /xp n, /addxp n, /sb, /hb, /st, /ht, /show ft, /hide ft, /sbush, /hbush';
-  chatInput.setAttribute('data-default-placeholder', chatInput.placeholder || defaultPlaceholder);
   chatInput.addEventListener('keydown', e => {
     if (e.code === 'Enter') {
       e.preventDefault();
       e.stopPropagation();
-      const cmd = chatInput.value;
-      executeCommand(cmd);
-      chatInput.placeholder = chatInput.getAttribute('data-default-placeholder') || defaultPlaceholder;
+      submitChat(chatInput.value);
       closeChat();
+      return;
     }
+    requestAnimationFrame(updateChatCaretPosition);
   });
+  chatInput.addEventListener('input', () => {
+    updateChatCaretPosition();
+    restartChatCaretBlink();
+  });
+  chatInput.addEventListener('click', updateChatCaretPosition);
+  chatInput.addEventListener('keyup', updateChatCaretPosition);
+  chatInput.addEventListener('scroll', updateChatCaretPosition);
 }
 
 // Init - wait for tile textures before starting (prevents green screen when assets fail to load)
@@ -3747,6 +7209,17 @@ function init() {
     TileTextures.load(() => {
       try {
         PlayerSprite.load();
+        AbilityImages.load('donkey_ability');
+        AbilityImages.load('zebra_ability');
+        AbilityImages.load('blue_whale_ability');
+        AbilityImages.load('elephant_ability');
+        AbilityImages.load('muskox_ability');
+        AbilityImages.load('swordfish_ability');
+        AbilityImages.load('rhino_ability');
+        AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
+        AbilityImages.load('crab_ability');
+        AbilityImages.load('turtle_ability');
+        AbilityImages.load('killer_whale_ability');
         game.map = new GameMap(MAP_CONFIG.width, MAP_CONFIG.height);
         if (!game.map._tileAtlas && TileTextures.loaded) {
           game.map._tileAtlas = MapPerf.buildTileAtlas(game.map);
@@ -3773,6 +7246,8 @@ function isBlackDragonTier(xp) {
 
 // Bottom HUD: water + XP bars with ease-in-out fill animation
 function updateUI(nowMs) {
+  updateAbilitySlot(nowMs);
+  updateDiveSlot(nowMs);
   const waterBarEl = document.getElementById('water-bar');
   const waterFillEl = document.querySelector('#water-bar .hud-bar-fill-water');
   const waterLabelEl = document.getElementById('water-bar-label');
@@ -3784,21 +7259,28 @@ function updateUI(nowMs) {
   const now = nowMs != null ? nowMs : performance.now();
   const waterTarget = Math.max(0, Math.min(100, game.player.water));
   const lavaHud = isBlackDragonTier(game.player.xp);
+  const divingHud = playerIsDiving(game.player);
 
-  const lowWater = !lavaHud && waterTarget <= WATER_LOW_THRESHOLD;
+  const lowWater = !lavaHud && !divingHud && waterTarget <= WATER_LOW_THRESHOLD;
   if (waterBarEl) {
-    waterBarEl.classList.toggle('hud-bar-lava', lavaHud);
+    waterBarEl.classList.toggle('hud-bar-air', divingHud);
+    waterBarEl.classList.toggle('hud-bar-lava', lavaHud && !divingHud);
     waterBarEl.classList.toggle('hud-bar-low-water', lowWater);
   }
   if (waterLabelEl) {
-    if (lavaHud) waterLabelEl.textContent = 'LAVA';
+    if (divingHud) waterLabelEl.textContent = 'AIR';
+    else if (lavaHud) waterLabelEl.textContent = 'LAVA';
     else if (lowWater) waterLabelEl.textContent = 'Low Water';
-    else waterLabelEl.textContent = 'WATER';
+      else waterLabelEl.textContent = 'Water';
   }
 
   let waterPct;
   const waterCh = game.hud.water;
-  if (waterCh._dashWaterAnim && waterCh.startMs != null) {
+  if (divingHud) {
+    const airTarget = Math.max(0, Math.min(100, game.player.breath));
+    hudSetWaterDisplayInstant(waterCh, airTarget);
+    waterPct = airTarget;
+  } else if (waterCh._dashWaterAnim && waterCh.startMs != null) {
     waterPct = hudAnimateChannel(waterCh, waterCh.target, now, waterCh._animMs);
   } else if (waterCh._waterDropHudAnim && waterCh.startMs != null) {
     waterPct = hudAnimateChannel(waterCh, waterCh.target, now, waterCh._animMs);
@@ -3807,11 +7289,9 @@ function updateUI(nowMs) {
   } else if (playerUsesOceanSmoothWaterHud(game.player, game.map)) {
     hudSetWaterDisplayInstant(game.hud.water, waterTarget);
     waterPct = waterTarget;
-  } else if (playerIsOnHealingStone(game.player) && waterTarget >= 100) {
-    hudSetWaterDisplayInstant(game.hud.water, 100);
-    waterPct = 100;
-  } else if (game.player._healingStoneWaterRefillActive) {
-    waterPct = hudUpdateWaterDisplay(game.hud.water, waterTarget, now);
+  } else if (playerUsesHealingStoneSmoothWaterHud(game.player)) {
+    hudSetWaterDisplayInstant(game.hud.water, waterTarget);
+    waterPct = waterTarget;
   } else {
     waterPct = hudUpdateWaterDisplay(game.hud.water, waterTarget, now);
   }
@@ -3872,6 +7352,7 @@ function gameLoop(timestamp) {
   if (game.lastTime === 0) game.lastTime = timestamp;
   const dt = Math.min(0.05, (timestamp - game.lastTime) / 1000);
   game.lastTime = timestamp;
+  game._simFrame = (game._simFrame | 0) + 1;
   const timeSec = timestamp / 1000;
 
   // Recalculate mouse world position every tick (for rotation when cursor is still)
@@ -3914,6 +7395,12 @@ function gameLoop(timestamp) {
           tryPlayerSpitWater(game.player);
         }
       }
+      updateChargeAbilityState(nowMs);
+      updateInflateAbilityState(nowMs);
+      updateShellAbilityState(nowMs);
+      updateRoarAbilityState(nowMs);
+      updateCauseWaves(dt, nowMs);
+      updateCauseWavePlayerSlow(game.player, nowMs);
       game.player.updateVisualGrowth(dt);
       game.player.move(dt);
       if (game.player.getTier() <= LOW_TIER_PASSIVE_XP_MAX_TIER) {
@@ -3927,8 +7414,7 @@ function gameLoop(timestamp) {
       if (game.camera.posLerp) {
         updateCameraPositionLerp(nowMs);
       } else {
-        game.camera.x = game.player.x;
-        game.camera.y = game.player.y;
+        syncGameplayCameraToPlayer();
       }
       if (!game.cameraScaleInitialized) {
         game.camera.scale = getDefaultScale();
@@ -3939,6 +7425,16 @@ function gameLoop(timestamp) {
       const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
       const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player);
+      if (game.causeWaves.length && typeof FoodSystem.applyCauseWaveDrift === 'function') {
+        FoodSystem.applyCauseWaveDrift(
+          game.map,
+          game.causeWaves,
+          dt,
+          foodViewBounds,
+          causeWaveHitsFood,
+          causeWaveVelocity
+        );
+      }
       FoodSystem.consumeOverlapping(
         game.map,
         game.player,
@@ -3951,8 +7447,7 @@ function gameLoop(timestamp) {
         nowMs
       );
       if (!game.camera.posLerp) {
-        game.camera.x = game.player.x;
-        game.camera.y = game.player.y;
+        syncGameplayCameraToPlayer();
       }
       checkPendingUpgrade();
     }
@@ -3977,18 +7472,43 @@ function gameLoop(timestamp) {
     const showCorpse = spectating && deathPlayerStillVisible();
     const hidePlayer = (game.player && game.player._died && !showCorpse) || (spectating && !showCorpse);
     const drawPlayer = hidePlayer ? null : (c) => game.player.draw(c, renderCamera, timeSec);
-    const drawOnTop = !hidePlayer && playerDrawsOnTopLayer(game.player.animal);
-    const climbMode = hidePlayer ? null : getTerrainClimbMode(game.player.animal);
+    const divingUnder = !hidePlayer && playerIsDiving(game.player);
+    const drawOnTop = !hidePlayer && !divingUnder && playerDrawsOnTopLayer(game.player.animal);
+    const climbMode = hidePlayer || divingUnder ? null : getTerrainClimbMode(game.player.animal);
+    const drawTreeFruitMouthBelowPlayer = (c) => {
+      if (typeof FoodSystem === 'undefined' || !FoodSystem.drawTreeFruitMouthPullOverlays) return;
+      FoodSystem.drawTreeFruitMouthPullOverlays(
+        c,
+        game.map,
+        renderCamera,
+        timeSec,
+        playerTier,
+        { belowPlayerOnly: true }
+      );
+    };
     const climberOverlayFinish = game.map.draw(ctx, renderCamera, timeSec, timeSec, {
       layerPhase: terrainFromCache ? 'world' : 'all',
-      drawPlayerBelowHills: !drawOnTop && !climbMode ? drawPlayer : null,
+      drawPlayerBelowFood: divingUnder ? drawPlayer : null,
+      drawFoodBeforePlayer:
+        !hidePlayer && !divingUnder && !climbMode ? drawTreeFruitMouthBelowPlayer : null,
+      drawPlayerBelowHills: !drawOnTop && !climbMode && !divingUnder ? drawPlayer : null,
+      drawCauseWavesBeforePlayer: (c) => drawCauseWaves(c, renderCamera, performance.now()),
       terrainClimbMode: climbMode,
       playerTier
     });
     if (climbMode) {
       if (typeof FoodSystem !== 'undefined') {
         FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
+        FoodSystem.drawTreeFruitMouthPullOverlays(
+          ctx,
+          game.map,
+          renderCamera,
+          timeSec,
+          playerTier,
+          { belowPlayerOnly: true }
+        );
       }
+      drawCauseWaves(ctx, renderCamera, performance.now());
       drawPlayerSafe(ctx, drawPlayer);
       if (typeof climberOverlayFinish === 'function') {
         climberOverlayFinish(ctx);
@@ -4015,19 +7535,14 @@ function gameLoop(timestamp) {
     if (drawOnTop) {
       drawPlayerSafe(ctx, drawPlayer);
     }
-    if (typeof FoodSystem !== 'undefined' && FoodSystem.drawInFlightFoodItems) {
-      const spitVb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
-      FoodSystem.drawInFlightFoodItems(
+    if (typeof FoodSystem !== 'undefined' && FoodSystem.drawTreeFruitMouthPullOverlays) {
+      FoodSystem.drawTreeFruitMouthPullOverlays(
         ctx,
         game.map,
         renderCamera,
         timeSec,
-        spitVb.left,
-        spitVb.top,
-        spitVb.right,
-        spitVb.bottom,
-        game.player.getTier(),
-        (f) => f.playerSpit
+        playerTier,
+        { abovePlayerOnly: true }
       );
     }
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
@@ -4054,6 +7569,8 @@ function gameLoop(timestamp) {
     } else if (game.floatingMessage) {
       game.floatingMessage = null;
     }
+    drawPlayerChatBubble(ctx, game.player, renderCamera, timeSec);
+    updateChatInputPosition();
     drawUpgradeUI(ctx, timestamp);
     if (!TEMP_DISABLE_MINIMAP) {
       const center = isDeathSpectating()

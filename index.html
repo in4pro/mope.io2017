@@ -1,27 +1,59 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" oncontextmenu="return false;">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+  <meta http-equiv="Pragma" content="no-cache">
+  <meta http-equiv="Expires" content="0">
   <title>Mope.io - September 2017</title>
-  <link rel="stylesheet" href="css/style.css?v=20260811a">
+  <script>
+    (function () {
+      function blockMenu(e) {
+        e.preventDefault();
+        e.stopPropagation();
+        return false;
+      }
+      window.oncontextmenu = blockMenu;
+      document.oncontextmenu = blockMenu;
+      document.addEventListener('contextmenu', blockMenu, true);
+      var t = Date.now();
+      window.__MOPE_BUILD = t;
+      document.write('<link rel="stylesheet" href="css/style.css?t=' + t + '">');
+    })();
+  </script>
 </head>
-<body>
-  <div id="game-container">
-    <canvas id="game-canvas"></canvas>
+<body oncontextmenu="return false;">
+    <div id="game-container" oncontextmenu="return false;">
+    <canvas id="game-canvas" oncontextmenu="return false;"></canvas>
     
     <div id="ui-overlay">
       <div id="hud-bottom">
         <div id="water-bar" class="hud-bar hud-bar-water">
           <div class="hud-bar-track"></div>
           <div class="hud-bar-fill hud-bar-fill-water"></div>
-          <span class="hud-bar-label" id="water-bar-label">WATER</span>
+          <span class="hud-bar-label" id="water-bar-label">Water</span>
         </div>
         <div id="xp-bar" class="hud-bar hud-bar-xp">
           <div class="hud-bar-track"></div>
           <div class="hud-bar-fill hud-bar-fill-xp"></div>
           <span class="hud-bar-label" id="xp-bar-label"></span>
         </div>
+      </div>
+      <div id="ability-slot" class="ability-slot-hidden">
+        <div class="hud-bar-track"></div>
+        <div id="ability-slot-active-mask" class="ability-slot-active-mask"></div>
+        <img id="ability-slot-animal" alt="" />
+        <span class="hud-bar-label" id="ability-slot-label">Ability</span>
+        <div id="ability-slot-cd" class="ability-slot-cd-hidden">
+          <div id="ability-slot-cd-fill"></div>
+        </div>
+      </div>
+      <div id="dive-slot" class="dive-slot-hidden">
+        <div class="hud-bar-track"></div>
+        <div id="dive-slot-cooldown"></div>
+        <img id="dive-slot-icon" src="animals/abilities/diving.png" alt="" />
+        <span class="hud-bar-label" id="dive-slot-label">Dive</span>
       </div>
       <div id="hud-status" style="display:none"></div>
       <div id="minimap-container">
@@ -30,19 +62,32 @@
       </div>
       <div id="chat-container" style="display:none">
         <div id="chat-skin-preview"></div>
-        <input type="text" id="chat-input" placeholder="Commands: /tp x y, /pos (Enter to toggle)" maxlength="80" />
+        <div id="chat-input-wrap">
+          <input type="text" id="chat-input" placeholder="Chat here..." maxlength="80" autocomplete="off" spellcheck="false" />
+          <span id="chat-caret" aria-hidden="true"></span>
+        </div>
       </div>
     </div>
   </div>
 
-  <script src="js/config.js?v=20260810k"></script>
-  <script src="js/textures.js"></script>
-  <script src="js/hills-minimap-layout.js"></script>
-  <script src="js/hills-baked-layout.js"></script>
-  <script src="js/map-perf.js"></script>
-  <script src="js/map.js?v=20260812a"></script>
-  <script src="js/food-system.js?v=20260911c"></script>
-  <script src="js/layer-renderer.js?v=20260803h"></script>
-  <script src="js/game.js?v=20260911b"></script>
+  <script>
+    (function () {
+      var t = window.__MOPE_BUILD || Date.now();
+      var files = [
+        'js/config.js',
+        'js/textures.js',
+        'js/hills-minimap-layout.js',
+        'js/hills-baked-layout.js',
+        'js/map-perf.js',
+        'js/map.js',
+        'js/food-system.js',
+        'js/layer-renderer.js',
+        'js/game.js'
+      ];
+      for (var i = 0; i < files.length; i++) {
+        document.write('<script src="' + files[i] + '?t=' + t + '"><\/script>');
+      }
+    })();
+  </script>
 </body>
 </html>

@@ -1,0 +1,10 @@
+---
+description: Keep the local game from serving stale JS/CSS
+alwaysApply: true
+---
+
+# Dev cache
+
+`index.html` loads JS/CSS with `?t=Date.now()` and `serve.py` sends `Cache-Control: no-store`. Do not add or bump manual `?v=` query strings on those tags.
+
+After changing game files, the player only needs a normal refresh. If they still see old behavior, they are on a cached tab — tell them to refresh `http://127.0.0.1:8080/` (or restart with `python3 serve.py 8080`).

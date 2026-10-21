@@ -5,6 +5,136 @@ const MapPerf = (function () {
   const patternByCtx = typeof WeakMap !== 'undefined' ? new WeakMap() : null;
   const patternFallback = Object.create(null);
 
+  /** Baked circular clip of a repeating texture — one drawImage instead of save/clip/pattern fillRect per frame. */
+  const circlePatternBitmapByImage =
+    typeof WeakMap !== 'undefined' ? new WeakMap() : null;
+  const circlePatternBitmapFallback = Object.create(null);
+
+  /** Above this world diameter, clip+pattern (matches pre-optimization sharpness). */
+  const CIRCLE_PATTERN_BAKE_MAX_PX = 1024;
+
+  function getCirclePatternBitmap(image, pixelDiam) {
+    if (!image || pixelDiam < 4) return null;
+    const d = Math.min(CIRCLE_PATTERN_BAKE_MAX_PX, Math.max(32, Math.round(pixelDiam)));
+    if (circlePatternBitmapByImage) {
+      let perImage = circlePatternBitmapByImage.get(image);
+      if (!perImage) {
+        perImage = new Map();
+        circlePatternBitmapByImage.set(image, perImage);
+      }
+      let bmp = perImage.get(d);
+      if (bmp) return bmp;
+      const canvas = document.createElement('canvas');
+      canvas.width = d;
+      canvas.height = d;
+      const g = canvas.getContext('2d');
+      if (!g) return null;
+      g.beginPath();
+      g.arc(d / 2, d / 2, d / 2, 0, Math.PI * 2);
+      g.clip();
+      const pat = g.createPattern(image, 'repeat');
+      if (pat) {
+        g.fillStyle = pat;
+        g.fillRect(0, 0, d, d);
+      }
+      perImage.set(d, canvas);
+      return canvas;
+    }
+    const id = (image.src || String(image)) + '@' + d;
+    if (!circlePatternBitmapFallback[id]) {
+      const canvas = document.createElement('canvas');
+      canvas.width = d;
+      canvas.height = d;
+      const g = canvas.getContext('2d');
+      if (g) {
+        g.beginPath();
+        g.arc(d / 2, d / 2, d / 2, 0, Math.PI * 2);
+        g.clip();
+        const pat = g.createPattern(image, 'repeat');
+        if (pat) {
+          g.fillStyle = pat;
+          g.fillRect(0, 0, d, d);
+        }
+      }
+      circlePatternBitmapFallback[id] = canvas;
+    }
+    return circlePatternBitmapFallback[id];
+  }
+
+  /**
+   * Original path: pattern repeats in world pixels (same as map.draw clip+fillRect).
+   * Used for very large discs where baking the full world diameter is too heavy.
+   */
+  function drawWorldPatternDiscClipFill(ctx, cx, cy, radiusPx, texture, camX, camY, scale, screenW, screenH) {
+    if (!texture || !ctx || radiusPx <= 0) return false;
+    const left = cx - radiusPx;
+    const top = cy - radiusPx;
+    const right = cx + radiusPx;
+    const bottom = cy + radiusPx;
+    ctx.save();
+    const circleScreenX = (cx - camX) * scale + screenW / 2;
+    const circleScreenY = (cy - camY) * scale + screenH / 2;
+    const circleScreenR = radiusPx * scale;
+    const circleScreenLeft = (left - camX) * scale + screenW / 2;
+    const circleScreenTop = (top - camY) * scale + screenH / 2;
+    ctx.beginPath();
+    ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.translate(circleScreenLeft, circleScreenTop);
+    ctx.scale(scale, scale);
+    ctx.fillStyle = getCachedPattern(ctx, texture);
+    ctx.fillRect(0, 0, right - left, bottom - top);
+    ctx.restore();
+    return true;
+  }
+
+  /**
+   * Draw a world-space disc filled with a repeating texture (scaled to screen).
+   * Bake size matches world diameter so tile repeat matches the legacy clip path.
+   * Returns true if drawn, false if skipped (no texture / off-screen / too small).
+   */
+  function drawWorldPatternDisc(ctx, cx, cy, radiusPx, texture, camX, camY, scale, screenW, screenH) {
+    if (!texture || !ctx || radiusPx <= 0) return false;
+    const screenR = radiusPx * scale;
+    if (screenR < 0.75) return false;
+    const worldDiam = radiusPx * 2;
+    if (worldDiam > CIRCLE_PATTERN_BAKE_MAX_PX) {
+      return drawWorldPatternDiscClipFill(
+        ctx,
+        cx,
+        cy,
+        radiusPx,
+        texture,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH
+      );
+    }
+    const bakeDiam = Math.max(32, Math.round(worldDiam / 16) * 16);
+    const bmp = getCirclePatternBitmap(texture, bakeDiam);
+    if (!bmp) {
+      return drawWorldPatternDiscClipFill(
+        ctx,
+        cx,
+        cy,
+        radiusPx,
+        texture,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH
+      );
+    }
+    const sx = (cx - camX) * scale + screenW / 2 - screenR;
+    const sy = (cy - camY) * scale + screenH / 2 - screenR;
+    const size = screenR * 2;
+    ctx.drawImage(bmp, sx, sy, size, size);
+    return true;
+  }
+
   function getCachedPattern(ctx, image) {
     if (!image || !ctx) return null;
     if (patternByCtx) {
@@ -149,6 +279,10 @@ const MapPerf = (function () {
 
   return {
     getCachedPattern,
+    getCirclePatternBitmap,
+    drawWorldPatternDisc,
+    drawWorldPatternDiscClipFill,
+    CIRCLE_PATTERN_BAKE_MAX_PX,
     buildPointSpatialIndex,
     queryPointSpatialIndex,
     updatePointSpatialIndex,

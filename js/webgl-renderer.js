@@ -338,7 +338,7 @@ const WebGLRenderer = (function () {
       const f = items[indices[di]];
       if (!f || !f.active) continue;
       if (itemFilter && !itemFilter(f)) continue;
-      if (f.kind === 'banana' || f.kind === 'coconut') continue;
+      if (typeof foodFruitDrawsOnTreeLayer === 'function' && foodFruitDrawsOnTreeLayer(f)) continue;
       kindsNeeded.add(f.kind);
     }
     FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
@@ -348,7 +348,7 @@ const WebGLRenderer = (function () {
       const f = items[indices[di]];
       if (!f || !f.active) continue;
       if (itemFilter && !itemFilter(f)) continue;
-      if (f.kind === 'banana' || f.kind === 'coconut') continue;
+      if (typeof foodFruitDrawsOnTreeLayer === 'function' && foodFruitDrawsOnTreeLayer(f)) continue;
       const spec = FOOD_KINDS[f.kind];
       if (!spec) continue;
       const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);

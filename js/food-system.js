@@ -7,12 +7,16 @@ const FOOD_HILL_COLLISION_ENABLED = true;
 const FOOD_HILL_MAX_PASSES = 6;
 const FOOD_HILL_VIEW_MARGIN_PX = TILE_SIZE * 3;
 const FOOD_HILL_OBSTACLE_CACHE_CELL_PX = 800;
+const FOOD_HILL_OBSTACLE_SPATIAL_CELL_PX = 500;
+const FOOD_HILL_OBSTACLE_QUERY_PAD_PX = 220;
 /** Min ocean depth (0=shore, 1=deep) for biased scatter / POV respawn in ocean. */
 const FOOD_OCEAN_SCATTER_MIN_DEPTH = 0.12;
 const FOOD_OCEAN_DEEP_CLUSTER_MIN_DEPTH = 0.48;
 const FOOD_OCEAN_PLACEMENT_DEPTH_BIAS = 1.28;
 const RIVER_OCEAN_MUSHROOM_DESPAWN_AT = 10;
 const RIVER_OCEAN_MUSHROOM_DESPAWN_MS = 900;
+/** River-stream food that reaches the mouth stays visible this long before removal. */
+const RIVER_MOUTH_BEACH_DESPAWN_MS = 30000;
 /** Continuous river food stream — spawns at head, drifts downstream, respawns at head when eaten or at the mouth. */
 const FOOD_RIVER_TY_SHIFT = 12;
 const RIVER_STREAM_MAX_PER_RIVER = 90;
@@ -37,6 +41,8 @@ const FOOD_LOAD_MARGIN_PX = FOOD_VIEW_MARGIN_PX + TILE_SIZE * 2;
 /** Food pulse speed and diameter swing (min → max radius). */
 const FOOD_PULSE_HZ = 0.5;
 const FOOD_PULSE_MAX_OVER_MIN = 1.17;
+/** Mushroom / watermelon burst drops: grow from small to full size (ms). */
+const FOOD_BURST_SPAWN_GROW_MS = 280;
 /** Random POV respawn for consumed static food (not spawner ring food). */
 const FOOD_POV_RESPAWN_MIN_MS = 4800;
 const FOOD_POV_RESPAWN_MAX_MS = 7800;
@@ -52,6 +58,16 @@ const FOOD_DYNAMIC_SPAWN_POLL_MS = 1000;
 const FOOD_DYNAMIC_SPAWN_PER_FRAME = 1;
 /** Max source-attached food regens processed per frame. */
 const FOOD_SOURCE_REGEN_PER_FRAME = 1;
+/** Dynamic spawner / lava-lake groups — kept in `map._dynamicGroupActiveCounts`. */
+const FOOD_DYNAMIC_GROUP_TYPES = new Set([
+  'water_spot',
+  'berry_spawner',
+  'plankton_spawner',
+  'lava_lake'
+]);
+/** Fruit-tree regen queue top-up — does not need to run every animation frame. */
+const FRUIT_TREE_TOP_UP_INTERVAL_MS = 200;
+const FRUIT_TREE_TOP_UP_VIEW_MARGIN_PX = 1600;
 /** Volcano lava-lake watermelons: respawn delay after eaten (ms). */
 const LAVA_LAKE_FOOD_REGEN_MIN_MS = 16000;
 const LAVA_LAKE_FOOD_REGEN_MAX_MS = 24000;
@@ -69,15 +85,17 @@ const MUSHROOM_WATER_DROP_MAX = 5;
 const WATERMELON_WATER_DROP_MAX = 6;
 const MUSHROOM_WATER_DROP_GROWTH_CHANCE = FOOD_WATER_BURST_GROWTHS / MUSHROOM_WATER_DROP_MAX;
 const WATERMELON_WATER_DROP_GROWTH_CHANCE = FOOD_WATER_BURST_GROWTHS / WATERMELON_WATER_DROP_MAX;
-const BROWN_MUSHROOM_BURST_BERRY_MIN = 12;
-const BROWN_MUSHROOM_BURST_BERRY_MAX = 18;
-const RED_MUSHROOM_BURST_BERRY_MIN = 7;
-const RED_MUSHROOM_BURST_BERRY_MAX = 12;
+const BROWN_MUSHROOM_BURST_BERRY_MIN = 5;
+const BROWN_MUSHROOM_BURST_BERRY_MAX = 10;
+const RED_MUSHROOM_BURST_BERRY_MIN = 4;
+const RED_MUSHROOM_BURST_BERRY_MAX = 6;
 const WATERMELON_BURST_SLICE_MIN = 3;
 const WATERMELON_BURST_SLICE_MAX = 6;
 const RED_MUSHROOM_BURST_BROWN_MIN = 5;
-const RED_MUSHROOM_BURST_BROWN_MAX = 7;
+const RED_MUSHROOM_BURST_BROWN_MAX = 6;
 const FOOD_WATER_FEED_KINDS = new Set(['mushroom_brown', 'mushroom_red', 'watermelon']);
+/** Landed map scatter water drops feeding mushrooms — POV grid query, not every frame. */
+const FOOD_NATURAL_WATER_FEED_POLL_MS = 140;
 /** Spawn ring radius = water spot radius + this offset (world px). */
 const FOOD_WATER_RING_OUTSET_PX = 30;
 const FOOD_WATER_RADIAL_JITTER_PX = 6;
@@ -97,20 +115,31 @@ const MUSHROOM_BUSH_CIRCLE_RGBA = '#45cf58';
 /** Non-edible (tier < 7): same radial physics as food, but slightly heavier when walking. */
 const MUSHROOM_BUSH_DRAG_COUPLING = 0.38;
 const MUSHROOM_BUSH_PLAYER_SLOW = 0.32;
+/** Tier ≥7 walk-in: bush/conch yield more easily than sub-tier push. */
+const MUSHROOM_BUSH_EDIBLE_DRAG_COUPLING = 0.48;
+const MUSHROOM_BUSH_EDIBLE_PLAYER_SLOW = 0.26;
 const MUSHROOM_BUSH_SLIDE_DRAG = 3.2;
 const MUSHROOM_BUSH_MAX_SLIDE_SPEED = TILE_SIZE * 3.4;
 /** Dash into non-edible bush: extra yield + partial separation to match food feel on large collider. */
-const MUSHROOM_BUSH_DASH_COUPLING = 0.56;
+const MUSHROOM_BUSH_DASH_COUPLING = 0.62;
 const MUSHROOM_BUSH_DASH_PLAYER_SLOW = 0.24;
 const MUSHROOM_BUSH_DASH_PEN_YIELD = 0.82;
 /** Edible (tier ≥ 7): same player slowdown as non-edible; bush gets velocity impulse (stronger on dash). */
-const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM = 0.68;
-const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH = 1.08;
-const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM = 0.82;
-const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH = 1.2;
+/** Impulse bounce — slightly softer than legacy 0.86 / 1.22. */
+const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM = 0.76;
+const MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH = 0.52;
+const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM = 0.78;
+const MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH = 1.05;
 const MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_RAM = TILE_SIZE * 5.5;
-const MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH = TILE_SIZE * 9.5;
+const MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH = TILE_SIZE * 4.2;
 const MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG = 4.6;
+const MUSHROOM_BUSH_EDIBLE_HEAVY_VEL_BLEND = 14;
+const MUSHROOM_BUSH_MAX_HEALTH = 100;
+const MUSHROOM_BUSH_HITS_TO_DESTROY = 10;
+const MUSHROOM_BUSH_HEALTH_BAR_DISPLAY_SEC = 0.1;
+/** After a damaging hit, no further HP loss; walk-in uses heavy drag until this elapses. */
+const DESTRUCTIBLE_HIT_COOLDOWN_MS = 500;
+const DESTRUCTIBLE_FOOD_KINDS = { conch: true };
 /** Healing stones: rare static pickups — heavier than pellets, lighter than mushroom bushes. */
 const HEALING_STONE_SIZE_TILES = 1.25;
 const HEALING_STONE_VOLCANO_SIZE_TILES = 2.5;
@@ -548,7 +577,6 @@ function foodBuildCollisionCacheForKind(kind, img, spec) {
 }
 
 function foodHillCollisionRadiusPx(ts, timeSec, f, spec) {
-  if (f.kind === 'banana' || f.kind === 'coconut') return null;
   return getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
 }
 
@@ -572,6 +600,65 @@ function foodSpawnerInBounds(sp, vb) {
     sp.cy + r >= vb.top &&
     sp.cy - r <= vb.bottom
   );
+}
+
+function foodBuildObstacleSpatialGrid(obs, mapW, mapH) {
+  if (!obs || !obs.length) return null;
+  const CELL = FOOD_HILL_OBSTACLE_SPATIAL_CELL_PX;
+  const cols = Math.max(1, Math.ceil(mapW / CELL));
+  const rows = Math.max(1, Math.ceil(mapH / CELL));
+  const grid = new Array(cols * rows);
+  for (let i = 0; i < grid.length; i++) grid[i] = [];
+  for (let oi = 0; oi < obs.length; oi++) {
+    const b = obs[oi];
+    const br = b.r || 0;
+    const ix0 = Math.max(0, Math.floor((b.x - br) / CELL));
+    const ix1 = Math.min(cols - 1, Math.floor((b.x + br) / CELL));
+    const iy0 = Math.max(0, Math.floor((b.y - br) / CELL));
+    const iy1 = Math.min(rows - 1, Math.floor((b.y + br) / CELL));
+    for (let iy = iy0; iy <= iy1; iy++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        grid[ix + iy * cols].push(oi);
+      }
+    }
+  }
+  return { CELL, cols, rows, grid };
+}
+
+function foodCollectObstaclesNear(map, obs, grid, x, y, radiusPx, out) {
+  out.length = 0;
+  if (!obs || !obs.length) return out;
+  if (!grid) {
+    for (let i = 0; i < obs.length; i++) out.push(obs[i]);
+    return out;
+  }
+  const reach = radiusPx + 0.2;
+  const q = reach + FOOD_HILL_OBSTACLE_QUERY_PAD_PX;
+  const CELL = grid.CELL;
+  const cols = grid.cols;
+  const rows = grid.rows;
+  const g = grid.grid;
+  const ix0 = Math.max(0, Math.floor((x - q) / CELL));
+  const ix1 = Math.min(cols - 1, Math.floor((x + q) / CELL));
+  const iy0 = Math.max(0, Math.floor((y - q) / CELL));
+  const iy1 = Math.min(rows - 1, Math.floor((y + q) / CELL));
+  const seen = map._foodHillObstacleNearSeen || (map._foodHillObstacleNearSeen = new Set());
+  seen.clear();
+  for (let iy = iy0; iy <= iy1; iy++) {
+    for (let ix = ix0; ix <= ix1; ix++) {
+      const bucket = g[ix + iy * cols];
+      for (let k = 0; k < bucket.length; k++) {
+        const oi = bucket[k];
+        if (seen.has(oi)) continue;
+        seen.add(oi);
+        const b = obs[oi];
+        const maxSep = b.r + reach;
+        if (Math.abs(x - b.x) > maxSep || Math.abs(y - b.y) > maxSep) continue;
+        out.push(b);
+      }
+    }
+  }
+  return out;
 }
 
 /** One obstacle list per view cell — reused for all food / bushes in that view. */
@@ -603,50 +690,171 @@ function foodGetHillObstaclesForView(map, vb) {
       obs.push({ x: b.x, y: b.y, r: b.radius });
     }
   }
+  const spawnerCullR = (sp) => sp.mainRadiusPx + 40;
   const spawnerLists = [map.berrySpawners, map.planktonSpawners];
   for (let li = 0; li < spawnerLists.length; li++) {
     const list = spawnerLists[li];
-    if (!list) continue;
-    for (let si = 0; si < list.length; si++) {
-      const sp = list[si];
-      if (!foodSpawnerInBounds(sp, vb)) continue;
-      obs.push({ x: sp.cx, y: sp.cy, r: sp.mainRadiusPx });
+    if (!list || !list.length) continue;
+    const inView =
+      typeof map._getCircleListForViewport === 'function'
+        ? map._getCircleListForViewport(list, vb.left, vb.top, vb.right, vb.bottom, spawnerCullR)
+        : list;
+    for (let si = 0; si < inView.length; si++) {
+      const sp = inView[si];
+      obs.push({ x: sp.cx, y: sp.cy, r: sp.mainRadiusPx, spawner: true });
     }
   }
   map._foodHillObstacles = obs;
+  map._foodHillObstacleGrid = foodBuildObstacleSpatialGrid(obs, map.width, map.height);
   map._foodHillObstaclesKey = key;
   return obs;
 }
 
 function foodResolveCircleWithObstacles(x, y, radiusPx, obstacles) {
   if (!obstacles || !obstacles.length) return { x, y };
-  const eps = 0.2;
-  const SMOOTH = 0.38;
-  let px = x;
-  let py = y;
-  for (let pass = 0; pass < FOOD_HILL_MAX_PASSES; pass++) {
-    let totalDx = 0;
-    let totalDy = 0;
-    for (let oi = 0; oi < obstacles.length; oi++) {
-      const body = obstacles[oi];
-      const dx = px - body.x;
-      const dy = py - body.y;
+  if (typeof clipDisplacementAgainstBodies === 'function') {
+    const clip = clipDisplacementAgainstBodies(x, y, 0, 0, radiusPx, obstacles);
+    let px = x + clip.dx;
+    let py = y + clip.dy;
+    const reach = radiusPx + 0.2;
+    for (let i = 0; i < obstacles.length; i++) {
+      const b = obstacles[i];
+      const dx = px - b.x;
+      const dy = py - b.y;
+      const maxSep = b.r + reach;
+      if (Math.abs(dx) > maxSep || Math.abs(dy) > maxSep) continue;
       const d = Math.hypot(dx, dy);
-      const minSep = body.r + radiusPx + eps;
-      if (d >= minSep - 1e-9) continue;
-      const pen = minSep - d;
+      const minSep = maxSep;
+      if (d >= minSep - 1e-8) continue;
       if (d < 1e-6) {
-        totalDx += pen;
-        continue;
+        px = b.x + minSep;
+        py = b.y;
+      } else {
+        const s = minSep / d;
+        px = b.x + dx * s;
+        py = b.y + dy * s;
       }
-      const inv = pen / d;
-      totalDx += dx * inv;
-      totalDy += dy * inv;
     }
-    if (totalDx === 0 && totalDy === 0) break;
-    px += totalDx * SMOOTH;
-    py += totalDy * SMOOTH;
+    return { x: px, y: py };
   }
+  return { x, y };
+}
+
+function foodSlideItemOnHills(map, f, oldX, oldY, foodR) {
+  if (!map || typeof clipDisplacementAgainstBodies !== 'function') return false;
+  const bodies =
+    typeof map.collectHillBodiesNear === 'function'
+      ? map.collectHillBodiesNear(oldX, oldY, foodR + 80, null)
+      : null;
+  if (!bodies || !bodies.length) return false;
+  const clip = clipDisplacementAgainstBodies(oldX, oldY, f.x - oldX, f.y - oldY, foodR, bodies);
+  f.x = oldX + clip.dx;
+  f.y = oldY + clip.dy;
+  const keepCoast = !!f._mushroomBushEdibleCoast;
+  if (!keepCoast) {
+    f.vx = 0;
+    f.vy = 0;
+    if (map && f) {
+      const idx = foodGridIndexOf(map, f);
+      if (idx >= 0) foodUnregisterSliding(map, idx);
+    }
+  }
+  return !!clip.pinched;
+}
+
+function foodItemAgainstHill(map, f, foodR) {
+  if (!map || !f || typeof map.collectHillBodiesNear !== 'function') return false;
+  const bodies = map.collectHillBodiesNear(f.x, f.y, foodR + 40, null);
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
+    if (Math.hypot(f.x - b.x, f.y - b.y) < b.r + foodR + 2.5) return true;
+  }
+  return false;
+}
+
+function foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec) {
+  if (!map || !f || !f.active) return false;
+  const spec = FOOD_KINDS[f.kind];
+  const foodR = spec
+    ? getFoodWorldMaxRadiusPx(ts, timeSec != null ? timeSec : 0, f, spec)
+    : foodKindRadiusPx(map, f.kind);
+  if (!foodItemAgainstHill(map, f, foodR)) return false;
+  foodDecrementDynamicGroupActive(map, map.foodItems, f);
+  f.active = false;
+  foodGridRemoveItem(map, idx);
+  return true;
+}
+
+function foodResolveHillPinnedContacts(map, px, py, prevX, prevY, contourR, eps, hits, ts) {
+  const hills =
+    typeof map.collectHillBodiesNear === 'function'
+      ? map.collectHillBodiesNear(px, py, contourR + 140, null)
+      : [];
+  const clipOk = typeof clipDisplacementAgainstBodies === 'function';
+
+  for (let pass = 0; pass < 3; pass++) {
+    for (let i = 0; i < hits.length; i++) {
+      const f = hits[i].f;
+      const body = foodGetCollisionCircle(map, f, ts);
+      const minSep = body.r + contourR + eps;
+      const dx = px - f.x;
+      const dy = py - f.y;
+      const d = Math.hypot(dx, dy);
+      if (d >= minSep - 1e-8) continue;
+      const nx = d < 1e-6 ? 1 : dx / d;
+      const ny = d < 1e-6 ? 0 : dy / d;
+      const pen = d < 1e-6 ? minSep : minSep - d;
+      const oldX = f.x;
+      const oldY = f.y;
+      if (clipOk && hills.length) {
+        const foodMove = clipDisplacementAgainstBodies(oldX, oldY, -nx * pen, -ny * pen, body.r, hills);
+        f.x = oldX + foodMove.dx;
+        f.y = oldY + foodMove.dy;
+      }
+      f.vx = 0;
+      f.vy = 0;
+      f._foodDraggedThisFrame = true;
+      if (hits[i].idx != null) foodGridUpdateItemPosition(map, hits[i].idx, oldX, oldY);
+
+      const dx2 = px - f.x;
+      const dy2 = py - f.y;
+      const d2 = Math.hypot(dx2, dy2);
+      if (d2 >= minSep - 1e-8) continue;
+      const pnx = d2 < 1e-6 ? nx : dx2 / d2;
+      const pny = d2 < 1e-6 ? ny : dy2 / d2;
+      const need = d2 < 1e-6 ? minSep : minSep - d2;
+      if (clipOk && hills.length) {
+        const pMove = clipDisplacementAgainstBodies(px, py, pnx * need, pny * need, contourR, hills);
+        px += pMove.dx;
+        py += pMove.dy;
+      } else {
+        px += pnx * need;
+        py += pny * need;
+      }
+    }
+  }
+
+  if (prevX != null && clipOk && hills.length) {
+    const followX = px - prevX;
+    const followY = py - prevY;
+    const followMag = Math.hypot(followX, followY);
+    if (followMag > 0.05) {
+      for (let i = 0; i < hits.length; i++) {
+        const f = hits[i].f;
+        const body = foodGetCollisionCircle(map, f, ts);
+        const oldX = f.x;
+        const oldY = f.y;
+        const foodMove = clipDisplacementAgainstBodies(oldX, oldY, followX, followY, body.r, hills);
+        f.x = oldX + foodMove.dx;
+        f.y = oldY + foodMove.dy;
+        f.vx = 0;
+        f.vy = 0;
+        f._foodDraggedThisFrame = true;
+        if (hits[i].idx != null) foodGridUpdateItemPosition(map, hits[i].idx, oldX, oldY);
+      }
+    }
+  }
+
   return { x: px, y: py };
 }
 
@@ -654,24 +862,51 @@ function foodApplyHillResolveToItem(f, resolved) {
   if (resolved.x === f.x && resolved.y === f.y) return false;
   f.x = resolved.x;
   f.y = resolved.y;
-  if (f.homeX != null) {
+  const keepTreeSlot = foodIsFruitTreeItem(f);
+  if (f.homeX != null && !keepTreeSlot) {
     f.homeX = resolved.x;
     f.homeY = resolved.y;
   }
-  if (f.targetX != null && f.landed) {
+  if (f.targetX != null && f.landed && !keepTreeSlot) {
     f.targetX = resolved.x;
     f.targetY = resolved.y;
   }
   return true;
 }
 
-function foodResolveItemHillCollision(f, ts, timeSec, obstacles) {
+function foodResolveItemHillCollision(f, ts, timeSec, obstacles, map, obstacleGrid, nearScratch, spawnerOnly) {
   const spec = FOOD_KINDS[f.kind];
   if (!spec) return false;
   const r = foodHillCollisionRadiusPx(ts, timeSec, f, spec);
   if (r == null) return false;
-  const resolved = foodResolveCircleWithObstacles(f.x, f.y, r, obstacles);
+  let local = obstacles;
+  if (obstacleGrid && map && nearScratch) {
+    foodCollectObstaclesNear(map, obstacles, obstacleGrid, f.x, f.y, r, nearScratch);
+    if (!nearScratch.length) return false;
+    local = nearScratch;
+  }
+  if (spawnerOnly) {
+    const spawners = [];
+    for (let i = 0; i < local.length; i++) {
+      if (local[i].spawner) spawners.push(local[i]);
+    }
+    if (!spawners.length) return false;
+    local = spawners;
+  }
+  const resolved = foodResolveCircleWithObstacles(f.x, f.y, r, local);
   return foodApplyHillResolveToItem(f, resolved);
+}
+
+function foodResolveBodyWithViewObstacles(map, x, y, radiusPx, obstacles) {
+  const grid = map._foodHillObstacleGrid;
+  const scratch =
+    map._foodHillObstacleNearScratch || (map._foodHillObstacleNearScratch = []);
+  if (grid) {
+    foodCollectObstaclesNear(map, obstacles, grid, x, y, radiusPx, scratch);
+    if (!scratch.length) return { x, y };
+    return foodResolveCircleWithObstacles(x, y, radiusPx, scratch);
+  }
+  return foodResolveCircleWithObstacles(x, y, radiusPx, obstacles);
 }
 
 function foodResolveMushroomBushHillCollision(map, viewBounds, obstacles) {
@@ -691,7 +926,7 @@ function foodResolveMushroomBushHillCollision(map, viewBounds, obstacles) {
     for (let ni = 0; ni < nearIdx.length; ni++) {
       const mb = list[nearIdx[ni]];
       const body = mushroomBushCollisionCircle(mb, ts);
-      const resolved = foodResolveCircleWithObstacles(mb.x, mb.y, body.r, obstacles);
+      const resolved = foodResolveBodyWithViewObstacles(map, mb.x, mb.y, body.r, obstacles);
       if (resolved.x === mb.x && resolved.y === mb.y) continue;
       moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y, map);
       moved = true;
@@ -711,7 +946,7 @@ function foodResolveMushroomBushHillCollision(map, viewBounds, obstacles) {
         continue;
       }
     }
-    const resolved = foodResolveCircleWithObstacles(mb.x, mb.y, body.r, obstacles);
+    const resolved = foodResolveBodyWithViewObstacles(map, mb.x, mb.y, body.r, obstacles);
     if (resolved.x === mb.x && resolved.y === mb.y) continue;
     moveMushroomBushBy(mb, resolved.x - mb.x, resolved.y - mb.y, map);
     moved = true;
@@ -862,10 +1097,12 @@ function foodGridAddItem(map, itemIdx) {
   if (!map._foodGrid[k]) map._foodGrid[k] = [];
   map._foodGrid[k].push(itemIdx);
   f._cellKey = k;
+  if (f.riverDrift && !f.riverStream) foodRegisterRiverDrift(map, itemIdx);
 }
 
 function foodGridRemoveItem(map, itemIdx) {
   const f = map.foodItems[itemIdx];
+  foodUnregisterRiverDrift(map, itemIdx);
   if (!map._foodGrid || !f || !f._cellKey) return;
   foodGridBucketRemove(map._foodGrid, f._cellKey, itemIdx);
   delete f._cellKey;
@@ -933,11 +1170,12 @@ function foodEnsureQueryStamp(map) {
 }
 
 function foodQueryIndices(map, left, top, right, bottom) {
+  foodGridEnsure(map);
   const grid = map._foodGrid;
   const cell = map._foodGridCell;
   const cols = map._foodGridCols;
   const rows = map._foodGridRows;
-  if (!grid || !cell) return null;
+  if (!grid || !cell) return [];
   foodEnsureQueryStamp(map);
   const gen = ++_foodQueryGen;
   if (_foodQueryGen > 1e9) {
@@ -961,8 +1199,7 @@ function foodQueryIndices(map, left, top, right, bottom) {
       }
     }
   }
-  _foodQueryOut.length = outN;
-  return _foodQueryOut;
+  return outN ? _foodQueryOut.slice(0, outN) : [];
 }
 
 function foodRebuildMushroomBushGrid(map) {
@@ -986,6 +1223,7 @@ function foodRebuildMushroomBushGrid(map) {
   const keys = new Array(list.length);
   for (let i = 0; i < list.length; i++) {
     const mb = list[i];
+    mushroomBushEnsureHealth(mb);
     mb._spatialIdx = i;
     const ix = Math.min(cols - 1, Math.max(0, Math.floor(mb.x / cell)));
     const iy = Math.min(rows - 1, Math.max(0, Math.floor(mb.y / cell)));
@@ -1012,11 +1250,11 @@ let _mushroomBushQueryGen = 1;
 function foodQueryMushroomBushIndices(map, left, top, right, bottom) {
   const list = map.mushroomBushes;
   const index = map._mushroomBushSpatial;
-  if (!list || !list.length) return _mushroomBushQueryOut;
+  if (!list || !list.length) return [];
   if (!index) {
-    _mushroomBushQueryOut.length = list.length;
-    for (let i = 0; i < list.length; i++) _mushroomBushQueryOut[i] = i;
-    return _mushroomBushQueryOut;
+    const out = new Array(list.length);
+    for (let i = 0; i < list.length; i++) out[i] = i;
+    return out;
   }
   if (_mushroomBushQueryStamp.length < list.length) _mushroomBushQueryStamp.length = list.length;
   const gen = ++_mushroomBushQueryGen;
@@ -1034,25 +1272,135 @@ function foodQueryMushroomBushIndices(map, left, top, right, bottom) {
     _mushroomBushQueryStamp,
     gen
   );
-  _mushroomBushQueryOut.length = n;
-  return _mushroomBushQueryOut;
+  return n ? _mushroomBushQueryOut.slice(0, n) : [];
+}
+
+const FOOD_SLIDE_LIST_SPEED_EPS = 0.25;
+
+function foodListEnsure(map, prop) {
+  let list = map[prop];
+  if (!list) list = map[prop] = [];
+  return list;
+}
+
+function foodListAdd(map, prop, idx) {
+  const list = foodListEnsure(map, prop);
+  if (list.indexOf(idx) >= 0) return;
+  list.push(idx);
+}
+
+function foodListRemove(map, prop, idx) {
+  const list = map[prop];
+  if (!list || !list.length) return;
+  const at = list.indexOf(idx);
+  if (at < 0) return;
+  const last = list.length - 1;
+  if (at !== last) list[at] = list[last];
+  list.pop();
+}
+
+function foodListSwapRemoveAt(list, li) {
+  const last = list.length - 1;
+  if (li !== last) list[li] = list[last];
+  list.pop();
+}
+
+function foodRegisterInFlight(map, idx) {
+  foodListAdd(map, '_foodListInFlight', idx);
+}
+
+function foodUnregisterInFlight(map, idx) {
+  foodListRemove(map, '_foodListInFlight', idx);
+}
+
+function foodRegisterSliding(map, idx) {
+  foodListAdd(map, '_foodListSliding', idx);
+}
+
+function foodUnregisterSliding(map, idx) {
+  foodListRemove(map, '_foodListSliding', idx);
+}
+
+function foodRegisterGrowing(map, idx) {
+  foodListAdd(map, '_foodListGrowing', idx);
+}
+
+function foodUnregisterGrowing(map, idx) {
+  foodListRemove(map, '_foodListGrowing', idx);
+}
+
+function foodRegisterRiverStream(map, idx) {
+  foodListAdd(map, '_foodListRiverStream', idx);
+  const f = map.foodItems[idx];
+  if (f && f.riverDrift && f.landed) foodListAdd(map, '_foodListRiverDrift', idx);
+}
+
+function foodUnregisterRiverStream(map, idx) {
+  foodListRemove(map, '_foodListRiverStream', idx);
+  foodListRemove(map, '_foodListRiverDrift', idx);
+}
+
+function foodRegisterRiverDrift(map, idx) {
+  foodListAdd(map, '_foodListRiverDrift', idx);
+}
+
+function foodUnregisterRiverDrift(map, idx) {
+  foodListRemove(map, '_foodListRiverDrift', idx);
+}
+
+function foodRebuildActiveItemLists(map, items) {
+  const inFlight = foodListEnsure(map, '_foodListInFlight');
+  const sliding = foodListEnsure(map, '_foodListSliding');
+  const growing = foodListEnsure(map, '_foodListGrowing');
+  const riverStream = foodListEnsure(map, '_foodListRiverStream');
+  const riverDrift = foodListEnsure(map, '_foodListRiverDrift');
+  inFlight.length = 0;
+  sliding.length = 0;
+  growing.length = 0;
+  riverStream.length = 0;
+  riverDrift.length = 0;
+  if (!items || !items.length) return;
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active) continue;
+    if (!f.landed) inFlight.push(i);
+    if (
+      f.landed &&
+      (Math.abs(f.vx || 0) >= FOOD_SLIDE_LIST_SPEED_EPS ||
+        Math.abs(f.vy || 0) >= FOOD_SLIDE_LIST_SPEED_EPS)
+    ) {
+      sliding.push(i);
+    }
+    if (f._growStartMs != null) growing.push(i);
+    if (f.riverStream) riverStream.push(i);
+    if (f.landed && f.riverDrift) riverDrift.push(i);
+  }
+}
+
+function foodPlayerInflateCollisionScale(player) {
+  if (typeof getPlayerInflateScale !== 'function') return 1;
+  return getPlayerInflateScale(player, performance.now());
 }
 
 function foodPlayerBodyRadiusWorld(player, ts) {
-  return getPlayerBodyRadiusWorld(
-    player.animal,
-    getPlayerVisualTileScale(player),
-    getPlayerSpriteImageHeight(player.animal)
+  return (
+    getPlayerBodyRadiusWorld(
+      player.animal,
+      getPlayerVisualTileScale(player),
+      getPlayerSpriteImageHeight(player.animal)
+    ) * foodPlayerInflateCollisionScale(player)
   );
 }
 
 function foodPlayerContourRadiusWorld(player, ts) {
-  return computePlayerContourRadiusWorld(
-    player.animal,
-    player.xp,
-    ts,
-    undefined,
-    getPlayerVisualTileScale(player)
+  return (
+    computePlayerContourRadiusWorld(
+      player.animal,
+      player.xp,
+      ts,
+      undefined,
+      getPlayerVisualTileScale(player)
+    ) * foodPlayerInflateCollisionScale(player)
   );
 }
 
@@ -1189,10 +1537,19 @@ function mushroomBushIconWorldSizePx(ts) {
   return { w, h };
 }
 
-function drawMushroomBushIcon(ctx, sx, sy, ts, camScale, img) {
+function mushroomBushEatPullVisualScale(mb, nowMs) {
+  if (!mb || !mb._eatPull || mb._eatPullStartMs == null) return 1;
+  const duration = Math.max(1, foodMouthPullFlightMs());
+  const t = Math.min(1, (nowMs - mb._eatPullStartMs) / duration);
+  const u = foodEaseOutCubic(t);
+  return Math.max(0.1, 1 - u * 0.88);
+}
+
+function drawMushroomBushIcon(ctx, sx, sy, ts, camScale, img, mb, nowMs) {
+  const pullScale = mb && mb._eatPull ? mushroomBushEatPullVisualScale(mb, nowMs != null ? nowMs : performance.now()) : 1;
   const world = mushroomBushIconWorldSizePx(ts);
-  const w = world.w * camScale;
-  const h = world.h * camScale;
+  const w = world.w * camScale * pullScale;
+  const h = world.h * camScale * pullScale;
   const halfW = w / 2;
   const halfH = h / 2;
   if (img && img.width > 0) {
@@ -1203,6 +1560,22 @@ function drawMushroomBushIcon(ctx, sx, sy, ts, camScale, img) {
     ctx.ellipse(sx, sy, halfW, halfH, 0, 0, Math.PI * 2);
     ctx.fill();
   }
+  if (mb && typeof getEntityDamageFlashAlpha === 'function' && typeof drawEntityDamageFlashRing === 'function') {
+    const flash = getEntityDamageFlashAlpha(mb, performance.now());
+    const collR = mushroomBushCollisionRadiusWorld(ts) * camScale;
+    if (flash > 0.001) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-atop';
+      drawEntityDamageFlashRing(ctx, sx, sy, collR, flash);
+      ctx.restore();
+    }
+  }
+}
+
+function mushroomBushEnsureHealth(mb) {
+  if (!mb) return;
+  if (mb.maxHealth == null) mb.maxHealth = MUSHROOM_BUSH_MAX_HEALTH;
+  if (mb.health == null) mb.health = mb.maxHealth;
 }
 
 function attachMushroomBushMeta(mb, map) {
@@ -1212,7 +1585,262 @@ function attachMushroomBushMeta(mb, map) {
   mb.riverDrift = !!mb.riverDrift || (typeof map.isInRiver === 'function' && map.isInRiver(mb.x, mb.y));
   if (mb.vx == null) mb.vx = 0;
   if (mb.vy == null) mb.vy = 0;
+  mushroomBushEnsureHealth(mb);
   return mb;
+}
+
+function destructibleDamageChunk(maxHealth) {
+  return maxHealth / MUSHROOM_BUSH_HITS_TO_DESTROY;
+}
+
+function foodIsDestructibleFoodKind(kind) {
+  return !!DESTRUCTIBLE_FOOD_KINDS[kind];
+}
+
+function foodEnsureDestructibleHealth(entity) {
+  if (!entity) return entity;
+  if (entity.maxHealth == null) entity.maxHealth = MUSHROOM_BUSH_MAX_HEALTH;
+  if (entity.health == null) entity.health = entity.maxHealth;
+  return entity;
+}
+
+function foodIsDestructibleFoodWithHealth(f) {
+  return !!(f && f.active && foodIsDestructibleFoodKind(f.kind) && foodEnsureDestructibleHealth(f).health > 0);
+}
+
+function foodUpdateDestructibleHealthBarDisplay(entity, dt) {
+  foodEnsureDestructibleHealth(entity);
+  const target = entity.maxHealth > 0 ? entity.health / entity.maxHealth : 0;
+  if (entity._healthBarDisplay == null) entity._healthBarDisplay = target;
+  const blend = Math.min(1, dt / Math.max(0.03, MUSHROOM_BUSH_HEALTH_BAR_DISPLAY_SEC));
+  entity._healthBarDisplay += (target - entity._healthBarDisplay) * blend;
+}
+
+function destructibleObstacleHitOnCooldown(ob, nowMs) {
+  const t = nowMs != null ? nowMs : performance.now();
+  return ob._destructibleHitCooldownUntilMs != null && t < ob._destructibleHitCooldownUntilMs;
+}
+
+function destructibleObstacleMarkHitCooldown(ob, nowMs) {
+  const t = nowMs != null ? nowMs : performance.now();
+  ob._destructibleHitCooldownUntilMs = t + DESTRUCTIBLE_HIT_COOLDOWN_MS;
+}
+
+function mushroomBushTryHit(mb, player, nowMs, map, bushIdx) {
+  if (!mb || !player || mb._eatPull) return false;
+  mushroomBushEnsureHealth(mb);
+  const tier = foodPlayerFeatureTier(player);
+  if (tier < 7 || !foodCanConsumeByTier('mushroom_bush', tier)) return false;
+  const t = nowMs != null ? nowMs : performance.now();
+  if (destructibleObstacleHitOnCooldown(mb, t)) return false;
+  if (!(mb.health > 0)) {
+    if (!mb._eatPull && map != null && bushIdx != null) {
+      mushroomBushBeginEatPull(map, bushIdx, mb, mb._lastHitPlayer || player, t);
+    }
+    return false;
+  }
+  const chunk = Math.min(mb.health, destructibleDamageChunk(mb.maxHealth));
+  mb.health = Math.max(0, mb.health - chunk);
+  mb._lastHitPlayer = player;
+  mb._healthBarShown = true;
+  if (typeof startEntityDamageFlash === 'function') startEntityDamageFlash(mb, t);
+  destructibleObstacleMarkHitCooldown(mb, t);
+  if (mb.health <= 0 && map != null && bushIdx != null) {
+    mushroomBushBeginEatPull(map, bushIdx, mb, player, t);
+  }
+  return true;
+}
+
+function mushroomBushBeginEatPull(map, bushIdx, mb, player, nowMs) {
+  if (!mb || mb._eatPull) return false;
+  mb._eatPull = true;
+  mb._eatPullStartMs = nowMs != null ? nowMs : performance.now();
+  mb._eatPullFromX = mb.x;
+  mb._eatPullFromY = mb.y;
+  mb._eatPullPlayer = player;
+  mb._eatPullBushIdx = bushIdx;
+  return true;
+}
+
+function mushroomBushUpdateEatPulls(map, nowMs) {
+  const list = map.mushroomBushes;
+  if (!list || !list.length) return;
+  const duration = Math.max(1, foodMouthPullFlightMs());
+  for (let i = list.length - 1; i >= 0; i--) {
+    const mb = list[i];
+    if (!mb || !mb._eatPull) continue;
+    const player = mb._eatPullPlayer;
+    if (!player) continue;
+    const elapsed = nowMs - (mb._eatPullStartMs || nowMs);
+    const t = Math.min(1, elapsed / duration);
+    const e = 1 - Math.pow(1 - t, 3);
+    const target =
+      typeof playerEatCenterWorldPos === 'function'
+        ? playerEatCenterWorldPos(player)
+        : { x: player.x, y: player.y };
+    const nx = mb._eatPullFromX + (target.x - mb._eatPullFromX) * e;
+    const ny = mb._eatPullFromY + (target.y - mb._eatPullFromY) * e;
+    moveMushroomBushBy(mb, nx - mb.x, ny - mb.y, map);
+    if (t >= 1) {
+      const idx = list.indexOf(mb);
+      if (idx >= 0) foodDestroyMushroomBush(map, idx, player);
+    }
+  }
+}
+
+function mushroomBushUpdateHealth(map, mb, idx, dt) {
+  mushroomBushEnsureHealth(mb);
+  foodUpdateDestructibleHealthBarDisplay(mb, dt > 0 ? dt : 1 / 60);
+  if (mb.health <= 0 && !mb._eatPull) {
+    mushroomBushBeginEatPull(map, idx, mb, mb._lastHitPlayer, performance.now());
+    return true;
+  }
+  return false;
+}
+
+function foodDestroyDestructibleFood(map, idx, player, f) {
+  if (!f || !f.active) return;
+  if (player && typeof grantFoodXp === 'function') grantFoodXp(player, f.kind);
+  foodDecrementDynamicGroupActive(map, map.foodItems, f);
+  if (!f.landed) foodUnregisterInFlight(map, idx);
+  f.active = false;
+  foodGridRemoveItem(map, idx);
+  const spec = FOOD_KINDS[f.kind];
+  const nowMs = performance.now();
+  if (foodIsSourceAttachedItem(f)) {
+    foodScheduleSourceRegen(map, f, nowMs, spec);
+  } else {
+    map._foodPovPendingSlots.push(f);
+    foodSchedulePovRespawnDelay(map, nowMs);
+  }
+}
+
+function foodDestructibleFoodTryHit(map, idx, f, player, nowMs) {
+  if (!f || !player || !foodIsDestructibleFoodKind(f.kind) || f.mouthPull) return false;
+  foodEnsureDestructibleHealth(f);
+  const tier = foodPlayerFeatureTier(player);
+  if (tier < 11 || !foodCanConsumeByTier(f.kind, tier)) return false;
+  const t = nowMs != null ? nowMs : performance.now();
+  if (destructibleObstacleHitOnCooldown(f, t)) return false;
+  if (!(f.health > 0)) {
+    if (!f.mouthPull) foodBeginDestructibleEatPull(map, idx, player, t);
+    return false;
+  }
+  const chunk = Math.min(f.health, destructibleDamageChunk(f.maxHealth));
+  f.health = Math.max(0, f.health - chunk);
+  f._lastHitPlayer = player;
+  if (typeof startEntityDamageFlash === 'function') startEntityDamageFlash(f, t);
+  destructibleObstacleMarkHitCooldown(f, t);
+  if (f.health <= 0) foodBeginDestructibleEatPull(map, idx, player, t);
+  return true;
+}
+
+function foodUpdateDestructibleFoodItems(map, dt) {
+  const items = map.foodItems;
+  if (!items) return;
+  const step = dt > 0 ? dt : 1 / 60;
+  for (let i = items.length - 1; i >= 0; i--) {
+    const f = items[i];
+    if (!f || !f.active || !foodIsDestructibleFoodKind(f.kind)) continue;
+    foodEnsureDestructibleHealth(f);
+    foodUpdateDestructibleHealthBarDisplay(f, step);
+  }
+}
+
+function foodDestroyMushroomBush(map, idx, player) {
+  const list = map.mushroomBushes;
+  if (!list || idx < 0 || idx >= list.length) return;
+  if (player && typeof grantFoodXp === 'function') grantFoodXp(player, 'mushroom_bush');
+  const last = list.length - 1;
+  if (idx !== last) list[idx] = list[last];
+  list.pop();
+  foodRebuildMushroomBushGrid(map);
+}
+
+function mushroomBushCollisionRadiusWorld(ts) {
+  return mushroomBushFootprintRadiusPx(ts) * 0.92;
+}
+
+function drawMushroomBushHealthBar(ctx, sx, sy, ts, camScale, mb) {
+  mushroomBushEnsureHealth(mb);
+  if (mb.maxHealth <= 0 || mb.health >= mb.maxHealth - 0.02) return;
+  const track =
+    typeof HEALTH_BAR_TRACK_RGBA !== 'undefined' ? HEALTH_BAR_TRACK_RGBA : 'rgba(0, 0, 0, 0.38)';
+  const fill =
+    typeof HEALTH_BAR_FILL_RGBA !== 'undefined' ? HEALTH_BAR_FILL_RGBA : 'rgb(22, 215, 41)';
+  const iconH = mushroomBushIconWorldSizePx(ts).h * camScale;
+  const barW = Math.max(12, iconH * 0.52);
+  const barH = Math.max(5, barW * 0.28);
+  const barX = sx - barW / 2;
+  const barY = sy - iconH * 0.55 - barH - 6;
+  const fillRatio = Math.max(
+    0,
+    Math.min(1, mb._healthBarDisplay != null ? mb._healthBarDisplay : mb.health / mb.maxHealth)
+  );
+  ctx.save();
+  ctx.fillStyle = track;
+  ctx.fillRect(barX, barY, barW, barH);
+  if (fillRatio > 0) {
+    ctx.fillStyle = fill;
+    ctx.fillRect(barX, barY, barW * fillRatio, barH);
+  }
+  ctx.restore();
+}
+
+function foodWaterGainForKind(kind) {
+  const drop = typeof WATER_DROP_DELTA !== 'undefined' ? WATER_DROP_DELTA : 5;
+  switch (kind) {
+    case 'blackberry':
+    case 'island_blackberry':
+    case 'arctic_blackberry':
+      return drop;
+    case 'carrot':
+      return drop + 2;
+    case 'pear':
+    case 'island_pear':
+    case 'arctic_pear':
+      return drop + 3;
+    case 'watermelon_slice':
+      return drop + 5;
+    case 'watermelon':
+      return drop + 7;
+    default:
+      return 0;
+  }
+}
+
+function foodInFlightItemDrawn(f) {
+  if (!f || !f.active || f.landed) return false;
+  if (f.mouthPull || f.playerSpit) return true;
+  return f.spawnStartMs != null;
+}
+
+function drawDestructibleFoodHealthBar(ctx, sx, sy, halfW, halfH, entity) {
+  foodEnsureDestructibleHealth(entity);
+  if (entity.maxHealth <= 0 || entity.health >= entity.maxHealth - 0.02) return;
+  const barW = Math.max(10, halfW * 1.05);
+  const barH = Math.max(4, barW * 0.28);
+  const barX = sx - barW / 2;
+  const barY = sy - halfH - barH - 5;
+  const fillRatio = Math.max(
+    0,
+    Math.min(
+      1,
+      entity._healthBarDisplay != null ? entity._healthBarDisplay : entity.health / entity.maxHealth
+    )
+  );
+  const track =
+    typeof HEALTH_BAR_TRACK_RGBA !== 'undefined' ? HEALTH_BAR_TRACK_RGBA : 'rgba(0, 0, 0, 0.38)';
+  const fill =
+    typeof HEALTH_BAR_FILL_RGBA !== 'undefined' ? HEALTH_BAR_FILL_RGBA : 'rgb(22, 215, 41)';
+  ctx.save();
+  ctx.fillStyle = track;
+  ctx.fillRect(barX, barY, barW, barH);
+  if (fillRatio > 0) {
+    ctx.fillStyle = fill;
+    ctx.fillRect(barX, barY, barW * fillRatio, barH);
+  }
+  ctx.restore();
 }
 
 function mushroomBushZoneAt(map, mb) {
@@ -1779,7 +2407,7 @@ function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
     for (let ni = 0; ni < nearIdx.length; ni++) {
       const hs = list[nearIdx[ni]];
       const body = healingStoneCollisionCircle(hs, ts);
-      const resolved = foodResolveCircleWithObstacles(body.x, body.y, body.r, obstacles);
+      const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, obstacles);
       if (resolved.x !== hs.x || resolved.y !== hs.y) {
         moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
         moved = true;
@@ -1790,7 +2418,7 @@ function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
   for (let i = 0; i < list.length; i++) {
     const hs = list[i];
     const body = healingStoneCollisionCircle(hs, ts);
-    const resolved = foodResolveCircleWithObstacles(body.x, body.y, body.r, obstacles);
+    const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, obstacles);
     if (resolved.x !== hs.x || resolved.y !== hs.y) {
       moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
       moved = true;
@@ -1936,8 +2564,16 @@ function mushroomBushSlideDirection(mb, px, py, push) {
   return null;
 }
 
-function mushroomBushPushFromCircle(cwx, cwy, contourRadiusWorld, eps, mb, ts, prevX, prevY) {
-  const body = mushroomBushCollisionCircle(mb, ts);
+/** Tier ≥7 edible bushes use the same ram disk as conch destructible food. */
+function mushroomBushPlayerCollisionCircle(map, mb, ts, useConchRam) {
+  if (useConchRam && map) {
+    return destructibleEdibleRamCollisionCircle(map, { kind: 'conch', x: mb.x, y: mb.y }, ts);
+  }
+  return mushroomBushCollisionCircle(mb, ts);
+}
+
+function mushroomBushPushFromCircle(cwx, cwy, contourRadiusWorld, eps, mb, ts, prevX, prevY, map, useConchRam) {
+  const body = mushroomBushPlayerCollisionCircle(map, mb, ts, useConchRam);
   const minSep = body.r + contourRadiusWorld + eps;
   const reach = minSep + 8;
   const endDist = Math.hypot(cwx - body.x, cwy - body.y);
@@ -1955,13 +2591,21 @@ function mushroomBushPushFromCircle(cwx, cwy, contourRadiusWorld, eps, mb, ts, p
   return { totalDx: push.dx, totalDy: push.dy, hit: true };
 }
 
-function mushroomBushHeavyPhysicsParams(player) {
+function mushroomBushHeavyPhysicsParams(player, edibleTierPush) {
   if (player && player._dashPeakSpeed > 0) {
     return {
       coupling: MUSHROOM_BUSH_DASH_COUPLING,
       slow: MUSHROOM_BUSH_DASH_PLAYER_SLOW,
       maxSlide: FOOD_MAX_SLIDE_SPEED,
       penYield: MUSHROOM_BUSH_DASH_PEN_YIELD
+    };
+  }
+  if (edibleTierPush) {
+    return {
+      coupling: MUSHROOM_BUSH_EDIBLE_DRAG_COUPLING,
+      slow: MUSHROOM_BUSH_EDIBLE_PLAYER_SLOW,
+      maxSlide: MUSHROOM_BUSH_MAX_SLIDE_SPEED,
+      penYield: 0.72
     };
   }
   return {
@@ -1972,19 +2616,164 @@ function mushroomBushHeavyPhysicsParams(player) {
   };
 }
 
-function mushroomBushApplyHeavyPhysics(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, map) {
+function mushroomBushApplyHeavyPhysics(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, map, edibleTierPush) {
+  return destructibleFoodApplyHeavyPhysics(
+    mb,
+    map,
+    null,
+    player,
+    px,
+    py,
+    push,
+    iceSliding,
+    dt,
+    frameDx,
+    frameDy,
+    edibleTierPush,
+    function (ob, dx, dy) {
+      moveMushroomBushBy(ob, dx, dy, map);
+    }
+  );
+}
+
+function destructibleEdibleClearDashBounceSnap(player) {
+  if (player) player._destructibleEdibleDashSnapApproach = null;
+}
+
+function destructibleEdibleDashSnapApproach(player, approach) {
+  if (!player || approach <= 0) return approach;
+  if (player._destructibleEdibleDashSnapApproach == null) {
+    player._destructibleEdibleDashSnapApproach = approach;
+  }
+  return Math.max(approach, player._destructibleEdibleDashSnapApproach);
+}
+
+function edibleDestructibleObstacleApplyBounce(ob, player, px, py, push, iceSliding, dt, frameDx, frameDy, isDashing, applyMove) {
+  const step = dt > 0 ? dt : 1 / 60;
+  const contact = foodContactStrength(player, iceSliding, push);
+  if (contact < 1e-6) return { moved: false };
+
+  const slideDir = mushroomBushSlideDirection(ob, px, py, push);
+  if (!slideDir) return { moved: false };
+
+  const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
+  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
+  if (pspeed < 1e-6 && frameMag < 0.5) return { moved: false };
+
+  const bounceFactor = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM;
+  const bushPenYield = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM;
+  const maxSlide = isDashing
+    ? MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH
+    : MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_RAM;
+
+  if (ob.vx == null) ob.vx = 0;
+  if (ob.vy == null) ob.vy = 0;
+
+  const nx = slideDir.nx;
+  const ny = slideDir.ny;
+  const bushOutward = ob.vx * nx + ob.vy * ny;
+  if (bushOutward < 0) {
+    ob.vx -= nx * bushOutward;
+    ob.vy -= ny * bushOutward;
+  }
+
+  let approach = Math.max(0, pspeed * contact);
+  if (frameMag > 0.5) {
+    const frameClose = Math.max(0, frameDx * nx + frameDy * ny);
+    approach = Math.max(approach, frameClose / step);
+  }
+  const pen = push ? Math.hypot(push.dx, push.dy) : 0;
+  if (pen > 0.5) approach = Math.max(approach, (pen / step) * bushPenYield, pen * bushPenYield);
+
+  const outwardAfter = ob.vx * nx + ob.vy * ny;
+  if (!isDashing && approach <= outwardAfter * 0.72 && pen < 1.2) return { moved: false };
+
+  if (isDashing) {
+    approach = destructibleEdibleDashSnapApproach(player, approach);
+  }
+
+  const velBoost = isDashing
+    ? 1 + Math.min(1.1, pspeed / Math.max(TILE_SIZE * 2.8, 1)) * 0.32
+    : 1 + Math.min(2.8, pspeed / Math.max(TILE_SIZE * 2.2, 1));
+  const impulse = isDashing
+    ? approach * bounceFactor * velBoost
+    : Math.max(0, approach - outwardAfter * 0.35) * bounceFactor * velBoost;
+  if (impulse < FOOD_F_MIN_DRIVE * 0.08) return { moved: false };
+
+  ob.vx += nx * impulse;
+  ob.vy += ny * impulse;
+  let smag = Math.hypot(ob.vx, ob.vy);
+  if (smag > maxSlide) {
+    const s = maxSlide / smag;
+    ob.vx *= s;
+    ob.vy *= s;
+  }
+
+  applyMove(ob, ob.vx * step, ob.vy * step);
+  ob._mushroomBushBouncedThisFrame = true;
+  ob._mushroomBushEdibleCoast = true;
+  ob._mushroomBushEdibleCoastMax = maxSlide;
+
+  return { moved: true };
+}
+
+function mushroomBushApplyEdibleBounce(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, isDashing, map) {
+  return edibleDestructibleObstacleApplyBounce(
+    mb,
+    player,
+    px,
+    py,
+    push,
+    iceSliding,
+    dt,
+    frameDx,
+    frameDy,
+    isDashing,
+    function (ob, dx, dy) {
+      moveMushroomBushBy(ob, dx, dy, map);
+    }
+  );
+}
+
+function moveDestructibleEdibleFoodBy(f, dx, dy, map, idx) {
+  const oldX = f.x;
+  const oldY = f.y;
+  f.x += dx;
+  f.y += dy;
+  if (map && idx != null && idx >= 0 && f.landed) foodGridUpdateItemPosition(map, idx, oldX, oldY);
+}
+
+function destructibleFoodApplyHeavyPhysics(
+  f,
+  map,
+  idx,
+  player,
+  px,
+  py,
+  push,
+  iceSliding,
+  dt,
+  frameDx,
+  frameDy,
+  edibleTierPush,
+  applyMoveFn
+) {
   const step = dt > 0 ? dt : 1 / 60;
   const contact = foodContactStrength(player, iceSliding, push);
   if (contact < 1e-6) return { slowRate: 0, moved: false };
 
-  const slideDir = mushroomBushSlideDirection(mb, px, py, push);
+  const slideDir = mushroomBushSlideDirection(f, px, py, push);
   if (!slideDir) return { slowRate: 0, moved: false };
 
   const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
   const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
   if (pspeed < 1e-6 && frameMag < 0.5) return { slowRate: 0, moved: false };
 
-  const phys = mushroomBushHeavyPhysicsParams(player);
+  const phys = mushroomBushHeavyPhysicsParams(player, edibleTierPush);
   const coupling = phys.coupling * contact;
   let drive = pspeed * coupling * step;
   if (frameMag > 0.5) {
@@ -2008,81 +2797,143 @@ function mushroomBushApplyHeavyPhysics(mb, player, px, py, push, iceSliding, dt,
     moveDy *= s;
   }
 
-  if (mb.vx == null) mb.vx = 0;
-  if (mb.vy == null) mb.vy = 0;
-  mb.vx = giveVx;
-  mb.vy = giveVy;
+  const nx = slideDir.nx;
+  const ny = slideDir.ny;
+  if (f.vx == null) f.vx = 0;
+  if (f.vy == null) f.vy = 0;
+  if (edibleTierPush) {
+    const targetOut = giveVx * nx + giveVy * ny;
+    const out = f.vx * nx + f.vy * ny;
+    const blend = 1 - Math.exp(-MUSHROOM_BUSH_EDIBLE_HEAVY_VEL_BLEND * step);
+    const newOut = out + (targetOut - out) * blend;
+    f.vx += nx * (newOut - out);
+    f.vy += ny * (newOut - out);
+    moveDx = f.vx * step;
+    moveDy = f.vy * step;
+    const smag = Math.hypot(f.vx, f.vy);
+    if (smag > 10) {
+      f._mushroomBushEdibleCoast = true;
+      if (!f._mushroomBushEdibleCoastMax || smag > f._mushroomBushEdibleCoastMax) {
+        f._mushroomBushEdibleCoastMax = smag;
+      }
+    }
+  } else {
+    f.vx = giveVx;
+    f.vy = giveVy;
+    f._mushroomBushEdibleCoast = false;
+    f._mushroomBushEdibleCoastMax = 0;
+  }
 
-  const oldX = mb.x;
-  const oldY = mb.y;
-  moveMushroomBushBy(mb, moveDx, moveDy, map);
-  mb._mushroomBushDraggedThisFrame = true;
+  const oldX = f.x;
+  const oldY = f.y;
+  if (applyMoveFn) applyMoveFn(f, moveDx, moveDy);
+  else moveDestructibleEdibleFoodBy(f, moveDx, moveDy, map, idx);
+  f._foodDraggedThisFrame = true;
+  if (map && idx != null && idx >= 0 && Math.hypot(f.vx, f.vy) > FOOD_SLIDE_LIST_SPEED_EPS) {
+    foodRegisterSliding(map, idx);
+  }
 
   return { slowRate: phys.slow * contact, moved: true, oldX, oldY };
 }
 
-function mushroomBushApplyEdibleBounce(mb, player, px, py, push, iceSliding, dt, frameDx, frameDy, isDashing, map) {
-  const step = dt > 0 ? dt : 1 / 60;
-  const contact = foodContactStrength(player, iceSliding, push);
-  if (contact < 1e-6) return { moved: false };
-
-  const slideDir = mushroomBushSlideDirection(mb, px, py, push);
-  if (!slideDir) return { moved: false };
-
-  const { speed: pspeed } = foodPlayerVelocity(player, iceSliding);
-  const frameMag = Math.hypot(frameDx || 0, frameDy || 0);
-  if (pspeed < 1e-6 && frameMag < 0.5) return { moved: false };
-
-  const bounceFactor = isDashing
-    ? MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_DASH
-    : MUSHROOM_BUSH_EDIBLE_BUSH_BOUNCE_RAM;
-  const bushPenYield = isDashing
-    ? MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_DASH
-    : MUSHROOM_BUSH_EDIBLE_BUSH_PEN_YIELD_RAM;
-  const maxSlide = isDashing
-    ? MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_DASH
-    : MUSHROOM_BUSH_EDIBLE_BUSH_MAX_SLIDE_RAM;
-
-  if (mb.vx == null) mb.vx = 0;
-  if (mb.vy == null) mb.vy = 0;
-
-  const nx = slideDir.nx;
-  const ny = slideDir.ny;
-  const bushOutward = mb.vx * nx + mb.vy * ny;
-  if (bushOutward < 0) {
-    mb.vx -= nx * bushOutward;
-    mb.vy -= ny * bushOutward;
+function destructibleFoodApplyEdibleBounce(
+  f,
+  map,
+  idx,
+  player,
+  px,
+  py,
+  push,
+  iceSliding,
+  dt,
+  frameDx,
+  frameDy,
+  isDashing,
+  applyMoveFn
+) {
+  const moveFn =
+    applyMoveFn ||
+    function (ob, dx, dy) {
+      moveDestructibleEdibleFoodBy(ob, dx, dy, map, idx);
+    };
+  const bounced = edibleDestructibleObstacleApplyBounce(
+    f,
+    player,
+    px,
+    py,
+    push,
+    iceSliding,
+    dt,
+    frameDx,
+    frameDy,
+    isDashing,
+    moveFn
+  );
+  if (bounced.moved && map && idx != null && idx >= 0) {
+    foodRegisterSliding(map, idx);
   }
+  return bounced;
+}
 
-  let approach = Math.max(0, pspeed * contact);
-  if (frameMag > 0.5) {
-    const frameClose = Math.max(0, frameDx * nx + frameDy * ny);
-    approach = Math.max(approach, frameClose / step);
+function foodIsDestructibleEdibleForPlayer(f, playerTier) {
+  return foodIsDestructibleFoodWithHealth(f) && foodCanConsumeByTier(f.kind, playerTier);
+}
+
+function foodBurstSpawnVisualScale(f, nowMs) {
+  if (!f || !f.burstSpawn || f.spawnStartMs == null) return 1;
+  const growMs = f._burstGrowMs != null ? f._burstGrowMs : FOOD_BURST_SPAWN_GROW_MS;
+  if (nowMs < f.spawnStartMs) return 0.12;
+  const t = Math.min(1, (nowMs - f.spawnStartMs) / growMs);
+  const e = 1 - Math.pow(1 - t, 3);
+  return 0.12 + 0.88 * e;
+}
+
+function foodSpawnFlightMs() {
+  return typeof WATER_PELLET_SPAWN_FLIGHT_MS !== 'undefined' ? WATER_PELLET_SPAWN_FLIGHT_MS : 380;
+}
+
+/** Land orphaned in-flight food and re-register grid hits (fixes visible food with no collision). */
+function foodRepairFlightAndGridState(map, items, nowMs) {
+  if (!items || !items.length) return;
+  const flight = foodSpawnFlightMs();
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active) continue;
+    if (f.mouthPull) {
+      if (f.landed || foodMouthPullProgress(f, nowMs) >= 1) {
+        const pullPlayer =
+          typeof game !== 'undefined' && game.player && !game.player._died ? game.player : null;
+        foodFinalizeMouthPull(map, f, i, pullPlayer, nowMs);
+      }
+      continue;
+    }
+    if (f.landed) {
+      if (f.burstSpawn && f.spawnStartMs != null && nowMs - f.spawnStartMs >= FOOD_BURST_SPAWN_GROW_MS) {
+        delete f.burstSpawn;
+        f.spawnStartMs = null;
+      }
+      if (!f._cellKey) foodGridAddItem(map, i);
+      continue;
+    }
+    if (f.playerSpit) continue;
+    if (f.spawnStartMs != null) {
+      const t = (nowMs - f.spawnStartMs) / flight;
+      if (t >= 1) {
+        if (f.targetX != null) f.x = f.targetX;
+        if (f.targetY != null) f.y = f.targetY;
+        f.landed = true;
+        f.spawnStartMs = null;
+        foodGridAddItem(map, i);
+        foodUnregisterInFlight(map, i);
+      }
+    } else {
+      if (f.targetX != null) f.x = f.targetX;
+      if (f.targetY != null) f.y = f.targetY;
+      f.landed = true;
+      foodGridAddItem(map, i);
+      foodUnregisterInFlight(map, i);
+    }
   }
-  const pen = push ? Math.hypot(push.dx, push.dy) : 0;
-  if (pen > 0.5) approach = Math.max(approach, pen / step * bushPenYield, pen * bushPenYield);
-
-  const outwardAfter = mb.vx * nx + mb.vy * ny;
-  if (approach <= outwardAfter * 0.72 && pen < 1.2) return { moved: false };
-
-  const impulse = Math.max(0, approach - outwardAfter * 0.35) * bounceFactor;
-  if (impulse < FOOD_F_MIN_DRIVE * 0.08) return { moved: false };
-
-  mb.vx += nx * impulse;
-  mb.vy += ny * impulse;
-  let smag = Math.hypot(mb.vx, mb.vy);
-  if (smag > maxSlide) {
-    const s = maxSlide / smag;
-    mb.vx *= s;
-    mb.vy *= s;
-  }
-
-  moveMushroomBushBy(mb, mb.vx * step, mb.vy * step, map);
-  mb._mushroomBushBouncedThisFrame = true;
-  mb._mushroomBushEdibleCoast = true;
-  mb._mushroomBushEdibleCoastMax = maxSlide;
-
-  return { moved: true };
 }
 
 function foodPlayerFeatureTier(player) {
@@ -2104,18 +2955,15 @@ function foodGetCollisionCircle(map, f, ts) {
   return { x: f.x, y: f.y, r: Math.max(ex.minHalfW, ex.minHalfH) };
 }
 
-function foodSegmentPointClosest(px, py, x0, y0, x1, y1) {
-  const dx = x1 - x0;
-  const dy = y1 - y0;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq < 1e-9) return { x: x0, y: y0 };
-  let t = ((px - x0) * dx + (py - y0) * dy) / lenSq;
-  t = Math.max(0, Math.min(1, t));
-  return { x: x0 + dx * t, y: y0 + dy * t };
+/** Ram collision disk for destructible food (conch): match mushroom-bush coupling radius. */
+function destructibleEdibleRamCollisionCircle(map, f, ts) {
+  const body = foodGetCollisionCircle(map, f, ts);
+  const kindR = foodKindRadiusPx(map, f.kind);
+  const ramR = kindR * MUSHROOM_BUSH_COLLISION_RADIUS_MULT;
+  return { x: f.x, y: f.y, r: Math.max(body.r, ramR) };
 }
 
-function foodPushPlayerFromFoodCircle(cwx, cwy, contourRadiusWorld, eps, map, f, ts, prevX, prevY) {
-  const body = foodGetCollisionCircle(map, f, ts);
+function foodPushPlayerFromBodyCircle(cwx, cwy, contourRadiusWorld, eps, body, prevX, prevY) {
   const minSep = body.r + contourRadiusWorld + eps;
   const reach = minSep + 8;
   const endDist = Math.hypot(cwx - body.x, cwy - body.y);
@@ -2131,6 +2979,26 @@ function foodPushPlayerFromFoodCircle(cwx, cwy, contourRadiusWorld, eps, map, f,
   const push = circleCircleSeparationPush(cwx, cwy, contourRadiusWorld, eps, body);
   if (!push) return { totalDx: 0, totalDy: 0, hit: false };
   return { totalDx: push.dx, totalDy: push.dy, hit: true };
+}
+
+function foodPushPlayerFromDestructibleRamCircle(cwx, cwy, contourRadiusWorld, eps, map, f, ts, prevX, prevY) {
+  const body = destructibleEdibleRamCollisionCircle(map, f, ts);
+  return foodPushPlayerFromBodyCircle(cwx, cwy, contourRadiusWorld, eps, body, prevX, prevY);
+}
+
+function foodSegmentPointClosest(px, py, x0, y0, x1, y1) {
+  const dx = x1 - x0;
+  const dy = y1 - y0;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-9) return { x: x0, y: y0 };
+  let t = ((px - x0) * dx + (py - y0) * dy) / lenSq;
+  t = Math.max(0, Math.min(1, t));
+  return { x: x0 + dx * t, y: y0 + dy * t };
+}
+
+function foodPushPlayerFromFoodCircle(cwx, cwy, contourRadiusWorld, eps, map, f, ts, prevX, prevY) {
+  const body = foodGetCollisionCircle(map, f, ts);
+  return foodPushPlayerFromBodyCircle(cwx, cwy, contourRadiusWorld, eps, body, prevX, prevY);
 }
 
 function foodPlayerVelocity(player, iceSliding) {
@@ -2192,7 +3060,7 @@ function foodSlideDirectionFromContact(f, px, py, push) {
   return null;
 }
 
-function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frameDx, frameDy) {
+function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frameDx, frameDy, map, idx) {
   const step = dt > 0 ? dt : 1 / 60;
   const contact = foodContactStrength(player, iceSliding, push);
   if (contact < 1e-6) return { slowRate: 0, moved: false };
@@ -2231,6 +3099,9 @@ function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frame
 
   f.vx = giveVx;
   f.vy = giveVy;
+  if (map && idx != null && idx >= 0 && gmag > FOOD_SLIDE_LIST_SPEED_EPS) {
+    foodRegisterSliding(map, idx);
+  }
   if (gmag > 0.5) f.foodVelPhiPrev = Math.atan2(giveVy, giveVx);
 
   const oldX = f.x;
@@ -2238,6 +3109,7 @@ function foodApplyFrictionPhysics(f, player, px, py, push, iceSliding, dt, frame
   f.x += moveDx;
   f.y += moveDy;
   f._foodDraggedThisFrame = true;
+  if (map) foodDetachFruitFromTree(map, f);
 
   const slowRate = staticOverlap ? FOOD_PLAYER_SLOW_RAM * Math.min(1, contact) : FOOD_PLAYER_SLOW_RAM * contact;
 
@@ -2268,6 +3140,8 @@ function foodYieldFromPlayerOverlap(map, f, idx, px, py, contourRadiusWorld, eps
   f.vx = (dx / dist) * Math.min(FOOD_MAX_SLIDE_SPEED, need * 18);
   f.vy = (dy / dist) * Math.min(FOOD_MAX_SLIDE_SPEED, need * 18);
   f._foodDraggedThisFrame = true;
+  foodDetachFruitFromTree(map, f);
+  foodRegisterSliding(map, idx);
   foodGridUpdateItemPosition(map, idx, oldX, oldY);
   return true;
 }
@@ -2339,26 +3213,46 @@ function foodItemCollisionRadiusPx(map, f, timeSec) {
 
 function foodUpdateItemSlide(map, dt, timeSec) {
   const items = map.foodItems;
-  if (!items || !items.length || dt <= 0) return false;
-  const drag = Math.exp(-FOOD_SLIDE_DRAG * dt);
+  const list = map._foodListSliding;
+  if (!items || !items.length || dt <= 0 || !list || !list.length) return false;
   let moved = false;
-  for (let i = 0; i < items.length; i++) {
+  for (let li = 0; li < list.length; li++) {
+    const i = list[li];
     const f = items[i];
-    if (!f.active || !f.landed) continue;
+    if (!f || !f.active || !f.landed) {
+      foodListSwapRemoveAt(list, li);
+      li--;
+      continue;
+    }
     if (f._foodDraggedThisFrame) {
       f._foodDraggedThisFrame = false;
       continue;
     }
-    let vx = f.vx || 0;
-    let vy = f.vy || 0;
-    if (Math.abs(vx) < 0.25 && Math.abs(vy) < 0.25) {
-      f.vx = 0;
-      f.vy = 0;
+    if (f._mushroomBushBouncedThisFrame) {
+      f._mushroomBushBouncedThisFrame = false;
       continue;
     }
+    let vx = f.vx || 0;
+    let vy = f.vy || 0;
+    if (Math.abs(vx) < FOOD_SLIDE_LIST_SPEED_EPS && Math.abs(vy) < FOOD_SLIDE_LIST_SPEED_EPS) {
+      f.vx = 0;
+      f.vy = 0;
+      f._mushroomBushEdibleCoast = false;
+      f._mushroomBushEdibleCoastMax = 0;
+      foodListSwapRemoveAt(list, li);
+      li--;
+      continue;
+    }
+    const edibleCoast = !!f._mushroomBushEdibleCoast;
+    const slideDrag = edibleCoast ? MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG : FOOD_SLIDE_DRAG;
+    const drag = Math.exp(-slideDrag * dt);
+    const maxSlide =
+      edibleCoast && f._mushroomBushEdibleCoastMax
+        ? f._mushroomBushEdibleCoastMax
+        : FOOD_MAX_SLIDE_SPEED;
     const smag = Math.hypot(vx, vy);
-    if (smag > FOOD_MAX_SLIDE_SPEED) {
-      const s = FOOD_MAX_SLIDE_SPEED / smag;
+    if (smag > maxSlide) {
+      const s = maxSlide / smag;
       vx *= s;
       vy *= s;
     }
@@ -2366,9 +3260,83 @@ function foodUpdateItemSlide(map, dt, timeSec) {
     const oldY = f.y;
     f.x += vx * dt;
     f.y += vy * dt;
+    const slideR = foodGetCollisionCircle(map, f, map.tileSize || TILE_SIZE).r;
+    // On-tree fruit must be able to leave the hill canopy when knocked off.
+    if (!foodFruitDrawsOnTreeLayer(f)) {
+      foodSlideItemOnHills(map, f, oldX, oldY, slideR);
+    }
+    foodDetachFruitFromTree(map, f);
     foodGridUpdateItemPosition(map, i, oldX, oldY);
-    f.vx = vx * drag;
-    f.vy = vy * drag;
+    if (dt > 1e-6) {
+      f.vx = ((f.x - oldX) / dt) * drag;
+      f.vy = ((f.y - oldY) / dt) * drag;
+    } else {
+      f.vx = vx * drag;
+      f.vy = vy * drag;
+    }
+    if (edibleCoast && Math.hypot(f.vx, f.vy) < 8) {
+      f._mushroomBushEdibleCoast = false;
+      f._mushroomBushEdibleCoastMax = 0;
+    }
+    moved = true;
+  }
+  return moved;
+}
+
+/** Same coast slide as mushroom bushes (not gated on _foodListSliding). */
+function foodUpdateDestructibleEdibleCoastSlide(map, dt) {
+  const items = map.foodItems;
+  if (!items || !items.length || dt <= 0) return false;
+  let moved = false;
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active || !f.landed || !foodIsDestructibleFoodKind(f.kind)) continue;
+    if (f._foodDraggedThisFrame) {
+      f._foodDraggedThisFrame = false;
+      continue;
+    }
+    if (f._mushroomBushBouncedThisFrame) {
+      f._mushroomBushBouncedThisFrame = false;
+      continue;
+    }
+    let vx = f.vx || 0;
+    let vy = f.vy || 0;
+    if (Math.abs(vx) < 0.5 && Math.abs(vy) < 0.5) {
+      f.vx = 0;
+      f.vy = 0;
+      f._mushroomBushEdibleCoast = false;
+      f._mushroomBushEdibleCoastMax = 0;
+      continue;
+    }
+    const edibleCoast = !!f._mushroomBushEdibleCoast;
+    const slideDrag = edibleCoast ? MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG : MUSHROOM_BUSH_SLIDE_DRAG;
+    const drag = Math.exp(-slideDrag * dt);
+    const maxSlide =
+      edibleCoast && f._mushroomBushEdibleCoastMax
+        ? f._mushroomBushEdibleCoastMax
+        : MUSHROOM_BUSH_MAX_SLIDE_SPEED;
+    const smag = Math.hypot(vx, vy);
+    if (smag > maxSlide) {
+      const s = maxSlide / smag;
+      vx *= s;
+      vy *= s;
+    }
+    const oldX = f.x;
+    const oldY = f.y;
+    moveDestructibleEdibleFoodBy(f, vx * dt, vy * dt, map, i);
+    const slideR = foodGetCollisionCircle(map, f, map.tileSize || TILE_SIZE).r;
+    foodSlideItemOnHills(map, f, oldX, oldY, slideR);
+    if (dt > 1e-6) {
+      f.vx = ((f.x - oldX) / dt) * drag;
+      f.vy = ((f.y - oldY) / dt) * drag;
+    } else {
+      f.vx = vx * drag;
+      f.vy = vy * drag;
+    }
+    if (edibleCoast && Math.hypot(f.vx, f.vy) < 8) {
+      f._mushroomBushEdibleCoast = false;
+      f._mushroomBushEdibleCoastMax = 0;
+    }
     moved = true;
   }
   return moved;
@@ -2377,11 +3345,12 @@ function foodUpdateItemSlide(map, dt, timeSec) {
 function foodUpdateMushroomBushSlide(map, dt) {
   const list = map.mushroomBushes;
   if (!list || !list.length || dt <= 0) return false;
+  const ts = map.tileSize || TILE_SIZE;
   let moved = false;
   for (let i = 0; i < list.length; i++) {
     const mb = list[i];
-    if (mb._mushroomBushDraggedThisFrame) {
-      mb._mushroomBushDraggedThisFrame = false;
+    if (mb._foodDraggedThisFrame) {
+      mb._foodDraggedThisFrame = false;
       continue;
     }
     if (mb._mushroomBushBouncedThisFrame) {
@@ -2398,10 +3367,8 @@ function foodUpdateMushroomBushSlide(map, dt) {
       continue;
     }
     const edibleCoast = !!mb._mushroomBushEdibleCoast;
-    const bushDrag = edibleCoast
-      ? MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG
-      : MUSHROOM_BUSH_SLIDE_DRAG;
-    const drag = Math.exp(-bushDrag * dt);
+    const slideDrag = edibleCoast ? MUSHROOM_BUSH_EDIBLE_BUSH_COAST_DRAG : MUSHROOM_BUSH_SLIDE_DRAG;
+    const drag = Math.exp(-slideDrag * dt);
     const maxSlide =
       edibleCoast && mb._mushroomBushEdibleCoastMax
         ? mb._mushroomBushEdibleCoastMax
@@ -2412,9 +3379,28 @@ function foodUpdateMushroomBushSlide(map, dt) {
       vx *= s;
       vy *= s;
     }
-    moveMushroomBushBy(mb, vx * dt, vy * dt, map);
-    mb.vx = vx * drag;
-    mb.vy = vy * drag;
+    const oldX = mb.x;
+    const oldY = mb.y;
+    mb.x += vx * dt;
+    mb.y += vy * dt;
+    const slideR = mushroomBushPlayerCollisionCircle(map, mb, ts, true).r;
+    foodSlideItemOnHills(map, mb, oldX, oldY, slideR);
+    const dx = mb.x - oldX;
+    const dy = mb.y - oldY;
+    if (mb.bush) {
+      mb.bush.cx += dx;
+      mb.bush.cy += dy;
+    }
+    if (map && mb._spatialIdx != null) {
+      foodMushroomBushNoteMoved(map, mb._spatialIdx, mb);
+    }
+    if (dt > 1e-6) {
+      mb.vx = ((mb.x - oldX) / dt) * drag;
+      mb.vy = ((mb.y - oldY) / dt) * drag;
+    } else {
+      mb.vx = vx * drag;
+      mb.vy = vy * drag;
+    }
     if (edibleCoast && Math.hypot(mb.vx, mb.vy) < 8) {
       mb._mushroomBushEdibleCoast = false;
       mb._mushroomBushEdibleCoastMax = 0;
@@ -2440,11 +3426,29 @@ function foodItemInViewBounds(f, radiusPx, vb) {
   );
 }
 
+function foodItemNeedsHillCollisionResolve(map, idx, f) {
+  if (f._foodDraggedThisFrame) return true;
+  const vx = f.vx || 0;
+  const vy = f.vy || 0;
+  if (Math.abs(vx) > 0.05 || Math.abs(vy) > 0.05) return true;
+  const sliding = map._foodListSliding;
+  if (sliding && sliding.length) {
+    for (let s = 0; s < sliding.length; s++) {
+      if (sliding[s] === idx) return true;
+    }
+    return false;
+  }
+  return true;
+}
+
 function foodResolveItemsHillCollision(map, items, timeSec, viewBounds, obstaclesIn) {
   const hvb = foodExpandHillViewBounds(viewBounds);
   if (!hvb) return false;
   const obstacles = obstaclesIn || foodGetHillObstaclesForView(map, hvb);
-  if (!obstacles) return false;
+  if (!obstacles || !obstacles.length) return false;
+  const obstacleGrid = map._foodHillObstacleGrid;
+  const nearScratch =
+    map._foodHillObstacleNearScratch || (map._foodHillObstacleNearScratch = []);
   const indices = foodQueryIndices(map, hvb.left, hvb.top, hvb.right, hvb.bottom);
   if (!indices || !indices.length) return false;
   const ts = map.tileSize;
@@ -2453,10 +3457,23 @@ function foodResolveItemsHillCollision(map, items, timeSec, viewBounds, obstacle
     const idx = indices[qi];
     const f = items[idx];
     if (!f || !f.active || !f.landed) continue;
-    if (f.kind === 'banana' || f.kind === 'coconut') continue;
+    if (!foodItemNeedsHillCollisionResolve(map, idx, f)) continue;
+    // On-tree fruit skip hills (so they can be knocked off) but still collide with spawners.
+    const spawnerOnly = foodFruitDrawsOnTreeLayer(f);
     const oldX = f.x;
     const oldY = f.y;
-    if (foodResolveItemHillCollision(f, ts, timeSec, obstacles)) {
+    if (
+      foodResolveItemHillCollision(
+        f,
+        ts,
+        timeSec,
+        obstacles,
+        map,
+        obstacleGrid,
+        nearScratch,
+        spawnerOnly
+      )
+    ) {
       foodGridUpdateItemPosition(map, idx, oldX, oldY);
       moved = true;
     }
@@ -2480,8 +3497,12 @@ function foodPointInMushroomBush(map, x, y, r) {
   const list = map.mushroomBushes;
   if (!list || !list.length) return false;
   const ts = map.tileSize || TILE_SIZE;
-  for (let i = 0; i < list.length; i++) {
-    const body = mushroomBushCollisionCircle(list[i], ts);
+  const maxBushR =
+    (Math.max(MUSHROOM_BUSH_ICON_DIAM_TILES * ts, ts) / 2) * MUSHROOM_BUSH_COLLISION_RADIUS_MULT;
+  const margin = r + maxBushR;
+  const indices = foodQueryMushroomBushIndices(map, x - margin, y - margin, x + margin, y + margin);
+  for (let i = 0; i < indices.length; i++) {
+    const body = mushroomBushCollisionCircle(list[indices[i]], ts);
     if (Math.hypot(x - body.x, y - body.y) < body.r + r) return true;
   }
   return false;
@@ -2782,6 +3803,53 @@ function foodCirclesOverlap(x1, y1, r1, x2, y2, r2) {
   return dx * dx + dy * dy <= reach * reach;
 }
 
+function foodIsNaturalLandedWaterDrop(f) {
+  if (!f || f.kind !== 'water_drop' || !f.landed || !f.active || f.playerSpit) return false;
+  if (
+    f.groupType === 'water_spot' ||
+    f.groupType === 'berry_spawner' ||
+    f.groupType === 'plankton_spawner'
+  ) {
+    return false;
+  }
+  const gid = f.groupId;
+  return gid != null && String(gid).indexOf('scatter_water_') === 0;
+}
+
+function foodItemOverlapsViewBounds(f, radiusPx, vb) {
+  if (!vb || !f) return false;
+  const r = radiusPx != null ? radiusPx : 0;
+  return (
+    f.x + r >= vb.left &&
+    f.x - r <= vb.right &&
+    f.y + r >= vb.top &&
+    f.y - r <= vb.bottom
+  );
+}
+
+function foodApplyWaterDropFeedToHost(map, items, dropIdx, hostIdx, ts, timeSec, nowMs, player) {
+  const drop = items[dropIdx];
+  const host = items[hostIdx];
+  if (!drop || !host || !drop.active || !host.active || !host.landed) return false;
+  const hostSpec = FOOD_KINDS[host.kind];
+  if (!hostSpec || !FOOD_WATER_FEED_KINDS.has(host.kind)) return false;
+  foodEnsureWaterFeedState(host);
+  foodDeactivateEatenItem(map, drop, dropIdx, nowMs);
+  host._waterDropFeeds = (host._waterDropFeeds || 0) + 1;
+  if (Math.random() < foodWaterFeedGrowthChance(host.kind)) {
+    host._waterDropGrowths = (host._waterDropGrowths || 0) + 1;
+    foodGrowFromWaterDrop(map, hostIdx, host, hostSpec);
+  }
+  if (foodWaterFeedReadyToBurst(host)) {
+    if (host.kind === 'watermelon') {
+      foodBurstWatermelonIntoSlices(map, items, hostIdx, nowMs, player, timeSec);
+    } else {
+      foodBurstMushroomIntoBerries(map, items, hostIdx, nowMs, player, timeSec);
+    }
+  }
+  return true;
+}
+
 function foodEaseInOutCubic(t) {
   return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
 }
@@ -2800,19 +3868,17 @@ function foodSpitFlightTiming() {
   return { travelTiles, flightMs, decelMs, totalMs: flightMs + decelMs };
 }
 
-/** Smooth spit: bullet-like accel, then soft-brake after the travel distance. */
-function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs) {
+/** Smooth spit: quick accel, then coast with continuous exponential slowdown. */
+function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
   if (!f || !f.active || f.landed || !f.playerSpit) return;
   const ts = map.tileSize || TILE_SIZE;
   const timing = foodSpitFlightTiming();
   const travelPx =
     f._spitTravelPx != null ? f._spitTravelPx : timing.travelTiles * ts;
   const cruiseSpeed = travelPx / Math.max(0.05, timing.flightMs / 1000);
-  /** Reach cruise almost immediately (bullet), keep the soft landing decel. */
-  const accel = cruiseSpeed / 0.04;
-  const decel = cruiseSpeed / Math.max(0.05, timing.decelMs / 1000);
+  const accel = cruiseSpeed / 0.035;
 
-  if (f._spitSpeed == null) f._spitSpeed = cruiseSpeed * 0.72;
+  if (f._spitSpeed == null) f._spitSpeed = cruiseSpeed * 0.55;
   if (f._spitDist == null) f._spitDist = 0;
   if (f._spitDirX == null || f._spitDirY == null) {
     const dx = (f.targetX != null ? f.targetX : f.x) - (f.fromX != null ? f.fromX : f.x);
@@ -2822,12 +3888,15 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs) {
     f._spitDirY = dy / mag;
   }
 
-  const inDecel = f._spitPhase === 'decel' || f._spitDist >= travelPx;
-  if (inDecel) {
-    f._spitPhase = 'decel';
-    f._spitSpeed = Math.max(0, f._spitSpeed - decel * dt);
-  } else {
+  if (f._spitDist < travelPx * 0.88) {
     f._spitSpeed = Math.min(cruiseSpeed, f._spitSpeed + accel * dt);
+  } else {
+    f._spitPhase = 'decel';
+    const coastLeft = Math.max(travelPx * 0.35, travelPx - f._spitDist + travelPx * 0.08);
+    const targetSpeed = Math.max(12, coastLeft * 2.4);
+    const blend = 1 - Math.exp(-dt / 0.14);
+    f._spitSpeed += (targetSpeed - f._spitSpeed) * blend;
+    f._spitSpeed *= Math.exp(-dt / 0.55);
   }
 
   const step = f._spitSpeed * dt;
@@ -2837,11 +3906,13 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs) {
     f.y += f._spitDirY * step;
   }
 
-  if (!inDecel && f._spitDist >= travelPx) {
-    f._spitPhase = 'decel';
-  }
+  if (foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec)) return;
 
-  if (f._spitPhase === 'decel' && f._spitSpeed <= 6) {
+  const shouldLand =
+    f._spitDist >= travelPx * 1.02 ||
+    (f._spitPhase === 'decel' && f._spitSpeed <= 14 && f._spitDist >= travelPx * 0.9);
+  if (shouldLand) {
+    if (foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec)) return;
     f._spitSpeed = 0;
     f.landed = true;
     f.targetX = f.x;
@@ -2852,20 +3923,256 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs) {
 
 function foodSpitVisualScale(f, nowMs) {
   if (!f.playerSpit || f.landed) return 1;
-  /** Grow from tiny to full size across the whole flight (including soft stop). */
   if (f._spitDist != null && f._spitTravelPx > 0) {
     const travel = f._spitTravelPx;
     const coast = travel * 0.22;
     const u = Math.min(1, f._spitDist / (travel + coast));
-    return 0.08 + 0.92 * foodEaseOutCubic(u);
+    return 0.12 + 0.88 * foodEaseOutCubic(u);
   }
-  if (f.spawnStartMs == null) return 1;
+  if (f.spawnStartMs == null) return 0.12;
   const timing = foodSpitFlightTiming();
   const t = Math.min(1, (nowMs - f.spawnStartMs) / Math.max(1, timing.totalMs));
-  return 0.08 + 0.92 * foodEaseOutCubic(t);
+  return 0.12 + 0.88 * foodEaseOutCubic(t);
 }
 
-function foodBeginWaterGrowAnim(item, spec) {
+function foodMouthPullFlightMs() {
+  return typeof MOUTH_PULL_FLIGHT_MS !== 'undefined' ? MOUTH_PULL_FLIGHT_MS : 320;
+}
+
+function foodTreeFruitMouthPullInsidePlayerContour(f, player, map, timeSec) {
+  if (!f || !f.mouthPull || !player || !map) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  const spec = FOOD_KINDS[f.kind];
+  if (!spec) return false;
+  const contourR = foodPlayerContourRadiusWorld(player, ts);
+  const foodR = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec) * foodMouthPullVisualScale(f, performance.now());
+  const target =
+    typeof playerEatCenterWorldPos === 'function'
+      ? playerEatCenterWorldPos(player)
+      : { x: player.x, y: player.y };
+  const dx = f.x - target.x;
+  const dy = f.y - target.y;
+  const reach = contourR + foodR * 0.55;
+  return dx * dx + dy * dy <= reach * reach;
+}
+
+function foodMouthPullProgress(f, nowMs) {
+  if (!f || !f.mouthPull) return 1;
+  const duration = Math.max(1, foodMouthPullFlightMs());
+  return Math.min(1, (nowMs - (f._mouthPullStartMs || nowMs)) / duration);
+}
+
+function foodMouthPullVisualScale(f, nowMs) {
+  if (!f.mouthPull || f.landed) return 1;
+  const t = foodMouthPullProgress(f, nowMs);
+  const u = foodEaseOutCubic(t);
+  return Math.max(0.1, 1 - u * 0.88);
+}
+
+/** End mouth-pull eat (tree fruit layering must not leave active+mouthPull stuck). */
+function foodFinalizeMouthPull(map, f, idx, player, nowMs) {
+  if (!f || !f.mouthPull || !f.active) return;
+  let pullPlayer = f._mouthPullPlayer || player;
+  if ((!pullPlayer || pullPlayer._died) && typeof game !== 'undefined' && game.player && !game.player._died) {
+    pullPlayer = game.player;
+  }
+  if (f._destructibleEatFinalize) {
+    if (pullPlayer) foodDestroyDestructibleFood(map, idx, pullPlayer, f);
+    else {
+      f.active = false;
+      f.mouthPull = false;
+    }
+    foodUnregisterInFlight(map, idx);
+    return;
+  }
+  if (pullPlayer) foodConsumeItemForPlayer(map, pullPlayer, f, idx, nowMs);
+  if (!f.active) return;
+  if (!f.landed) foodUnregisterInFlight(map, idx);
+  f.active = false;
+  f.mouthPull = false;
+  f.landed = false;
+  delete f._elephantVacuumPull;
+  delete f._mouthPullPlayer;
+  foodGridRemoveItem(map, idx);
+  const spec = FOOD_KINDS[f.kind];
+  if (spec && foodIsSourceAttachedItem(f)) {
+    foodScheduleSourceRegen(map, f, nowMs, spec);
+  }
+}
+
+function foodBeginMouthPull(map, idx, nowMs) {
+  const f = map.foodItems[idx];
+  if (!f || !f.active || f.mouthPull) return false;
+  f.landed = false;
+  f.mouthPull = true;
+  f._mouthPullStartMs = nowMs;
+  f._mouthPullFromX = f.x;
+  f._mouthPullFromY = f.y;
+  foodGridRemoveItem(map, idx);
+  foodUnregisterSliding(map, idx);
+  foodRegisterInFlight(map, idx);
+  return true;
+}
+
+function foodBeginDestructibleEatPull(map, idx, player, nowMs) {
+  if (!foodBeginMouthPull(map, idx, nowMs)) return false;
+  const f = map.foodItems[idx];
+  f._mouthPullPlayer = player;
+  f._destructibleEatFinalize = true;
+  return true;
+}
+
+function foodUpdateMouthPull(map, f, idx, player, nowMs) {
+  if (!f || !f.mouthPull) return;
+  if (foodMouthPullProgress(f, nowMs) >= 1) {
+    foodFinalizeMouthPull(map, f, idx, player, nowMs);
+    return;
+  }
+  let pullPlayer = f._mouthPullPlayer || player;
+  if ((!pullPlayer || pullPlayer._died) && typeof game !== 'undefined' && game.player && !game.player._died) {
+    pullPlayer = game.player;
+  }
+  if (!pullPlayer || pullPlayer._died) return;
+  const t = foodMouthPullProgress(f, nowMs);
+  const e = 1 - Math.pow(1 - t, 3);
+  const target =
+    typeof playerEatCenterWorldPos === 'function'
+      ? playerEatCenterWorldPos(pullPlayer)
+      : { x: pullPlayer.x, y: pullPlayer.y };
+  f.x = f._mouthPullFromX + (target.x - f._mouthPullFromX) * e;
+  f.y = f._mouthPullFromY + (target.y - f._mouthPullFromY) * e;
+}
+
+function foodConsumeItemForPlayer(map, player, f, itemIdx, nowMs) {
+  if (!f || !f.active || !player) return 0;
+  const spec = FOOD_KINDS[f.kind];
+  if (!spec) return 0;
+  const playerTier = foodPlayerFeatureTier(player);
+  if (!foodCanConsumeByTier(f.kind, playerTier)) return 0;
+
+  if (typeof grantFoodXp === 'function') grantFoodXp(player, f.kind);
+  else {
+    const def = FOOD_TYPES[spec.xpKey];
+    const xpGain = def ? def.xp : 3;
+    if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xpGain);
+    else if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xpGain);
+    else {
+      player.xp += xpGain;
+      if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
+      if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
+    }
+  }
+
+  let waterDropGain = foodWaterGainForKind(f.kind);
+  if (f.kind === 'water_drop' && waterDropGain <= 0) {
+    waterDropGain = typeof WATER_DROP_DELTA !== 'undefined' ? WATER_DROP_DELTA : 10;
+  }
+
+  if (f.riverStream) {
+    const band = foodRiverStreamBandById(map, f.riverStream);
+    if (band) foodRespawnRiverStreamItemAtHead(map, f, band, itemIdx);
+    return waterDropGain;
+  }
+
+  foodDecrementDynamicGroupActive(map, map.foodItems, f);
+  if (!f.landed) foodUnregisterInFlight(map, itemIdx);
+  f.active = false;
+  f.mouthPull = false;
+  delete f._elephantVacuumPull;
+  delete f._mouthPullPlayer;
+  foodGridRemoveItem(map, itemIdx);
+
+  if (foodIsSourceAttachedItem(f)) {
+    foodScheduleSourceRegen(map, f, nowMs, spec);
+  } else if (foodIsMudCarrotItem(f)) {
+    map._foodMudCarrotPending.push(f);
+    foodScheduleMudCarrotRespawnDelay(map, nowMs);
+  } else if (foodIsMudMushroomItem(f)) {
+    f._mudIndex = foodParseMudMushGroupId(f.groupId);
+    f._mudMushKind = f.kind;
+    map._foodMudCarrotPending.push(f);
+    foodScheduleMudCarrotRespawnDelay(map, nowMs);
+  } else if (foodIsIslandItem(f)) {
+    const ref = foodParseIslandGroupId(f.groupId);
+    if (ref) {
+      f._islandLakeIndex = ref.lakeIndex;
+      f._islandIslandIndex = ref.islandIndex;
+    }
+    map._foodIslandPending.push(f);
+    foodScheduleIslandRespawnDelay(map, nowMs);
+  } else {
+    map._foodPovPendingSlots.push(f);
+    foodSchedulePovRespawnDelay(map, nowMs);
+  }
+
+  if (waterDropGain > 0 && typeof playerApplyWaterDropGain === 'function') {
+    playerApplyWaterDropGain(player, waterDropGain);
+  }
+  return waterDropGain;
+}
+
+function foodElephantCircleOverlapsPoint(circle, x, y, extraR) {
+  const dx = x - circle.cx;
+  const dy = y - circle.cy;
+  const reach = circle.r + (extraR || 0);
+  return dx * dx + dy * dy <= reach * reach;
+}
+
+function foodProcessElephantAbilityVacuum(map, player, nowMs) {
+  if (typeof getElephantAbilityFeastCircleWorld !== 'function') return;
+  const circle = getElephantAbilityFeastCircleWorld(player, nowMs, map.tileSize);
+  if (!circle) {
+    foodFinishElephantVacuumMouthPulls(map, player, nowMs);
+    return;
+  }
+  const ts = map.tileSize || TILE_SIZE;
+  const playerTier = foodPlayerFeatureTier(player);
+  const margin = circle.r + TILE_SIZE * 4;
+  const mbList = map.mushroomBushes;
+  if (mbList && mbList.length && playerTier >= 7 && foodCanConsumeByTier('mushroom_bush', playerTier)) {
+    const mbNear = foodQueryMushroomBushIndices(
+      map,
+      circle.cx - margin,
+      circle.cy - margin,
+      circle.cx + margin,
+      circle.cy + margin
+    );
+    const bushR = mushroomBushCollisionRadiusWorld(ts);
+    for (let mi = 0; mi < mbNear.length; mi++) {
+      const mb = mbList[mbNear[mi]];
+      if (!mb) continue;
+      if (!foodElephantCircleOverlapsPoint(circle, mb.x, mb.y, bushR)) continue;
+      mushroomBushTryHit(mb, player, nowMs, map, mbNear[mi]);
+    }
+  }
+  const indices = foodQueryIndices(
+    map,
+    circle.cx - margin,
+    circle.cy - margin,
+    circle.cx + margin,
+    circle.cy + margin
+  );
+  if (!indices) return;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i];
+    const f = map.foodItems[idx];
+    if (!f || !f.active || !f.landed || f.mouthPull || f.playerSpit || f.riverStream) continue;
+    if (!foodCanConsumeByTier(f.kind, playerTier)) continue;
+    const foodR = foodKindRadiusPx(map, f.kind);
+    if (!foodElephantCircleOverlapsPoint(circle, f.x, f.y, foodR)) continue;
+    if (foodIsDestructibleFoodWithHealth(f)) {
+      foodDestructibleFoodTryHit(map, idx, f, player, nowMs);
+      continue;
+    }
+    if (foodBeginMouthPull(map, idx, nowMs)) {
+      const pulled = map.foodItems[idx];
+      pulled._mouthPullPlayer = player;
+      pulled._elephantVacuumPull = true;
+    }
+  }
+}
+
+function foodBeginWaterGrowAnim(map, idx, item, spec) {
   const mult = 1 + FOOD_WATER_DROP_GROWTH_FRAC;
   if (spec.unit === 'px' && item.pulseMinRadPx != null) {
     const fromMin = item.pulseMinRadPx;
@@ -2875,6 +4182,7 @@ function foodBeginWaterGrowAnim(item, spec) {
     item._growToMinRad = fromMin * mult;
     item._growToMaxRad = fromMax * mult;
     item._growStartMs = performance.now();
+    if (map != null && idx != null && idx >= 0) foodRegisterGrowing(map, idx);
     return;
   }
   if (foodHasTileAspect(spec)) {
@@ -2891,14 +4199,21 @@ function foodBeginWaterGrowAnim(item, spec) {
     item._growToMaxWidthTiles = fromMaxW * mult;
     item._growToMaxHeightTiles = fromMaxH * mult;
     item._growStartMs = performance.now();
+    if (map != null && idx != null && idx >= 0) foodRegisterGrowing(map, idx);
   }
 }
 
-function foodUpdateWaterGrowAnims(items, nowMs) {
-  if (!items || !items.length) return;
-  for (let i = 0; i < items.length; i++) {
+function foodUpdateWaterGrowAnims(map, items, nowMs) {
+  const list = map && map._foodListGrowing;
+  if (!items || !items.length || !list || !list.length) return;
+  for (let li = 0; li < list.length; li++) {
+    const i = list[li];
     const item = items[i];
-    if (!item || !item.active || item._growStartMs == null) continue;
+    if (!item || !item.active || item._growStartMs == null) {
+      foodListSwapRemoveAt(list, li);
+      li--;
+      continue;
+    }
     const t = Math.min(1, (nowMs - item._growStartMs) / FOOD_WATER_GROW_ANIM_MS);
     const e = foodEaseInOutCubic(t);
     if (item._growToMinRad != null) {
@@ -2937,16 +4252,20 @@ function foodUpdateWaterGrowAnims(items, nowMs) {
       delete item._growToHeightTiles;
       delete item._growToMaxWidthTiles;
       delete item._growToMaxHeightTiles;
+      foodListSwapRemoveAt(list, li);
+      li--;
     }
   }
 }
 
-function foodGrowFromWaterDrop(item, spec) {
-  foodBeginWaterGrowAnim(item, spec);
+function foodGrowFromWaterDrop(map, idx, item, spec) {
+  foodBeginWaterGrowAnim(map, idx, item, spec);
 }
 
 function foodDeactivateEatenItem(map, f, idx, nowMs) {
   if (!f || !f.active) return;
+  foodDecrementDynamicGroupActive(map, map.foodItems, f);
+  if (!f.landed) foodUnregisterInFlight(map, idx);
   f.active = false;
   foodGridRemoveItem(map, idx);
   const spec = FOOD_KINDS[f.kind];
@@ -2975,7 +4294,11 @@ function foodDeactivateEatenItem(map, f, idx, nowMs) {
   }
 }
 
-function foodHostScatterSpan(hostR, itemR) {
+function foodHostScatterSpan(hostR, itemR, opts) {
+  if (opts && opts.insideContourRadius != null) {
+    const inner = opts.insideContourRadius - itemR * 0.2;
+    return Math.max(itemR * 0.35, Math.min(inner, hostR * 0.92));
+  }
   return Math.max(itemR * 0.7, hostR * 1.18);
 }
 
@@ -3003,16 +4326,22 @@ function foodBurstPlaceOk(map, x, y, itemR, opts) {
 }
 
 function foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, att, nowMs, opts) {
+  const itemStagger =
+    opts && opts.itemStaggerMs != null && opts.itemSpawnIndex != null
+      ? opts.itemSpawnIndex * opts.itemStaggerMs
+      : 0;
+  const spawnMs = nowMs + itemStagger;
   const extra = {
     groupId: groupPrefix + '_' + i + '_' + att,
     landed: true,
     burstSpawn: true,
-    spawnStartMs: nowMs,
+    spawnStartMs: spawnMs,
     fromX: x,
     fromY: y,
     targetX: x,
     targetY: y
   };
+  if (opts && opts.burstGrowMs != null) extra._burstGrowMs = opts.burstGrowMs;
   if (opts && opts.lavaLakeIndex != null) {
     extra.groupType = 'lava_lake';
     extra.groupIndex = opts.lavaLakeIndex;
@@ -3026,7 +4355,7 @@ function foodSpawnBurstRing(map, cx, cy, kind, count, groupPrefix, nowMs, opts) 
   const ts = map.tileSize;
   const hostR = opts && opts.hostRadius != null ? opts.hostRadius : ts * 0.5;
   const itemR = foodKindRadiusPx(map, kind);
-  const span = foodHostScatterSpan(hostR, itemR);
+  const span = foodHostScatterSpan(hostR, itemR, opts);
   const spreadMult = opts && opts.spreadMult != null ? opts.spreadMult : 1;
   /** Soft pack spacing; shrinks if the host circle is too small for the full count. */
   let minSep = Math.min(
@@ -3058,7 +4387,8 @@ function foodSpawnBurstRing(map, cx, cy, kind, count, groupPrefix, nowMs, opts) 
         }
         if (requireClear && !foodBurstPlaceOk(map, x, y, itemR, opts)) continue;
         placed.push({ x, y });
-        foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, att, nowMs, opts);
+        const spawnOpts = opts ? Object.assign({}, opts, { itemSpawnIndex: spawned }) : { itemSpawnIndex: spawned };
+        foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, att, nowMs, spawnOpts);
         spawned++;
         placedOne = true;
         break;
@@ -3080,11 +4410,119 @@ function foodSpawnBurstRing(map, cx, cy, kind, count, groupPrefix, nowMs, opts) 
       const x = cx + Math.cos(ang) * dist;
       const y = cy + Math.sin(ang) * dist;
       placed.push({ x, y });
-      foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, 0, nowMs, opts);
+      const spawnOpts = opts ? Object.assign({}, opts, { itemSpawnIndex: spawned }) : { itemSpawnIndex: spawned };
+      foodSpawnBurstItemAt(map, kind, x, y, groupPrefix, i, 0, nowMs, spawnOpts);
       spawned++;
     }
   }
   return spawned;
+}
+
+const WHALE_DIVE_BURST_RED_MIN = 1;
+const WHALE_DIVE_BURST_RED_MAX = 6;
+const WHALE_DIVE_BURST_BROWN_MIN = 1;
+const WHALE_DIVE_BURST_BROWN_MAX = 6;
+const WHALE_DIVE_BURST_DROP_MIN = 1;
+const WHALE_DIVE_BURST_DROP_MAX = 7;
+/** Delay between red → brown → water-drop phases when a whale dives. */
+const WHALE_DIVE_BURST_PHASE_DELAY_MS = 260;
+/** Stagger each piece within a phase (ms). */
+const WHALE_DIVE_BURST_ITEM_STAGGER_MS = 95;
+const WHALE_DIVE_BURST_GROW_MS = 420;
+
+function foodRandomWhaleDiveBurstCount(min, max) {
+  return min + Math.floor(Math.random() * (max - min + 1));
+}
+
+function foodEnqueueWhaleDiveBurstFood(map, player, nowMs) {
+  if (!map || !player) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const center =
+    typeof player.getCenter === 'function'
+      ? player.getCenter()
+      : { x: player.x, y: player.y };
+  const contourR = foodPlayerContourRadiusWorld(player, ts);
+  const burstOpts = {
+    hostRadius: contourR,
+    insideContourRadius: contourR,
+    spreadMult: 1,
+    itemStaggerMs: WHALE_DIVE_BURST_ITEM_STAGGER_MS,
+    burstGrowMs: WHALE_DIVE_BURST_GROW_MS
+  };
+  const tag = 'whale_dive_' + Math.floor(nowMs);
+  if (!map._whaleDiveBurstQueue) map._whaleDiveBurstQueue = [];
+  const q = map._whaleDiveBurstQueue;
+  q.push({
+    runAtMs: nowMs,
+    cx: center.x,
+    cy: center.y,
+    kind: 'mushroom_red',
+    count: foodRandomWhaleDiveBurstCount(WHALE_DIVE_BURST_RED_MIN, WHALE_DIVE_BURST_RED_MAX),
+    groupPrefix: tag + '_red',
+    burstOpts
+  });
+  q.push({
+    runAtMs: nowMs + WHALE_DIVE_BURST_PHASE_DELAY_MS,
+    cx: center.x,
+    cy: center.y,
+    kind: 'mushroom_brown',
+    count: foodRandomWhaleDiveBurstCount(WHALE_DIVE_BURST_BROWN_MIN, WHALE_DIVE_BURST_BROWN_MAX),
+    groupPrefix: tag + '_brown',
+    burstOpts
+  });
+  q.push({
+    runAtMs: nowMs + WHALE_DIVE_BURST_PHASE_DELAY_MS * 2,
+    cx: center.x,
+    cy: center.y,
+    kind: 'water_drop',
+    count: foodRandomWhaleDiveBurstCount(WHALE_DIVE_BURST_DROP_MIN, WHALE_DIVE_BURST_DROP_MAX),
+    groupPrefix: tag + '_drop',
+    burstOpts
+  });
+}
+
+function foodProcessWhaleDiveBurstQueue(map, nowMs) {
+  const q = map && map._whaleDiveBurstQueue;
+  if (!q || !q.length) return;
+  let write = 0;
+  for (let i = 0; i < q.length; i++) {
+    const job = q[i];
+    if (nowMs < job.runAtMs) {
+      q[write++] = job;
+      continue;
+    }
+    foodSpawnBurstRing(
+      map,
+      job.cx,
+      job.cy,
+      job.kind,
+      job.count,
+      job.groupPrefix,
+      nowMs,
+      job.burstOpts
+    );
+  }
+  q.length = write;
+}
+
+function foodSpawnWhaleDiveBurstFood(map, player, nowMs) {
+  foodEnqueueWhaleDiveBurstFood(map, player, nowMs);
+}
+
+function foodForceClearElephantVacuumFood(map, player, f, idx, nowMs) {
+  foodFinalizeMouthPull(map, f, idx, player, nowMs);
+}
+
+/** Instantly remove trunk-vacuum mouth pulls when the feast circle / swing ends. */
+function foodFinishElephantVacuumMouthPulls(map, player, nowMs) {
+  if (!map || !player || player.animal !== 'elephant' || !map.foodItems) return;
+  const items = map.foodItems;
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active || !f.mouthPull) continue;
+    if (!f._elephantVacuumPull) continue;
+    foodForceClearElephantVacuumFood(map, player, f, i, nowMs);
+  }
 }
 
 function foodBurstMushroomIntoBerries(map, items, idx, nowMs, player, timeSec) {
@@ -3159,19 +4597,22 @@ function foodBurstWatermelonIntoSlices(map, items, idx, nowMs, player, timeSec) 
   foodDeactivateEatenItem(map, melon, idx, nowMs);
 }
 
-function foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player) {
-  if (!items || !items.length) return;
+function foodProcessInFlightWaterDropFeeding(map, items, timeSec, nowMs, player, povBounds) {
+  const inFlight = map._foodListInFlight;
+  if (!inFlight || !inFlight.length) return;
   const ts = map.tileSize;
   const dropSpec = FOOD_KINDS.water_drop;
   if (!dropSpec) return;
+  const pov =
+    povBounds != null ? foodExpandViewBounds(povBounds, ts, FOOD_POV_SPAWN_MARGIN_TILES) : null;
   foodGridEnsure(map);
-  for (let di = 0; di < items.length; di++) {
+  for (let fi = 0; fi < inFlight.length; fi++) {
+    const di = inFlight[fi];
     const drop = items[di];
-    if (!drop || !drop.active || drop.kind !== 'water_drop') continue;
-    /** Full collision size even mid-flight / right out of the mouth. */
+    if (!drop || !drop.active || drop.kind !== 'water_drop' || drop.landed) continue;
     const dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+    if (pov && !foodItemOverlapsViewBounds(drop, dropR, pov)) continue;
     const margin = dropR + ts * 2.5;
-    const hostIdxSet = new Set();
     const gridIndices = foodQueryIndices(
       map,
       drop.x - margin,
@@ -3179,49 +4620,70 @@ function foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player) {
       drop.x + margin,
       drop.y + margin
     );
-    if (gridIndices) {
-      for (let gi = 0; gi < gridIndices.length; gi++) hostIdxSet.add(gridIndices[gi]);
-    }
-    /** Spit drops are off-grid while flying — always scan nearby feed hosts. */
-    if (drop.playerSpit) {
-      for (let hi = 0; hi < items.length; hi++) {
-        if (hi === di) continue;
-        const host = items[hi];
-        if (!host || !host.active || !host.landed || !FOOD_WATER_FEED_KINDS.has(host.kind)) continue;
-        const dx = host.x - drop.x;
-        const dy = host.y - drop.y;
-        if (dx * dx + dy * dy <= margin * margin) hostIdxSet.add(hi);
-      }
-    }
-    if (!hostIdxSet.size) continue;
-    let fed = false;
-    for (const hi of hostIdxSet) {
+    if (!gridIndices || !gridIndices.length) continue;
+    for (let gi = 0; gi < gridIndices.length; gi++) {
+      const hi = gridIndices[gi];
       if (hi === di) continue;
       const host = items[hi];
       if (!host || !host.active || !host.landed || !FOOD_WATER_FEED_KINDS.has(host.kind)) continue;
       const hostSpec = FOOD_KINDS[host.kind];
       if (!hostSpec) continue;
-      foodEnsureWaterFeedState(host);
+      const hostR = getFoodWorldMaxRadiusPx(ts, timeSec, host, hostSpec);
+      if (pov && !foodItemOverlapsViewBounds(host, hostR, pov)) continue;
+      if (!foodCirclesOverlap(drop.x, drop.y, dropR, host.x, host.y, hostR)) continue;
+      if (foodApplyWaterDropFeedToHost(map, items, di, hi, ts, timeSec, nowMs, player)) break;
+    }
+  }
+}
+
+function foodProcessNaturalLandedWaterDropFeedingInPov(map, items, timeSec, nowMs, player, povBounds) {
+  if (!items || !items.length || povBounds == null) return;
+  if (map._foodNaturalWaterFeedNextMs != null && nowMs < map._foodNaturalWaterFeedNextMs) return;
+  map._foodNaturalWaterFeedNextMs = nowMs + FOOD_NATURAL_WATER_FEED_POLL_MS;
+  const ts = map.tileSize;
+  const dropSpec = FOOD_KINDS.water_drop;
+  if (!dropSpec) return;
+  const pov = foodExpandViewBounds(povBounds, ts, FOOD_POV_SPAWN_MARGIN_TILES);
+  foodGridEnsure(map);
+  const indices = foodQueryIndices(map, pov.left, pov.top, pov.right, pov.bottom);
+  if (!indices || !indices.length) return;
+  const drops = [];
+  const hosts = [];
+  for (let gi = 0; gi < indices.length; gi++) {
+    const idx = indices[gi];
+    const f = items[idx];
+    if (!f || !f.active || !f.landed) continue;
+    if (f.kind === 'water_drop' && foodIsNaturalLandedWaterDrop(f)) {
+      drops.push(idx);
+    } else if (FOOD_WATER_FEED_KINDS.has(f.kind)) {
+      hosts.push(idx);
+    }
+  }
+  if (!drops.length || !hosts.length) return;
+  for (let di = 0; di < drops.length; di++) {
+    const dropIdx = drops[di];
+    const drop = items[dropIdx];
+    if (!drop || !drop.active || !foodIsNaturalLandedWaterDrop(drop)) continue;
+    const dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+    for (let hi = 0; hi < hosts.length; hi++) {
+      const hostIdx = hosts[hi];
+      const host = items[hostIdx];
+      if (!host || !host.active || !host.landed || !FOOD_WATER_FEED_KINDS.has(host.kind)) continue;
+      const hostSpec = FOOD_KINDS[host.kind];
+      if (!hostSpec) continue;
       const hostR = getFoodWorldMaxRadiusPx(ts, timeSec, host, hostSpec);
       if (!foodCirclesOverlap(drop.x, drop.y, dropR, host.x, host.y, hostR)) continue;
-      foodDeactivateEatenItem(map, drop, di, nowMs);
-      host._waterDropFeeds = (host._waterDropFeeds || 0) + 1;
-      if (Math.random() < foodWaterFeedGrowthChance(host.kind)) {
-        host._waterDropGrowths = (host._waterDropGrowths || 0) + 1;
-        foodGrowFromWaterDrop(host, hostSpec);
+      if (foodApplyWaterDropFeedToHost(map, items, dropIdx, hostIdx, ts, timeSec, nowMs, player)) {
+        break;
       }
-      if (foodWaterFeedReadyToBurst(host)) {
-        if (host.kind === 'watermelon') {
-          foodBurstWatermelonIntoSlices(map, items, hi, nowMs, player, timeSec);
-        } else {
-          foodBurstMushroomIntoBerries(map, items, hi, nowMs, player, timeSec);
-        }
-      }
-      fed = true;
-      break;
     }
-    if (fed) continue;
   }
+}
+
+function foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player, povBounds) {
+  if (!items || !items.length) return;
+  foodProcessInFlightWaterDropFeeding(map, items, timeSec, nowMs, player, povBounds);
+  foodProcessNaturalLandedWaterDropFeedingInPov(map, items, timeSec, nowMs, player, povBounds);
 }
 
 function foodItemRespawnDelayMs(f, spec) {
@@ -3457,10 +4919,61 @@ function foodIsBushFoodItem(f) {
 
 function foodIsFruitTreeItem(f) {
   return (
+    f &&
     (f.kind === 'banana' || f.kind === 'coconut') &&
     f.groupId &&
     String(f.groupId).indexOf('ftree_') === 0
   );
+}
+
+/** Still on the fruit-tree hill disk (not the transparent bush): tree draw layer + no hill eject. */
+function foodFruitDrawsOnTreeLayer(f) {
+  return !!(f && !f.offTree && foodIsFruitTreeItem(f));
+}
+
+function foodFruitTreeHill(map, f) {
+  if (!map || !foodIsFruitTreeItem(f) || !map.hills) return null;
+  const m = /^ftree_(\d+)$/.exec(String(f.groupId || ''));
+  if (!m) return null;
+  return map.hills[+m[1]] || null;
+}
+
+/**
+ * Still on the tree while any of the fruit collider overlaps the hill disk.
+ * Bush overlay does not count; fully clear of the hill → off-tree.
+ */
+function foodFruitColliderOverlapsFruitTreeHill(map, f) {
+  const hill = foodFruitTreeHill(map, f);
+  if (!hill) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  const foodR = foodGetCollisionCircle(map, f, ts).r;
+  return Math.hypot(f.x - hill.x, f.y - hill.y) < hill.radius + foodR;
+}
+
+/** Fully clear of the hill collider: keep the tree slot for respawn, but behave as loose food. */
+function foodDetachFruitFromTree(map, f) {
+  if (!f || f.offTree || !f.active || !f.landed || f.mouthPull) return false;
+  if (!foodFruitDrawsOnTreeLayer(f)) return false;
+  if (foodFruitColliderOverlapsFruitTreeHill(map, f)) return false;
+  f.offTree = true;
+  return true;
+}
+
+function foodDetachFruitOffTreeInView(map, items, viewBounds) {
+  if (!map || !items || !items.length) return;
+  if (viewBounds) {
+    const indices = foodQueryIndices(
+      map,
+      viewBounds.left,
+      viewBounds.top,
+      viewBounds.right,
+      viewBounds.bottom
+    );
+    if (!indices) return;
+    for (let i = 0; i < indices.length; i++) foodDetachFruitFromTree(map, items[indices[i]]);
+    return;
+  }
+  for (let i = 0; i < items.length; i++) foodDetachFruitFromTree(map, items[i]);
 }
 
 function foodIsLavaLakeItem(f) {
@@ -3485,7 +4998,10 @@ function foodSourceRegenPendingCount(map, key) {
 }
 
 function foodDynamicGroupCapacityUsed(map, items, groupType, groupIndex) {
-  return countFoodForDynamicGroup(items, groupType, groupIndex) + foodSourceRegenPendingCount(map, groupType + ':' + groupIndex);
+  return (
+    countFoodForDynamicGroup(items, groupType, groupIndex, map) +
+    foodSourceRegenPendingCount(map, foodDynamicGroupCacheKey(groupType, groupIndex))
+  );
 }
 
 function foodSourceCenter(map, f) {
@@ -3691,6 +5207,44 @@ function foodExpandViewBounds(vb, ts, marginTiles) {
   };
 }
 
+/** Upper / lower river strip Y ranges (world px) — cheap reject before isInRiver / getBiome. */
+function foodRiverBandYRanges(map) {
+  const ts = map.tileSize;
+  const h = MAP_CONFIG.riverImgH;
+  const upperTy = map.tilesH - 1 - MAP_CONFIG.upperRiverOffset - FOOD_RIVER_TY_SHIFT;
+  const lowerTy = map.tilesH - 1 - MAP_CONFIG.lowerRiverOffset + FOOD_RIVER_TY_SHIFT;
+  const upperY = upperTy * ts;
+  const lowerY = lowerTy * ts;
+  const pad = ts * 0.5;
+  return [
+    { top: upperY - pad, bottom: upperY + h + pad },
+    { top: lowerY - pad, bottom: lowerY + h + pad }
+  ];
+}
+
+function foodRiverBandsOverlapView(map, vb) {
+  if (!vb) return true;
+  const bands = foodRiverBandYRanges(map);
+  for (let i = 0; i < bands.length; i++) {
+    const b = bands[i];
+    if (b.bottom >= vb.top && b.top <= vb.bottom) return true;
+  }
+  return false;
+}
+
+function foodPointInRiverBandY(map, y) {
+  const bands = foodRiverBandYRanges(map);
+  for (let i = 0; i < bands.length; i++) {
+    if (y >= bands[i].top && y <= bands[i].bottom) return true;
+  }
+  return false;
+}
+
+function foodRiverDriftSimBounds(vb, ts) {
+  if (!vb) return null;
+  return foodExpandViewBounds(vb, ts, 10);
+}
+
 function moveMushroomBushBy(mb, dx, dy, map) {
   mb.x += dx;
   mb.y += dy;
@@ -3786,29 +5340,69 @@ function foodSpawnRiverStreamItem(map, items, band) {
   });
   items.push(item);
   const idx = items.length - 1;
-  if (map._foodSpatial) foodGridAddItem(map, idx);
+  foodRegisterRiverStream(map, idx);
+  if (item.landed) foodGridAddItem(map, idx);
   return item;
 }
 
 function foodRiverStreamNeedsReset(map, f, band) {
-  if (!foodRiverPointIsWater(map, f.x, f.y)) return true;
   if (band.id === 'upper' && f.x >= band.endX) return true;
   if (band.id === 'lower' && f.x <= band.endX) return true;
   return false;
 }
 
-function foodProcessRiverStreamLoop(map, items) {
+function foodBeachRiverStreamItem(map, items, f, band, itemIdx) {
+  if (itemIdx != null && itemIdx >= 0) foodUnregisterRiverStream(map, itemIdx);
+  f.riverStream = null;
+  f.riverDrift = false;
+  if (f.groupId && String(f.groupId).indexOf('river_stream_') === 0) f.groupId = null;
+  f.vx = 0;
+  f.vy = 0;
+  if (band) foodSpawnRiverStreamItem(map, items, band);
+}
+
+function foodBeginRiverMouthBeach(map, items, f, band, itemIdx, nowMs) {
+  if (itemIdx != null && itemIdx >= 0) foodUnregisterRiverStream(map, itemIdx);
+  f.riverStream = null;
+  f.riverDrift = false;
+  f.vx = 0;
+  f.vy = 0;
+  f._riverMouthPendingDespawn = true;
+  f._riverMouthDespawnAtMs = nowMs + RIVER_MOUTH_BEACH_DESPAWN_MS;
+  if (band) foodSpawnRiverStreamItem(map, items, band);
+}
+
+function foodProcessRiverMouthDespawns(map, items, nowMs) {
+  if (!items || !items.length) return;
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f || !f.active || !f._riverMouthPendingDespawn) continue;
+    if (nowMs < f._riverMouthDespawnAtMs) continue;
+    f.active = false;
+    foodGridRemoveItem(map, i);
+  }
+}
+
+function foodProcessRiverStreamLoop(map, items, nowMs) {
+  const streamList = map._foodListRiverStream;
+  if (!streamList || !streamList.length) return;
+  const t = nowMs != null ? nowMs : performance.now();
   const bands = foodGetRiverStreamBands(map);
   if (!bands.length) return;
   const bandById = Object.create(null);
   for (let bi = 0; bi < bands.length; bi++) bandById[bands[bi].id] = bands[bi];
-  for (let i = 0; i < items.length; i++) {
+  for (let si = 0; si < streamList.length; si++) {
+    const i = streamList[si];
     const f = items[i];
     if (!f || !f.active || !f.riverStream) continue;
     const band = bandById[f.riverStream];
     if (!band) continue;
+    if (!foodRiverPointIsWater(map, f.x, f.y)) {
+      foodBeachRiverStreamItem(map, items, f, band, i);
+      continue;
+    }
     if (foodRiverStreamNeedsReset(map, f, band)) {
-      foodRespawnRiverStreamItemAtHead(map, f, band, i);
+      foodBeginRiverMouthBeach(map, items, f, band, i, t);
     }
   }
 }
@@ -3821,6 +5415,7 @@ function foodInitRiverStreams(map, items) {
     for (let n = 0; n < target; n++) {
       const pt = foodPickRiverStreamSpawnPoint(map, band);
       const kind = foodPickWeightedKind(RIVER_STREAM_KIND_WEIGHTS);
+      const idx = items.length;
       items.push(
         foodMakeItem(kind, pt.x, pt.y, {
           riverDrift: true,
@@ -3828,6 +5423,7 @@ function foodInitRiverStreams(map, items) {
           groupId: 'river_stream_' + band.id
         })
       );
+      foodRegisterRiverStream(map, idx);
     }
   }
 }
@@ -3905,40 +5501,198 @@ function foodProcessOceanRiverMushroomDespawn(map, items, nowMs) {
   return true;
 }
 
-function foodApplyRiverDrift(map, items, mushroomBushes, dt) {
-  if (dt <= 0 || typeof map.getRiverCurrent !== 'function') return;
-  for (let i = 0; i < items.length; i++) {
-    const f = items[i];
-    if (!f.active || !f.landed) continue;
-    if (!f.riverDrift && !map.isInRiver(f.x, f.y)) continue;
-    const cur = map.getRiverCurrent(f.x, f.y, false);
-    if (cur.vx === 0 && cur.vy === 0) continue;
-    const oldX = f.x;
-    const oldY = f.y;
-    f.x += cur.vx * dt;
-    f.y += cur.vy * dt;
-    if (f.homeX != null) {
-      f.homeX += cur.vx * dt;
-      f.homeY += cur.vy * dt;
-    }
-    if (f.targetX != null) {
-      f.targetX += cur.vx * dt;
-      f.targetY += cur.vy * dt;
-    }
-    if (f.fromX != null) {
-      f.fromX += cur.vx * dt;
-      f.fromY += cur.vy * dt;
-    }
-    foodGridUpdateItemPosition(map, i, oldX, oldY);
+function foodFrameMotionWithoutRiver(map, player, frameDx, frameDy, dt) {
+  const dx0 = frameDx || 0;
+  const dy0 = frameDy || 0;
+  if (!map || !player || typeof map.getRiverCurrent !== 'function') {
+    return { dx: dx0, dy: dy0, mag: Math.hypot(dx0, dy0) };
   }
+  const cur = map.getRiverCurrent(player.x, player.y, false);
+  const step = dt > 0 ? dt : 0;
+  const dx = dx0 - (cur.vx || 0) * step;
+  const dy = dy0 - (cur.vy || 0) * step;
+  return { dx, dy, mag: Math.hypot(dx, dy) };
+}
+
+function foodApplyRiverDriftOnce(map, dt) {
+  foodApplyRiverDrift(map, map.foodItems, map.mushroomBushes, dt, null);
+}
+
+function foodApplyCauseWaveDrift(map, waves, dt, viewBounds, hitTestFn, velocityFn) {
+  if (!map || !waves || !waves.length || dt <= 0 || !hitTestFn || !velocityFn) return;
+  const items = map.foodItems;
+  if (!items || !items.length) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const simVb = viewBounds ? foodRiverDriftSimBounds(viewBounds, ts) : null;
+
+  for (let wi = 0; wi < waves.length; wi++) {
+    const wave = waves[wi];
+    if (!wave || wave.alpha <= 0.001) continue;
+    const vel = velocityFn(wave);
+    if (!vel || (!(Math.abs(vel.vx) > 0) && !(Math.abs(vel.vy) > 0))) continue;
+
+    const driftOne = function (idx) {
+      const f = items[idx];
+      if (!f || !f.active || !f.landed) return;
+      if (foodFruitDrawsOnTreeLayer(f)) return;
+      if (simVb && !foodItemInViewBounds(f, 0, simVb)) return;
+      const driftR = foodGetCollisionCircle(map, f, ts).r;
+      if (!hitTestFn(wave, f.x, f.y, driftR)) return;
+      const oldX = f.x;
+      const oldY = f.y;
+      f.x += vel.vx * dt;
+      f.y += vel.vy * dt;
+      foodSlideItemOnHills(map, f, oldX, oldY, driftR);
+      if (!foodIsFruitTreeItem(f)) {
+        if (f.homeX != null) {
+          f.homeX += vel.vx * dt;
+          f.homeY += vel.vy * dt;
+        }
+        if (f.targetX != null) {
+          f.targetX += vel.vx * dt;
+          f.targetY += vel.vy * dt;
+        }
+        if (f.fromX != null) {
+          f.fromX += vel.vx * dt;
+          f.fromY += vel.vy * dt;
+        }
+      }
+      foodGridUpdateItemPosition(map, idx, oldX, oldY);
+    };
+
+    if (simVb) {
+      const near = foodQueryIndices(map, simVb.left, simVb.top, simVb.right, simVb.bottom);
+      if (near) {
+        for (let qi = 0; qi < near.length; qi++) driftOne(near[qi]);
+      }
+    } else {
+      for (let i = 0; i < items.length; i++) driftOne(i);
+    }
+  }
+}
+
+function foodApplyRiverDrift(map, items, mushroomBushes, dt, viewBounds) {
+  if (dt <= 0 || typeof map.getRiverCurrent !== 'function') return;
+  if (!map._foodRiverDriftListsInit) {
+    foodRebuildActiveItemLists(map, items);
+    map._foodRiverDriftListsInit = true;
+  }
+  const simVb = viewBounds ? foodRiverDriftSimBounds(viewBounds, map.tileSize) : null;
+  if (simVb && !foodRiverBandsOverlapView(map, simVb)) return;
+
+  const ts = map.tileSize || TILE_SIZE;
+  const driftList = map._foodListRiverDrift;
+  if (driftList && driftList.length) {
+    for (let di = 0; di < driftList.length; di++) {
+      const i = driftList[di];
+      const f = items[i];
+      if (!f || !f.active || !f.landed) continue;
+      if (foodFruitDrawsOnTreeLayer(f)) continue;
+      if (simVb && !foodItemInViewBounds(f, 0, simVb)) continue;
+      if (!foodPointInRiverBandY(map, f.y) && !map.isInRiver(f.x, f.y)) continue;
+      const cur = map.getRiverCurrent(f.x, f.y, false);
+      if (cur.vx === 0 && cur.vy === 0) continue;
+      const oldX = f.x;
+      const oldY = f.y;
+      f.x += cur.vx * dt;
+      f.y += cur.vy * dt;
+      const driftR = foodGetCollisionCircle(map, f, ts).r;
+      foodSlideItemOnHills(map, f, oldX, oldY, driftR);
+      if (!foodIsFruitTreeItem(f)) {
+        if (f.homeX != null) {
+          f.homeX += cur.vx * dt;
+          f.homeY += cur.vy * dt;
+        }
+        if (f.targetX != null) {
+          f.targetX += cur.vx * dt;
+          f.targetY += cur.vy * dt;
+        }
+        if (f.fromX != null) {
+          f.fromX += cur.vx * dt;
+          f.fromY += cur.vy * dt;
+        }
+      }
+      foodGridUpdateItemPosition(map, i, oldX, oldY);
+    }
+  }
+
   const bushes = mushroomBushes || map.mushroomBushes;
-  if (!bushes) return;
-  for (let bi = 0; bi < bushes.length; bi++) {
-    const mb = bushes[bi];
-    if (!mb.riverDrift && !map.isInRiver(mb.x, mb.y)) continue;
-    const cur = map.getRiverCurrent(mb.x, mb.y, false);
-    if (cur.vx === 0 && cur.vy === 0) continue;
-    moveMushroomBushBy(mb, cur.vx * dt, cur.vy * dt, map);
+  if (bushes && bushes.length) {
+    if (simVb) {
+      const bushIdx = foodQueryMushroomBushIndices(map, simVb.left, simVb.top, simVb.right, simVb.bottom);
+      for (let bi = 0; bi < bushIdx.length; bi++) {
+        const mb = bushes[bushIdx[bi]];
+        if (!mb) continue;
+        if (!mb.riverDrift && !foodPointInRiverBandY(map, mb.y)) continue;
+        if (!mb.riverDrift && !map.isInRiver(mb.x, mb.y)) continue;
+        const cur = map.getRiverCurrent(mb.x, mb.y, false);
+        if (cur.vx === 0 && cur.vy === 0) continue;
+        moveMushroomBushBy(mb, cur.vx * dt, cur.vy * dt, map);
+      }
+    } else {
+      for (let bi = 0; bi < bushes.length; bi++) {
+        const mb = bushes[bi];
+        if (!mb.riverDrift && !foodPointInRiverBandY(map, mb.y)) continue;
+        if (!mb.riverDrift && !map.isInRiver(mb.x, mb.y)) continue;
+        const cur = map.getRiverCurrent(mb.x, mb.y, false);
+        if (cur.vx === 0 && cur.vy === 0) continue;
+        moveMushroomBushBy(mb, cur.vx * dt, cur.vy * dt, map);
+      }
+    }
+  }
+
+  if (items && items.length) {
+    const driftDestructible = function (idx) {
+      const f = items[idx];
+      if (!f || !f.active || !f.landed || !foodIsDestructibleFoodKind(f.kind)) return;
+      if (simVb && !foodItemInViewBounds(f, 0, simVb)) return;
+      if (!foodPointInRiverBandY(map, f.y)) return;
+      if (!map.isInRiver(f.x, f.y)) return;
+      const cur = map.getRiverCurrent(f.x, f.y, false);
+      if (cur.vx === 0 && cur.vy === 0) return;
+      const oldX = f.x;
+      const oldY = f.y;
+      f.x += cur.vx * dt;
+      f.y += cur.vy * dt;
+      const driftR = foodGetCollisionCircle(map, f, ts).r;
+      foodSlideItemOnHills(map, f, oldX, oldY, driftR);
+      foodGridUpdateItemPosition(map, idx, oldX, oldY);
+    };
+    if (simVb) {
+      const near = foodQueryIndices(map, simVb.left, simVb.top, simVb.right, simVb.bottom);
+      if (near) {
+        for (let qi = 0; qi < near.length; qi++) driftDestructible(near[qi]);
+      }
+    } else {
+      for (let i = 0; i < items.length; i++) driftDestructible(i);
+    }
+
+    const driftLooseFruit = function (idx) {
+      const f = items[idx];
+      if (!f || !f.active || !f.landed) return;
+      if (f.kind !== 'banana' && f.kind !== 'coconut') return;
+      if (foodFruitDrawsOnTreeLayer(f)) return;
+      if (simVb && !foodItemInViewBounds(f, 0, simVb)) return;
+      if (!foodPointInRiverBandY(map, f.y)) return;
+      if (!map.isInRiver(f.x, f.y)) return;
+      const cur = map.getRiverCurrent(f.x, f.y, false);
+      if (cur.vx === 0 && cur.vy === 0) return;
+      const oldX = f.x;
+      const oldY = f.y;
+      f.x += cur.vx * dt;
+      f.y += cur.vy * dt;
+      const driftR = foodGetCollisionCircle(map, f, ts).r;
+      foodSlideItemOnHills(map, f, oldX, oldY, driftR);
+      foodGridUpdateItemPosition(map, idx, oldX, oldY);
+    };
+    if (simVb) {
+      const fruitNear = foodQueryIndices(map, simVb.left, simVb.top, simVb.right, simVb.bottom);
+      if (fruitNear) {
+        for (let qi = 0; qi < fruitNear.length; qi++) driftLooseFruit(fruitNear[qi]);
+      }
+    } else {
+      for (let i = 0; i < items.length; i++) driftLooseFruit(i);
+    }
   }
 }
 
@@ -4331,6 +6085,7 @@ function foodReconfigureItem(item, kind, x, y) {
   delete item.pulseMaxDiamTiles;
   delete item.pulseMinRadPx;
   delete item.pulseMaxRadPx;
+  item.offTree = false;
   if (!spec || !spec.noRotate) item.drawAngleRad = Math.random() * Math.PI * 2;
   assignFoodPulseParams(item, spec, null);
   if (kind === 'banana' || kind === 'coconut') {
@@ -4369,6 +6124,7 @@ function foodRespawnAtRingInstant(f, flight) {
   f.active = true;
   f.spawnStartMs = null;
   f.respawnAtMs = null;
+  f.offTree = false;
 }
 
 function foodRespawnDynamicItem(f, nowMs, fromX, fromY, targetX, targetY) {
@@ -4435,6 +6191,11 @@ function foodProcessSourceRegenQueues(map, items, nowMs, viewBounds, maxPerFrame
       slot.regenDelayMs = null;
     }
     foodGridSyncItem(map, f);
+    foodIncrementDynamicGroupActive(map, items, f);
+    if (!f.landed) {
+      const regenIdx = foodGridIndexOf(map, f);
+      if (regenIdx >= 0) foodRegisterInFlight(map, regenIdx);
+    }
     regenCount++;
   }
   return regenCount > 0;
@@ -4550,7 +6311,23 @@ function buildFruitTreeBushAt(hill, rng) {
   return bush;
 }
 
-function countFruitTreeActive(items, groupId) {
+function foodBuildFruitTreeActiveCounts(map, items) {
+  let counts = map._fruitTreeActiveCounts;
+  if (!counts) counts = map._fruitTreeActiveCounts = Object.create(null);
+  else {
+    for (const k in counts) delete counts[k];
+  }
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!f.active || !foodIsFruitTreeItem(f)) continue;
+    const gid = f.groupId;
+    counts[gid] = (counts[gid] || 0) + 1;
+  }
+  return counts;
+}
+
+function countFruitTreeActive(items, groupId, activeCounts) {
+  if (activeCounts) return activeCounts[groupId] | 0;
   let n = 0;
   for (let i = 0; i < items.length; i++) {
     const f = items[i];
@@ -4559,41 +6336,71 @@ function countFruitTreeActive(items, groupId) {
   return n;
 }
 
-function countFruitTreeCapacityUsed(map, items, hillIndex) {
+function countFruitTreeCapacityUsed(map, items, hillIndex, activeCounts) {
   const key = 'ftree_' + hillIndex;
-  return countFruitTreeActive(items, key) + foodSourceRegenPendingCount(map, key);
+  return countFruitTreeActive(items, key, activeCounts) + foodSourceRegenPendingCount(map, key);
+}
+
+function fruitTreeHillInTopUpView(map, tree, viewBounds) {
+  if (!viewBounds || !tree) return true;
+  const hill = map.hills[tree.hillIndex];
+  if (!hill) return false;
+  const m = FRUIT_TREE_TOP_UP_VIEW_MARGIN_PX;
+  const r = hill.radius + m;
+  return (
+    hill.x + r >= viewBounds.left &&
+    hill.x - r <= viewBounds.right &&
+    hill.y + r >= viewBounds.top &&
+    hill.y - r <= viewBounds.bottom
+  );
 }
 
 function foodBootstrapFruitTreeRegen(map, items) {
   const nowMs = performance.now();
   const trees = map.fruitTrees || [];
+  if (!trees.length) return;
+  const activeCounts = foodBuildFruitTreeActiveCounts(map, items);
   for (let ti = 0; ti < trees.length; ti++) {
     const tree = trees[ti];
     const gid = 'ftree_' + tree.hillIndex;
     const fruitMax = tree.fruitMax || 20;
-    if (countFruitTreeCapacityUsed(map, items, tree.hillIndex) >= fruitMax) continue;
+    let used = countFruitTreeCapacityUsed(map, items, tree.hillIndex, activeCounts);
+    if (used >= fruitMax) continue;
     for (let i = 0; i < items.length; i++) {
       const f = items[i];
       if (f.groupId !== gid || f.active) continue;
-      if (countFruitTreeCapacityUsed(map, items, tree.hillIndex) >= fruitMax) break;
+      if (used >= fruitMax) break;
       foodScheduleSourceRegen(map, f, nowMs, FOOD_KINDS[f.kind]);
+      used++;
     }
   }
 }
 
-function foodProcessFruitTreeTopUp(map, items, nowMs) {
+function foodProcessFruitTreeTopUp(map, items, nowMs, viewBounds) {
+  if (map._fruitTreeTopUpNextMs == null) map._fruitTreeTopUpNextMs = 0;
+  if (nowMs < map._fruitTreeTopUpNextMs) return;
+  map._fruitTreeTopUpNextMs = nowMs + FRUIT_TREE_TOP_UP_INTERVAL_MS;
+
   const trees = map.fruitTrees || [];
+  if (!trees.length) return;
+
+  const hvb = viewBounds ? foodExpandHillViewBounds(viewBounds) : null;
+  const activeCounts = foodBuildFruitTreeActiveCounts(map, items);
+
   for (let ti = 0; ti < trees.length; ti++) {
     const tree = trees[ti];
     const fruitMax = tree.fruitMax;
     if (fruitMax == null) continue;
+    if (hvb && !fruitTreeHillInTopUpView(map, tree, hvb)) continue;
     const gid = 'ftree_' + tree.hillIndex;
-    while (countFruitTreeCapacityUsed(map, items, tree.hillIndex) < fruitMax) {
+    let used = (activeCounts[gid] | 0) + foodSourceRegenPendingCount(map, gid);
+    while (used < fruitMax) {
       let found = false;
       for (let i = 0; i < items.length; i++) {
         const f = items[i];
         if (f.groupId !== gid || f.active) continue;
         foodScheduleSourceRegen(map, f, nowMs, FOOD_KINDS[f.kind]);
+        used++;
         found = true;
         break;
       }
@@ -5361,6 +7168,12 @@ function trySaveLandFoodLayout(map, layout) {
 }
 
 function initDynamicFoodGroups(map) {
+  map._dynamicGroupActiveCounts = null;
+  map._foodListInFlight = null;
+  map._foodListSliding = null;
+  map._foodListGrowing = null;
+  map._foodListRiverStream = null;
+  map._foodListRiverDrift = null;
   map._foodWaterSpotMax = [];
   for (let i = 0; i < map.waterSpots.length; i++) {
     map._foodWaterSpotMax[i] =
@@ -5396,7 +7209,60 @@ function initDynamicFoodGroups(map) {
   }
 }
 
-function countFoodForDynamicGroup(items, groupType, groupIndex) {
+function foodDynamicGroupCacheKey(groupType, groupIndex) {
+  return groupType + ':' + groupIndex;
+}
+
+function foodCountsTowardDynamicGroup(f) {
+  return (
+    f &&
+    f.active &&
+    FOOD_DYNAMIC_GROUP_TYPES.has(f.groupType) &&
+    f.groupIndex != null
+  );
+}
+
+function foodEnsureDynamicGroupActiveCounts(map, items) {
+  if (!map._dynamicGroupActiveCounts) foodRebuildDynamicGroupActiveCounts(map, items);
+  return map._dynamicGroupActiveCounts;
+}
+
+function foodRebuildDynamicGroupActiveCounts(map, items) {
+  const counts = Object.create(null);
+  for (let i = 0; i < items.length; i++) {
+    const f = items[i];
+    if (!foodCountsTowardDynamicGroup(f)) continue;
+    const key = foodDynamicGroupCacheKey(f.groupType, f.groupIndex);
+    counts[key] = (counts[key] | 0) + 1;
+  }
+  map._dynamicGroupActiveCounts = counts;
+  return counts;
+}
+
+function foodBumpDynamicGroupActiveCount(map, items, groupType, groupIndex, delta) {
+  if (!delta || groupIndex == null || !FOOD_DYNAMIC_GROUP_TYPES.has(groupType)) return;
+  const counts = foodEnsureDynamicGroupActiveCounts(map, items);
+  const key = foodDynamicGroupCacheKey(groupType, groupIndex);
+  const next = (counts[key] | 0) + delta;
+  if (next <= 0) delete counts[key];
+  else counts[key] = next;
+}
+
+function foodIncrementDynamicGroupActive(map, items, f) {
+  if (!foodCountsTowardDynamicGroup(f)) return;
+  foodBumpDynamicGroupActiveCount(map, items, f.groupType, f.groupIndex, 1);
+}
+
+function foodDecrementDynamicGroupActive(map, items, f) {
+  if (!f || !f.active || !FOOD_DYNAMIC_GROUP_TYPES.has(f.groupType) || f.groupIndex == null) return;
+  foodBumpDynamicGroupActiveCount(map, items, f.groupType, f.groupIndex, -1);
+}
+
+function countFoodForDynamicGroup(items, groupType, groupIndex, map) {
+  if (map) {
+    foodEnsureDynamicGroupActiveCounts(map, items);
+    return map._dynamicGroupActiveCounts[foodDynamicGroupCacheKey(groupType, groupIndex)] | 0;
+  }
   let n = 0;
   for (let i = 0; i < items.length; i++) {
     const f = items[i];
@@ -5460,18 +7326,19 @@ function foodExecuteDynamicSpawnJob(map, items, nowMs, job) {
     if (!ws) return false;
     if (foodDynamicGroupCapacityUsed(map, items, 'water_spot', wi) >= map._foodWaterSpotMax[wi]) return false;
     const pos = foodPickWaterRingTarget(map, ws, wi, items);
-    items.push(
-      foodMakeItem('water_drop', ws.x, ws.y, {
-        groupType: 'water_spot',
-        groupIndex: wi,
-        targetX: pos.targetX,
-        targetY: pos.targetY,
-        fromX: ws.x,
-        fromY: ws.y,
-        landed: false,
-        spawnStartMs: nowMs
-      })
-    );
+    const spawned = foodMakeItem('water_drop', ws.x, ws.y, {
+      groupType: 'water_spot',
+      groupIndex: wi,
+      targetX: pos.targetX,
+      targetY: pos.targetY,
+      fromX: ws.x,
+      fromY: ws.y,
+      landed: false,
+      spawnStartMs: nowMs
+    });
+    items.push(spawned);
+    foodIncrementDynamicGroupActive(map, items, spawned);
+    foodRegisterInFlight(map, items.length - 1);
     return true;
   }
   if (job.type === 'berry_spawner') {
@@ -5480,18 +7347,19 @@ function foodExecuteDynamicSpawnJob(map, items, nowMs, job) {
     if (!sp) return false;
     if (foodDynamicGroupCapacityUsed(map, items, 'berry_spawner', si) >= map._foodBerrySpawnerMax[si]) return false;
     const pos = foodPickSpawnerRingTarget(map, sp, si, 'berry_spawner', items);
-    items.push(
-      foodMakeItem('berry', sp.cx, sp.cy, {
-        groupType: 'berry_spawner',
-        groupIndex: si,
-        targetX: pos.targetX,
-        targetY: pos.targetY,
-        fromX: sp.cx,
-        fromY: sp.cy,
-        landed: false,
-        spawnStartMs: nowMs
-      })
-    );
+    const spawned = foodMakeItem('berry', sp.cx, sp.cy, {
+      groupType: 'berry_spawner',
+      groupIndex: si,
+      targetX: pos.targetX,
+      targetY: pos.targetY,
+      fromX: sp.cx,
+      fromY: sp.cy,
+      landed: false,
+      spawnStartMs: nowMs
+    });
+    items.push(spawned);
+    foodIncrementDynamicGroupActive(map, items, spawned);
+    foodRegisterInFlight(map, items.length - 1);
     return true;
   }
   if (job.type === 'plankton_spawner') {
@@ -5500,18 +7368,19 @@ function foodExecuteDynamicSpawnJob(map, items, nowMs, job) {
     if (!sp) return false;
     if (foodDynamicGroupCapacityUsed(map, items, 'plankton_spawner', si) >= map._foodPlanktonSpawnerMax[si]) return false;
     const pos = foodPickSpawnerRingTarget(map, sp, si, 'plankton_spawner', items);
-    items.push(
-      foodMakeItem('plankton', sp.cx, sp.cy, {
-        groupType: 'plankton_spawner',
-        groupIndex: si,
-        targetX: pos.targetX,
-        targetY: pos.targetY,
-        fromX: sp.cx,
-        fromY: sp.cy,
-        landed: false,
-        spawnStartMs: nowMs
-      })
-    );
+    const spawned = foodMakeItem('plankton', sp.cx, sp.cy, {
+      groupType: 'plankton_spawner',
+      groupIndex: si,
+      targetX: pos.targetX,
+      targetY: pos.targetY,
+      fromX: sp.cx,
+      fromY: sp.cy,
+      landed: false,
+      spawnStartMs: nowMs
+    });
+    items.push(spawned);
+    foodIncrementDynamicGroupActive(map, items, spawned);
+    foodRegisterInFlight(map, items.length - 1);
     return true;
   }
   if (job.type === 'lava_lake') {
@@ -5529,14 +7398,14 @@ function foodExecuteDynamicSpawnJob(map, items, nowMs, job) {
       const gid = String(items[i].groupId || '');
       if (gid.indexOf(prefix) === 0) slot++;
     }
-    items.push(
-      foodMakeItem(kind, pos.x, pos.y, {
-        groupType: 'lava_lake',
-        groupIndex: li,
-        groupId: prefix + slot,
-        respawnMs: foodLavaLakeFoodRespawnMs()
-      })
-    );
+    const spawned = foodMakeItem(kind, pos.x, pos.y, {
+      groupType: 'lava_lake',
+      groupIndex: li,
+      groupId: prefix + slot,
+      respawnMs: foodLavaLakeFoodRespawnMs()
+    });
+    items.push(spawned);
+    foodIncrementDynamicGroupActive(map, items, spawned);
     return true;
   }
   return false;
@@ -5574,6 +7443,8 @@ function seedDynamicFoodItems(map) {
           spawnStartMs: null
         })
       );
+      const seedIdx = items.length - 1;
+      foodRemoveItemIfInsideHill(map, seedIdx, items[seedIdx], map.tileSize || TILE_SIZE, 0);
     }
   }
   for (let si = 0; si < map.berrySpawners.length; si++) {
@@ -5618,6 +7489,7 @@ function seedDynamicFoodItems(map) {
       );
     }
   }
+  foodRebuildDynamicGroupActiveCounts(map, items);
   for (let li = 0; li < map.lavaLakes.length; li++) {
     const cap = map._foodLavaLakeMax[li];
     if (cap == null) continue;
@@ -5632,19 +7504,21 @@ function seedDynamicFoodItems(map) {
         const gid = String(items[i].groupId || '');
         if (gid.indexOf(prefix) === 0) slot++;
       }
-      items.push(
-        foodMakeItem(kind, pos.x, pos.y, {
-          groupType: 'lava_lake',
-          groupIndex: li,
-          groupId: prefix + slot,
-          respawnMs: foodLavaLakeFoodRespawnMs()
-        })
-      );
+      const spawned = foodMakeItem(kind, pos.x, pos.y, {
+        groupType: 'lava_lake',
+        groupIndex: li,
+        groupId: prefix + slot,
+        respawnMs: foodLavaLakeFoodRespawnMs()
+      });
+      items.push(spawned);
+      foodIncrementDynamicGroupActive(map, items, spawned);
     }
   }
 }
 
 function foodInFlightSpawnScale(f, nowMs) {
+  if (f.mouthPull) return foodMouthPullVisualScale(f, nowMs);
+  if (f.burstSpawn && f.spawnStartMs != null) return foodBurstSpawnVisualScale(f, nowMs);
   if (f.spawnStartMs == null || f.landed) return 1;
   if (f.playerSpit) return foodSpitVisualScale(f, nowMs);
   const flight =
@@ -5666,7 +7540,7 @@ function foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, s
   const ext = getFoodWorldHalfExtentsPx(ts, timeSec, f, spec);
   const nowMs = performance.now();
   const spawnScale =
-    f.playerSpit || f.burstSpawn || (f.spawnStartMs != null && !f.landed)
+    f.mouthPull || f.playerSpit || f.burstSpawn || (f.spawnStartMs != null && !f.landed)
       ? foodInFlightSpawnScale(f, nowMs)
       : 1;
   const sx = (f.x - camX) * scale + screenW / 2;
@@ -5692,6 +7566,139 @@ function foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, s
     ctx.ellipse(sx, sy, sw, sh, 0, 0, Math.PI * 2);
     ctx.fill();
   }
+  if (foodIsDestructibleFoodKind(f.kind) && !f.mouthPull) {
+    drawDestructibleFoodHealthBar(ctx, sx, sy, sw, sh, f);
+  }
+  if (typeof getEntityDamageFlashAlpha === 'function' && typeof drawEntityDamageFlashRing === 'function') {
+    const flash = getEntityDamageFlashAlpha(f, nowMs);
+    const collR = foodKindRadiusPx(map, f.kind) * scale;
+    if (flash > 0.001) {
+      ctx.save();
+      ctx.globalCompositeOperation = 'source-atop';
+      drawEntityDamageFlashRing(ctx, sx, sy, collR, flash);
+      ctx.restore();
+    }
+  }
+}
+
+/** Accumulated separation from bushes, stones, and inedible food (does not move the player). */
+function foodSolidObstaclePush(map, player) {
+  if (!map || !player) return { dx: 0, dy: 0 };
+  const ts = map.tileSize || TILE_SIZE;
+  const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+  const eps = FOOD_PLAYER_COLLISION_EPS;
+  const margin = contourRadiusWorld + eps + TILE_SIZE * 3;
+  const playerTier = foodPlayerFeatureTier(player);
+  const px = player.x;
+  const py = player.y;
+  let dx = 0;
+  let dy = 0;
+
+  const bushes = map.mushroomBushes;
+  if (bushes && bushes.length) {
+    const near = foodQueryMushroomBushIndices(map, px - margin, py - margin, px + margin, py + margin);
+    for (let i = 0; i < near.length; i++) {
+      const mb = bushes[near[i]];
+      if (mb._eatPull) continue;
+      if (foodCanConsumeByTier('mushroom_bush', playerTier)) continue;
+      const pushed = mushroomBushPushFromCircle(px, py, contourRadiusWorld, eps, mb, ts, null, null, map, false);
+      if (pushed.hit) {
+        dx += pushed.totalDx;
+        dy += pushed.totalDy;
+      }
+    }
+  }
+
+  const stones = map.healingStones;
+  if (stones && stones.length) {
+    const near = foodQueryHealingStoneIndices(map, px - margin, py - margin, px + margin, py + margin);
+    for (let i = 0; i < near.length; i++) {
+      const hs = stones[near[i]];
+      const pushed = healingStonePushFromCircle(px, py, contourRadiusWorld, eps, hs, ts, null, null);
+      if (pushed.hit) {
+        dx += pushed.totalDx;
+        dy += pushed.totalDy;
+      }
+    }
+  }
+
+  const items = map.foodItems;
+  if (items && items.length) {
+    const near = foodQueryIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (near) {
+      for (let i = 0; i < near.length; i++) {
+        const f = items[near[i]];
+        if (!f || !f.active || !f.landed) continue;
+        if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+        const pushed = foodPushPlayerFromFoodCircle(px, py, contourRadiusWorld, eps, map, f, ts, null, null);
+        if (pushed.hit) {
+          dx += pushed.totalDx;
+          dy += pushed.totalDy;
+        }
+      }
+    }
+  }
+
+  return { dx, dy };
+}
+
+/** Move the player to the rim of overlapping bushes, stones, and inedible food. */
+function foodEjectPlayerFromSolidObstacles(map, player) {
+  if (!map || !player) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+  const eps = FOOD_PLAYER_COLLISION_EPS;
+  const margin = contourRadiusWorld + eps + TILE_SIZE * 3;
+  const playerTier = foodPlayerFeatureTier(player);
+  let px = player.x;
+  let py = player.y;
+
+  const bushes = map.mushroomBushes;
+  if (bushes && bushes.length) {
+    const near = foodQueryMushroomBushIndices(map, px - margin, py - margin, px + margin, py + margin);
+    for (let i = 0; i < near.length; i++) {
+      const mb = bushes[near[i]];
+      if (foodCanConsumeByTier('mushroom_bush', playerTier)) continue;
+      const pushed = mushroomBushPushFromCircle(px, py, contourRadiusWorld, eps, mb, ts, null, null, map, false);
+      if (pushed.hit) {
+        px += pushed.totalDx;
+        py += pushed.totalDy;
+      }
+    }
+  }
+
+  const stones = map.healingStones;
+  if (stones && stones.length) {
+    const near = foodQueryHealingStoneIndices(map, px - margin, py - margin, px + margin, py + margin);
+    for (let i = 0; i < near.length; i++) {
+      const hs = stones[near[i]];
+      const pushed = healingStonePushFromCircle(px, py, contourRadiusWorld, eps, hs, ts, null, null);
+      if (pushed.hit) {
+        px += pushed.totalDx;
+        py += pushed.totalDy;
+      }
+    }
+  }
+
+  const items = map.foodItems;
+  if (items && items.length) {
+    const near = foodQueryIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (near) {
+      for (let i = 0; i < near.length; i++) {
+        const f = items[near[i]];
+        if (!f || !f.active || !f.landed) continue;
+        if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+        const pushed = foodPushPlayerFromFoodCircle(px, py, contourRadiusWorld, eps, map, f, ts, null, null);
+        if (pushed.hit) {
+          px += pushed.totalDx;
+          py += pushed.totalDy;
+        }
+      }
+    }
+  }
+
+  player.x = px;
+  player.y = py;
 }
 
 const FoodSystem = {
@@ -5772,6 +7779,7 @@ const FoodSystem = {
     seedDynamicFoodItems(map);
     foodBootstrapFruitTreeRegen(map, map.foodItems);
     foodRebuildSpatialGrid(map);
+    foodRebuildActiveItemLists(map, map.foodItems);
     foodRebuildMushroomBushGrid(map);
     foodRebuildHealingStoneGrid(map);
     FoodImages.prewarmAll();
@@ -5833,6 +7841,38 @@ const FoodSystem = {
     return this.getViewBounds(camera, screenW, screenH, FOOD_LOAD_MARGIN_PX);
   },
 
+  applyRiverDriftOnce(map, dt) {
+    foodApplyRiverDriftOnce(map, dt);
+  },
+
+  applyCauseWaveDrift(map, waves, dt, viewBounds, hitTestFn, velocityFn) {
+    foodApplyCauseWaveDrift(map, waves, dt, viewBounds, hitTestFn, velocityFn);
+  },
+
+  collectHillPinnedFoodBodies(map, player, x, y) {
+    const items = map && map.foodItems;
+    if (!items || !items.length || !player) return [];
+    const ts = map.tileSize || TILE_SIZE;
+    const contourR = foodPlayerContourRadiusWorld(player, ts);
+    const playerTier = foodPlayerFeatureTier(player);
+    const margin = contourR + TILE_SIZE * 2;
+    const indices = foodQueryIndices(map, x - margin, y - margin, x + margin, y + margin);
+    if (!indices) return [];
+    const bodies = [];
+    for (let i = 0; i < indices.length; i++) {
+      const idx = indices[i];
+      const f = items[idx];
+      if (!f || !f.active || !f.landed) continue;
+      if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+      const body = foodGetCollisionCircle(map, f, ts);
+      if (Math.hypot(x - body.x, y - body.y) > body.r + contourR + 10) continue;
+      if (!foodItemAgainstHill(map, f, body.r)) continue;
+      if (f.kind === 'banana' || f.kind === 'coconut') continue;
+      bodies.push({ x: body.x, y: body.y, r: body.r });
+    }
+    return bodies;
+  },
+
   resolvePlayerMushroomBushCollision(map, x, y, angle, spriteMeta, player, iceSliding, dt, prevX, prevY) {
     const list = map.mushroomBushes;
     if (!list || !list.length || !player) return { x, y };
@@ -5848,6 +7888,7 @@ const FoodSystem = {
     const frameDx = prevX != null ? px - prevX : 0;
     const frameDy = prevY != null ? py - prevY : 0;
     const isDashing = player._dashPeakSpeed > 0;
+    if (!isDashing) destructibleEdibleClearDashBounceSnap(player);
     const contactByIdx = new Map();
 
     const nearIdx = foodQueryMushroomBushIndices(map, px - margin, py - margin, px + margin, py + margin);
@@ -5856,6 +7897,7 @@ const FoodSystem = {
     for (let ni = 0; ni < nearIdx.length; ni++) {
       const idx = nearIdx[ni];
       const mb = list[idx];
+      if (mb._eatPull) continue;
       const pushed = mushroomBushPushFromCircle(
         px,
         py,
@@ -5864,7 +7906,9 @@ const FoodSystem = {
         mb,
         ts,
         prevX,
-        prevY
+        prevY,
+        map,
+        canConsume
       );
       if (!pushed.hit) continue;
       contactByIdx.set(idx, {
@@ -5876,26 +7920,63 @@ const FoodSystem = {
     let maxSlowRate = 0;
     let dragged = false;
     let edibleHitTriggered = false;
-    contactByIdx.forEach(function (hit) {
+    const collisionNowMs = performance.now();
+    contactByIdx.forEach(function (hit, bushIdx) {
       if (canConsume) {
-        if (!edibleHitTriggered && typeof player.triggerMushroomBushSpeedEnvelope === 'function') {
-          player.triggerMushroomBushSpeedEnvelope(isDashing);
-          edibleHitTriggered = true;
+        const pen = Math.hypot(hit.push.dx, hit.push.dy);
+        const onCooldown = destructibleObstacleHitOnCooldown(hit.mb, collisionNowMs);
+        if (isDashing && !onCooldown) {
+          const bounced = destructibleFoodApplyEdibleBounce(
+            hit.mb,
+            map,
+            null,
+            player,
+            px,
+            py,
+            hit.push,
+            !!iceSliding,
+            step,
+            frameDx,
+            frameDy,
+            true,
+            function (ob, mdx, mdy) {
+              moveMushroomBushBy(ob, mdx, mdy, map);
+            }
+          );
+          if (bounced.moved || pen > 0.25) {
+            mushroomBushTryHit(hit.mb, player, collisionNowMs, map, bushIdx);
+          }
+          if (!edibleHitTriggered && (bounced.moved || pen > 0.25)) {
+            if (typeof player.triggerMushroomBushSpeedEnvelope === 'function') {
+              player.triggerMushroomBushSpeedEnvelope(true);
+            }
+            edibleHitTriggered = true;
+          }
+          if (bounced.moved) dragged = true;
+        } else {
+          const friction = destructibleFoodApplyHeavyPhysics(
+            hit.mb,
+            map,
+            null,
+            player,
+            px,
+            py,
+            hit.push,
+            !!iceSliding,
+            step,
+            frameDx,
+            frameDy,
+            true,
+            function (ob, mdx, mdy) {
+              moveMushroomBushBy(ob, mdx, mdy, map);
+            }
+          );
+          if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
+          if (friction.moved) dragged = true;
+          if (!onCooldown && (pen > 0.25 || friction.moved)) {
+            mushroomBushTryHit(hit.mb, player, collisionNowMs, map, bushIdx);
+          }
         }
-        const bounced = mushroomBushApplyEdibleBounce(
-          hit.mb,
-          player,
-          px,
-          py,
-          hit.push,
-          !!iceSliding,
-          step,
-          frameDx,
-          frameDy,
-          isDashing,
-          map
-        );
-        if (bounced.moved) dragged = true;
       } else {
         const friction = mushroomBushApplyHeavyPhysics(
           hit.mb,
@@ -5914,7 +7995,7 @@ const FoodSystem = {
       }
     });
 
-    if (!contactByIdx.size && !dragged) return { x, y };
+    if (!contactByIdx.size) return { x, y };
 
     const sepSmooth = isDashing
       ? FOOD_PLAYER_COLLISION_SMOOTH
@@ -5935,12 +8016,169 @@ const FoodSystem = {
       );
       for (let ni = 0; ni < indices.length; ni++) {
         const mb = list[indices[ni]];
+        if (mb._eatPull) continue;
         const pushed = mushroomBushPushFromCircle(
           cwx,
           cwy,
           contourRadiusWorld,
           eps,
           mb,
+          ts,
+          prevX,
+          prevY,
+          map,
+          canConsume
+        );
+        if (!pushed.hit) continue;
+        totalDx += pushed.totalDx;
+        totalDy += pushed.totalDy;
+      }
+      if (totalDx === 0 && totalDy === 0) break;
+      const pushMag = Math.hypot(totalDx, totalDy);
+      if (pass > 0 && pushMag < FOOD_PLAYER_COLLISION_MIN_PASS_PUSH) break;
+      px += totalDx * sepSmooth;
+      py += totalDy * sepSmooth;
+    }
+
+    if (maxSlowRate > 0) {
+      foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+      const keep = 1 - maxSlowRate;
+      player._foodDragMult =
+        player._foodDragMult != null && player._foodDragMult < 1
+          ? Math.min(player._foodDragMult, keep)
+          : keep;
+    }
+
+    return { x: px, y: py };
+  },
+
+  /** Destructible food the player can eat (e.g. conch): same physics as mushroom bushes. */
+  resolvePlayerDestructibleEdibleFoodCollision(map, x, y, player, iceSliding, dt, prevX, prevY) {
+    const items = map.foodItems;
+    if (!items || !items.length || !player) return { x, y };
+    const step = dt != null && dt > 0 ? dt : 1 / 60;
+    const ts = map.tileSize || TILE_SIZE;
+    const playerTier = foodPlayerFeatureTier(player);
+    const contourRadiusWorld = foodPlayerContourRadiusWorld(player, ts);
+    const eps = FOOD_PLAYER_COLLISION_EPS;
+    const margin = contourRadiusWorld + eps + TILE_SIZE * 2;
+    let px = x;
+    let py = y;
+    const frameDx = prevX != null ? px - prevX : 0;
+    const frameDy = prevY != null ? py - prevY : 0;
+    const isDashing = player._dashPeakSpeed > 0;
+    if (!isDashing) destructibleEdibleClearDashBounceSnap(player);
+    const contactByIdx = new Map();
+
+    const probeIndices = foodQueryIndices(map, px - margin, py - margin, px + margin, py + margin);
+    if (probeIndices) {
+      for (let i = 0; i < probeIndices.length; i++) {
+        const idx = probeIndices[i];
+        const f = items[idx];
+        if (!f || !f.active || !f.landed || f.mouthPull) continue;
+        if (!foodIsDestructibleEdibleForPlayer(f, playerTier)) continue;
+
+        const pushed = foodPushPlayerFromDestructibleRamCircle(
+          px,
+          py,
+          contourRadiusWorld,
+          eps,
+          map,
+          f,
+          ts,
+          prevX,
+          prevY
+        );
+        if (!pushed.hit) continue;
+        contactByIdx.set(idx, {
+          f,
+          push: { dx: pushed.totalDx, dy: pushed.totalDy }
+        });
+      }
+    }
+
+    if (!contactByIdx.size) return { x, y };
+
+    let maxSlowRate = 0;
+    let dragged = false;
+    let edibleHitTriggered = false;
+    const collisionNowMs = performance.now();
+    contactByIdx.forEach(function (hit, foodIdx) {
+      if (hit.f.mouthPull) return;
+      const pen = Math.hypot(hit.push.dx, hit.push.dy);
+      const onCooldown = destructibleObstacleHitOnCooldown(hit.f, collisionNowMs);
+      if (isDashing && !onCooldown) {
+        const bounced = destructibleFoodApplyEdibleBounce(
+          hit.f,
+          map,
+          foodIdx,
+          player,
+          px,
+          py,
+          hit.push,
+          !!iceSliding,
+          step,
+          frameDx,
+          frameDy,
+          true
+        );
+        if (bounced.moved || pen > 0.25) {
+          foodDestructibleFoodTryHit(map, foodIdx, hit.f, player, collisionNowMs);
+        }
+        if (!edibleHitTriggered && (bounced.moved || pen > 0.25)) {
+          if (typeof player.triggerMushroomBushSpeedEnvelope === 'function') {
+            player.triggerMushroomBushSpeedEnvelope(true);
+          }
+          edibleHitTriggered = true;
+        }
+        if (bounced.moved) dragged = true;
+      } else {
+        const friction = destructibleFoodApplyHeavyPhysics(
+          hit.f,
+          map,
+          foodIdx,
+          player,
+          px,
+          py,
+          hit.push,
+          !!iceSliding,
+          step,
+          frameDx,
+          frameDy,
+          true
+        );
+        if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
+        if (friction.moved) dragged = true;
+        if (!onCooldown && (pen > 0.25 || friction.moved)) {
+          foodDestructibleFoodTryHit(map, foodIdx, hit.f, player, collisionNowMs);
+        }
+      }
+    });
+
+    const sepSmooth = isDashing
+      ? FOOD_PLAYER_COLLISION_SMOOTH
+      : dragged
+        ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH
+        : FOOD_PLAYER_COLLISION_SMOOTH;
+    for (let pass = 0; pass < FOOD_PLAYER_COLLISION_MAX_PASSES; pass++) {
+      const cwx = px;
+      const cwy = py;
+      let totalDx = 0;
+      let totalDy = 0;
+      const indices = foodQueryIndices(map, cwx - margin, cwy - margin, cwx + margin, cwy + margin);
+      if (!indices) break;
+      for (let i = 0; i < indices.length; i++) {
+        const idx = indices[i];
+        const f = items[idx];
+        if (!f || !f.active || !f.landed) continue;
+        if (!foodIsDestructibleEdibleForPlayer(f, playerTier)) continue;
+        const pushed = foodPushPlayerFromDestructibleRamCircle(
+          cwx,
+          cwy,
+          contourRadiusWorld,
+          eps,
+          map,
+          f,
           ts,
           prevX,
           prevY
@@ -6135,7 +8373,10 @@ const FoodSystem = {
     let py = y;
     const frameDx = prevX != null ? px - prevX : 0;
     const frameDy = prevY != null ? py - prevY : 0;
-    const frameMag = Math.hypot(frameDx, frameDy);
+    const riverMotion = foodFrameMotionWithoutRiver(map, player, frameDx, frameDy, step);
+    const frameMag = riverMotion.mag;
+    const sweepPrevX = prevX != null ? px - riverMotion.dx : prevX;
+    const sweepPrevY = prevY != null ? py - riverMotion.dy : prevY;
     const forceYield =
       player._foodUpgradeOverlapGraceUntil != null &&
       performance.now() < player._foodUpgradeOverlapGraceUntil;
@@ -6147,7 +8388,8 @@ const FoodSystem = {
         const idx = probeIndices[i];
         const f = items[idx];
         if (!f || !f.active || !f.landed) continue;
-        if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+        if (foodCanConsumeByTier(f.kind, playerTier) && !foodIsDestructibleFoodKind(f.kind)) continue;
+        if (foodIsDestructibleEdibleForPlayer(f, playerTier)) continue;
 
         const pushed = foodPushPlayerFromFoodCircle(
           px,
@@ -6157,8 +8399,8 @@ const FoodSystem = {
           map,
           f,
           ts,
-          forceYield ? null : prevX,
-          forceYield ? null : prevY
+          forceYield ? null : sweepPrevX,
+          forceYield ? null : sweepPrevY
         );
         if (!pushed.hit) continue;
         const pen = Math.hypot(pushed.totalDx, pushed.totalDy);
@@ -6181,7 +8423,36 @@ const FoodSystem = {
     let maxSlowRate = 0;
     let dragged = false;
     let anyStatic = false;
+    const hillPinnedHits = [];
     contactByIdx.forEach(function (hit, idx) {
+      const body = foodGetCollisionCircle(map, hit.f, ts);
+      // Tree fruit must never use hill-pin resolve — it fights the climber and shakes the camera.
+      if (
+        foodItemAgainstHill(map, hit.f, body.r) &&
+        hit.f.kind !== 'banana' &&
+        hit.f.kind !== 'coconut'
+      ) {
+        hillPinnedHits.push({ f: hit.f, idx });
+        return;
+      }
+      if (foodIsDestructibleFoodWithHealth(hit.f)) {
+        const heavy = destructibleFoodApplyHeavyPhysics(
+          hit.f,
+          map,
+          idx,
+          player,
+          px,
+          py,
+          hit.push,
+          !!iceSliding,
+          step,
+          frameDx,
+          frameDy
+        );
+        if (heavy.slowRate > maxSlowRate) maxSlowRate = heavy.slowRate;
+        if (heavy.moved) dragged = true;
+        return;
+      }
       if (hit.staticOverlap) {
         anyStatic = true;
         if (foodYieldFromPlayerOverlap(map, hit.f, idx, px, py, contourRadiusWorld, eps)) {
@@ -6197,7 +8468,9 @@ const FoodSystem = {
         !!iceSliding,
         step,
         frameDx,
-        frameDy
+        frameDy,
+        map,
+        idx
       );
       if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
       if (friction.moved) {
@@ -6205,6 +8478,31 @@ const FoodSystem = {
         foodGridUpdateItemPosition(map, idx, friction.oldX, friction.oldY);
       }
     });
+
+    if (hillPinnedHits.length) {
+      const resolved = foodResolveHillPinnedContacts(
+        map,
+        px,
+        py,
+        prevX,
+        prevY,
+        contourRadiusWorld,
+        eps,
+        hillPinnedHits,
+        ts
+      );
+      px = resolved.x;
+      py = resolved.y;
+      if (maxSlowRate > 0) {
+        foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+        const keep = 1 - maxSlowRate;
+        player._foodDragMult =
+          player._foodDragMult != null && player._foodDragMult < 1
+            ? Math.min(player._foodDragMult, keep)
+            : keep;
+      }
+      if (hillPinnedHits.length === contactByIdx.size) return { x: px, y: py };
+    }
 
     /** Keep the player still for spawn/upgrade/deep overlaps; food takes the separation. */
     if (anyStatic) {
@@ -6234,7 +8532,8 @@ const FoodSystem = {
         const idx = indices[i];
         const f = items[idx];
         if (!f || !f.active || !f.landed) continue;
-        if (foodCanConsumeByTier(f.kind, playerTier)) continue;
+        if (foodCanConsumeByTier(f.kind, playerTier) && !foodIsDestructibleFoodKind(f.kind)) continue;
+        if (foodIsDestructibleEdibleForPlayer(f, playerTier)) continue;
 
         const pushed = foodPushPlayerFromFoodCircle(
           cwx,
@@ -6245,8 +8544,8 @@ const FoodSystem = {
           f,
           ts,
           /** Ignore segment sweeps for deep static overlaps — they cause teleports. */
-          frameMag < 1.5 ? null : prevX,
-          frameMag < 1.5 ? null : prevY
+          frameMag < 1.5 ? null : sweepPrevX,
+          frameMag < 1.5 ? null : sweepPrevY
         );
         if (!pushed.hit) continue;
         totalDx += pushed.totalDx;
@@ -6283,41 +8582,100 @@ const FoodSystem = {
 
   update(map, nowMs, viewBounds, timeSec, povBounds, player) {
     const items = map.foodItems;
+    const ts = map.tileSize || TILE_SIZE;
     const flight = WATER_PELLET_SPAWN_FLIGHT_MS;
     const dt =
       map._foodLastUpdateMs != null ? Math.min(0.05, (nowMs - map._foodLastUpdateMs) / 1000) : 0;
     map._foodLastUpdateMs = nowMs;
     const vb = viewBounds;
+    foodGridEnsure(map);
+    foodRepairFlightAndGridState(map, items, nowMs);
+    foodProcessWhaleDiveBurstQueue(map, nowMs);
+    const inFlightList = foodListEnsure(map, '_foodListInFlight');
 
-    for (let i = 0; i < items.length; i++) {
-      const f = items[i];
-      if (!f.active || f.landed) continue;
-      if (f.playerSpit) {
-        foodUpdateSpitWaterFlight(map, f, i, dt > 0 ? dt : 1 / 60, nowMs);
-        continue;
+    if (player) foodProcessElephantAbilityVacuum(map, player, nowMs);
+
+    foodUpdateDestructibleFoodItems(map, dt > 0 ? dt : 1 / 60);
+
+    const mbList = map.mushroomBushes;
+    if (mbList && mbList.length) {
+      for (let mi = mbList.length - 1; mi >= 0; mi--) {
+        mushroomBushUpdateHealth(map, mbList[mi], mi, dt > 0 ? dt : 1 / 60);
       }
-      if (f.spawnStartMs != null) {
-        const t = Math.min(1, (nowMs - f.spawnStartMs) / flight);
-        const e = 1 - Math.pow(1 - t, 3);
-        f.x = f.fromX + (f.targetX - f.fromX) * e;
-        f.y = f.fromY + (f.targetY - f.fromY) * e;
-        if (t >= 1) {
-          f.landed = true;
-          f.x = f.targetX;
-          f.y = f.targetY;
-          foodGridAddItem(map, i);
+    }
+
+    if (inFlightList.length) {
+      for (let fi = 0; fi < inFlightList.length; fi++) {
+        const i = inFlightList[fi];
+        const f = items[i];
+        if (!f || !f.active) {
+          foodListSwapRemoveAt(inFlightList, fi);
+          fi--;
+          continue;
+        }
+        if (f.mouthPull) {
+          if (f.landed || foodMouthPullProgress(f, nowMs) >= 1) {
+            foodFinalizeMouthPull(map, f, i, player, nowMs);
+          } else {
+            foodUpdateMouthPull(map, f, i, player, nowMs);
+          }
+          if (!f.active || f.landed) {
+            foodListSwapRemoveAt(inFlightList, fi);
+            fi--;
+          }
+          continue;
+        }
+        if (f.landed) {
+          foodListSwapRemoveAt(inFlightList, fi);
+          fi--;
+          continue;
+        }
+        if (f.playerSpit) {
+          foodUpdateSpitWaterFlight(map, f, i, dt > 0 ? dt : 1 / 60, nowMs, timeSec);
+          if (!f.active || f.landed) {
+            foodListSwapRemoveAt(inFlightList, fi);
+            fi--;
+          }
+          continue;
+        }
+        if (f.spawnStartMs != null) {
+          const t = Math.min(1, (nowMs - f.spawnStartMs) / flight);
+          const e = 1 - Math.pow(1 - t, 3);
+          f.x = f.fromX + (f.targetX - f.fromX) * e;
+          f.y = f.fromY + (f.targetY - f.fromY) * e;
+          if (t >= 1) {
+            f.x = f.targetX;
+            f.y = f.targetY;
+            if (
+              f.kind === 'water_drop' &&
+              f.groupType === 'water_spot' &&
+              foodRemoveItemIfInsideHill(map, i, f, ts, timeSec)
+            ) {
+              foodListSwapRemoveAt(inFlightList, fi);
+              fi--;
+              continue;
+            }
+            f.landed = true;
+            foodGridAddItem(map, i);
+            foodListSwapRemoveAt(inFlightList, fi);
+            fi--;
+          }
         }
       }
     }
 
     foodProcessSourceRegenQueues(map, items, nowMs, vb, FOOD_SOURCE_REGEN_PER_FRAME);
-    foodProcessFruitTreeTopUp(map, items, nowMs);
-    foodUpdateWaterGrowAnims(items, nowMs);
+    foodProcessFruitTreeTopUp(map, items, nowMs, vb);
+    foodUpdateWaterGrowAnims(map, items, nowMs);
     foodUpdateItemSlide(map, dt, timeSec);
+    foodUpdateDestructibleEdibleCoastSlide(map, dt > 0 ? dt : 1 / 60);
     foodUpdateMushroomBushSlide(map, dt);
+    mushroomBushUpdateEatPulls(map, nowMs);
     foodUpdateHealingStoneSlide(map, dt);
-    foodApplyRiverDrift(map, items, map.mushroomBushes, dt);
-    foodProcessRiverStreamLoop(map, items);
+    foodDetachFruitOffTreeInView(map, items, vb);
+    foodApplyRiverDrift(map, items, map.mushroomBushes, dt, vb);
+    foodProcessRiverStreamLoop(map, items, nowMs);
+    foodProcessRiverMouthDespawns(map, items, nowMs);
     if (FOOD_HILL_COLLISION_ENABLED && vb) {
       const hvb = foodExpandHillViewBounds(vb);
       const obstacles = foodGetHillObstaclesForView(map, hvb);
@@ -6328,7 +8686,7 @@ const FoodSystem = {
       }
     }
     foodProcessOceanRiverMushroomDespawn(map, items, nowMs);
-    foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player);
+    foodProcessWaterDropFeeding(map, items, timeSec, nowMs, player, povBounds);
     foodProcessMushroomBushRegen(map, nowMs);
     foodProcessHealingStoneRegen(map, nowMs);
 
@@ -6367,13 +8725,12 @@ const FoodSystem = {
         kindsNeeded.add(f.kind);
       }
     }
-    const allItems = map.foodItems;
-    if (allItems) {
-      for (let i = 0; i < allItems.length; i++) {
-        const f = allItems[i];
-        if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+    const inFlightDraw = map._foodListInFlight;
+    if (inFlightDraw && inFlightDraw.length && map.foodItems) {
+      for (let fi = 0; fi < inFlightDraw.length; fi++) {
+        const f = map.foodItems[inFlightDraw[fi]];
+        if (!foodInFlightItemDrawn(f)) continue;
         if (itemFilter && !itemFilter(f)) continue;
-        if (f.playerSpit) continue;
         kindsNeeded.add(f.kind);
       }
     }
@@ -6386,7 +8743,7 @@ const FoodSystem = {
         const f = map.foodItems[drawList[di]];
         if (!f || !f.active) continue;
         if (itemFilter && !itemFilter(f)) continue;
-        if (f.kind === 'banana' || f.kind === 'coconut') continue;
+        if (foodFruitDrawsOnTreeLayer(f)) continue;
         const spec = FOOD_KINDS[f.kind];
         if (!spec) continue;
         const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
@@ -6402,13 +8759,12 @@ const FoodSystem = {
         foodDrawOneItem(ctx, list[i], map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
       }
     }
-    if (allItems) {
-      for (let i = 0; i < allItems.length; i++) {
-        const f = allItems[i];
-        if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+    if (inFlightDraw && inFlightDraw.length && map.foodItems) {
+      for (let fi = 0; fi < inFlightDraw.length; fi++) {
+        const f = map.foodItems[inFlightDraw[fi]];
+        if (!foodInFlightItemDrawn(f)) continue;
         if (itemFilter && !itemFilter(f)) continue;
-        if (f.playerSpit) continue;
-        if (f.kind === 'banana' || f.kind === 'coconut') continue;
+        if (foodFruitDrawsOnTreeLayer(f)) continue;
         const spec = FOOD_KINDS[f.kind];
         if (!spec) continue;
         const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
@@ -6430,14 +8786,14 @@ const FoodSystem = {
     const kindsNeeded = new Set();
     for (let i = 0; i < items.length; i++) {
       const f = items[i];
-      if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+      if (!foodInFlightItemDrawn(f)) continue;
       if (itemFilter && !itemFilter(f)) continue;
       kindsNeeded.add(f.kind);
     }
     FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
     for (let i = 0; i < items.length; i++) {
       const f = items[i];
-      if (!f || !f.active || f.landed || f.spawnStartMs == null) continue;
+      if (!foodInFlightItemDrawn(f)) continue;
       if (itemFilter && !itemFilter(f)) continue;
       const spec = FOOD_KINDS[f.kind];
       if (!spec) continue;
@@ -6467,32 +8823,69 @@ const FoodSystem = {
     FoodImages.request('banana');
     FoodImages.request('coconut');
 
-    if (!indices) return;
-    for (let di = 0; di < indices.length; di++) {
-      const f = map.foodItems[indices[di]];
-      if (!f || !f.active) continue;
-      if (f.kind !== 'banana' && f.kind !== 'coconut') continue;
-      const spec = FOOD_KINDS[f.kind];
-      const pr = getFoodWorldRadiusPx(ts, timeSec, f, spec);
-      if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
-      const sx = (f.x - camX) * scale + screenW / 2;
-      const sy = (f.y - camY) * scale + screenH / 2;
-      const sr = pr * scale;
-      const img = FoodImages.getForTier(f.kind, playerTier);
-      if (img && img.width > 0) {
-        const ang = f.drawAngleRad != null ? f.drawAngleRad : 0;
-        ctx.save();
-        ctx.translate(sx, sy);
-        ctx.rotate(ang);
-        ctx.drawImage(img, -sr, -sr, sr * 2, sr * 2);
-        ctx.restore();
-      } else {
-        ctx.fillStyle = '#FFD700';
-        ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx.fill();
+    if (indices) {
+      for (let di = 0; di < indices.length; di++) {
+        const f = map.foodItems[indices[di]];
+        if (!f || !f.active || f.mouthPull) continue;
+        if (!foodFruitDrawsOnTreeLayer(f)) continue;
+        const spec = FOOD_KINDS[f.kind];
+        if (!spec) continue;
+        const pr = getFoodWorldRadiusPx(ts, timeSec, f, spec);
+        if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
+        foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
       }
     }
+  },
+
+  drawTreeFruitMouthPullOverlays(ctx, map, camera, timeSec, playerTier, opts) {
+    const items = map.foodItems;
+    if (!items || !items.length) return;
+    const ts = map.tileSize;
+    const scale = camera.scale;
+    const camX = Math.round(camera.x * 1e4) / 1e4;
+    const camY = Math.round(camera.y * 1e4) / 1e4;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const left = camX - screenW / 2 / scale;
+    const top = camY - screenH / 2 / scale;
+    const right = camX + screenW / 2 / scale;
+    const bottom = camY + screenH / 2 / scale;
+    const pullPlayer =
+      typeof game !== 'undefined' && game.player && !game.player._died ? game.player : null;
+    const belowPlayerOnly = opts && opts.belowPlayerOnly;
+    const abovePlayerOnly = opts && opts.abovePlayerOnly;
+    const kindsNeeded = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || !f.mouthPull) continue;
+      if (!foodFruitDrawsOnTreeLayer(f)) continue;
+      if (foodMouthPullProgress(f, performance.now()) >= 1) continue;
+      const inside = foodTreeFruitMouthPullInsidePlayerContour(f, pullPlayer, map, timeSec);
+      if (belowPlayerOnly && !inside) continue;
+      if (abovePlayerOnly && inside) continue;
+      kindsNeeded.add(f.kind);
+    }
+    if (!kindsNeeded.size) return;
+    FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || !f.mouthPull) continue;
+      if (!foodFruitDrawsOnTreeLayer(f)) continue;
+      const nowMs = performance.now();
+      if (foodMouthPullProgress(f, nowMs) >= 1) continue;
+      const inside = foodTreeFruitMouthPullInsidePlayerContour(f, pullPlayer, map, timeSec);
+      if (belowPlayerOnly && !inside) continue;
+      if (abovePlayerOnly && inside) continue;
+      const spec = FOOD_KINDS[f.kind];
+      if (!spec) continue;
+      const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
+      if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
+      foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
+    }
+  },
+
+  spawnWhaleDiveBurstFood(map, player, nowMs) {
+    foodSpawnWhaleDiveBurstFood(map, player, nowMs);
   },
 
   drawMushroomBushes(ctx, map, camera, timeSec, left, top, right, bottom, opts, playerTier) {
@@ -6515,7 +8908,7 @@ const FoodSystem = {
       if (mb.x + extent < left || mb.x - extent > right || mb.y + extent < top || mb.y - extent > bottom) {
         continue;
       }
-      if (bush) {
+      if (bush && !mb._eatPull) {
         drawScaledBushLayout(ctx, bush, camera, timeSec, left, top, right, bottom, MUSHROOM_BUSH_CIRCLE_RGBA);
       }
       const mushKind =
@@ -6528,7 +8921,9 @@ const FoodSystem = {
           : FoodImages.get(mushKind) || FoodImages.get('mushroom_red');
       const sx = (mb.x - camX) * scale + screenW / 2;
       const sy = (mb.y - camY) * scale + screenH / 2;
-      drawMushroomBushIcon(ctx, sx, sy, ts, scale, mushImg);
+      const drawNowMs = performance.now();
+      drawMushroomBushIcon(ctx, sx, sy, ts, scale, mushImg, mb, drawNowMs);
+      if (!mb._eatPull) drawMushroomBushHealthBar(ctx, sx, sy, ts, scale, mb);
     }
   },
 
@@ -6646,89 +9041,54 @@ const FoodSystem = {
     });
     item._noPickupUntil = spawnMs + timing.totalMs + pickupDelay;
     map.foodItems.push(item);
+    const idx = map.foodItems.length - 1;
+    foodRegisterInFlight(map, idx);
+    if (foodRemoveItemIfInsideHill(map, idx, item, ts, 0)) return true;
     return true;
   },
 
+  ejectPlayerFromSolidObstacles(map, player) {
+    foodEjectPlayerFromSolidObstacles(map, player);
+  },
+
+  getSolidObstaclePush(map, player) {
+    return foodSolidObstaclePush(map, player);
+  },
+
   consumeOverlapping(map, player, timeSec, spriteMeta, nowMs) {
+    if (typeof playerIsDiving === 'function' && playerIsDiving(player)) return;
+    foodGridEnsure(map);
     const ts = map.tileSize;
     const px = player.x;
     const py = player.y;
-    const playerInnerR = foodPlayerBodyRadiusWorld(player, ts);
-    const margin = playerInnerR + TILE_SIZE * 2;
+    const playerContourR = foodPlayerContourRadiusWorld(player, ts);
+    const margin = playerContourR + TILE_SIZE * 2;
     const left = px - margin;
     const right = px + margin;
     const top = py - margin;
     const bottom = py + margin;
     const indices = foodQueryIndices(map, left, top, right, bottom);
-    if (!indices) return;
+    if (!indices || !indices.length) return;
     const nowEat = nowMs != null ? nowMs : performance.now();
 
     const playerTier = foodPlayerFeatureTier(player);
-    let waterDropGain = 0;
 
     for (let i = 0; i < indices.length; i++) {
       const f = map.foodItems[indices[i]];
-      if (!f || !f.active || !f.landed) continue;
+      if (!f || !f.active || !f.landed || f.mouthPull) continue;
       if (f.playerSpit && f._noPickupUntil != null && nowEat < f._noPickupUntil) continue;
-      const spec = FOOD_KINDS[f.kind];
-      if (!spec) continue;
       if (!foodCanConsumeByTier(f.kind, playerTier)) continue;
+      if (foodIsDestructibleFoodWithHealth(f)) continue;
       const foodR = foodKindRadiusPx(map, f.kind);
-      const eatDist = 0.9 * (foodR + playerInnerR);
+      const eatDist = foodR + playerContourR;
       const eatDistSq = eatDist * eatDist;
       const dx = f.x - px;
       const dy = f.y - py;
       if (dx * dx + dy * dy > eatDistSq) continue;
 
-      if (typeof grantFoodXp === 'function') grantFoodXp(player, f.kind);
-      else {
-        const def = FOOD_TYPES[spec.xpKey];
-        const xpGain = def ? def.xp : 3;
-        if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xpGain);
-        else if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xpGain);
-        else {
-          player.xp += xpGain;
-          if (typeof player.updateFromAnimal === 'function') player.updateFromAnimal();
-          if (typeof checkPendingUpgrade === 'function') checkPendingUpgrade();
-        }
+      if (foodBeginMouthPull(map, indices[i], nowEat)) {
+        map.foodItems[indices[i]]._mouthPullPlayer = player;
       }
-      if (f.kind === 'water_drop') {
-        waterDropGain +=
-          typeof WATER_DROP_DELTA !== 'undefined' ? WATER_DROP_DELTA : 10;
-      }
-      if (f.riverStream) {
-        const band = foodRiverStreamBandById(map, f.riverStream);
-        if (band) foodRespawnRiverStreamItemAtHead(map, f, band, indices[i]);
-        continue;
-      }
-      f.active = false;
-      foodGridRemoveItem(map, indices[i]);
-      if (foodIsSourceAttachedItem(f)) {
-        foodScheduleSourceRegen(map, f, nowEat, spec);
-      } else if (foodIsMudCarrotItem(f)) {
-        map._foodMudCarrotPending.push(f);
-        foodScheduleMudCarrotRespawnDelay(map, nowEat);
-      } else if (foodIsMudMushroomItem(f)) {
-        f._mudIndex = foodParseMudMushGroupId(f.groupId);
-        f._mudMushKind = f.kind;
-        map._foodMudCarrotPending.push(f);
-        foodScheduleMudCarrotRespawnDelay(map, nowEat);
-      } else if (foodIsIslandItem(f)) {
-        const ref = foodParseIslandGroupId(f.groupId);
-        if (ref) {
-          f._islandLakeIndex = ref.lakeIndex;
-          f._islandIslandIndex = ref.islandIndex;
-        }
-        map._foodIslandPending.push(f);
-        foodScheduleIslandRespawnDelay(map, nowEat);
-      } else {
-        map._foodPovPendingSlots.push(f);
-        foodSchedulePovRespawnDelay(map, nowEat);
-      }
-    }
-
-    if (waterDropGain > 0 && typeof playerApplyWaterDropGain === 'function') {
-      playerApplyWaterDropGain(player, waterDropGain);
     }
   },
 
@@ -6737,6 +9097,7 @@ const FoodSystem = {
   },
 
   processHealingStoneContactForPlayer(map, player, nowMs, dt) {
+    if (typeof playerIsDiving === 'function' && playerIsDiving(player)) return;
     foodProcessHealingStoneContact(map, player, nowMs, dt);
   }
 };

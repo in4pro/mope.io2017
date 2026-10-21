@@ -31,7 +31,7 @@ const LAND_ANIMALS = {
   fox: { tier: 6, xp: 2100, speed: 1.4, color: '#FF4500', size: 22, ability: 'pull_hole' },
   zebra: { tier: 7, xp: 4200, speed: 1.35, color: '#F5F5F5', size: 28, ability: 'kick' },
   donkey: { tier: 7, xp: 4200, speed: 1.3, color: '#A0522D', size: 26, ability: 'back_kick' },
-  cheetah: { tier: 8, xp: 7900, speed: 1.5, color: '#F4A460', size: 30, ability: 'boost' },
+  cheetah: { tier: 8, xp: 7900, speed: 1.5, color: '#F4A460', size: 30, ability: 'extra_boost' },
   lion: { tier: 9, xp: 15000, speed: 1.45, color: '#CD853F', size: 36, ability: 'roar' },
   gorilla: { tier: 9, xp: 15000, speed: 1.35, color: '#2F4F4F', size: 34, ability: 'throw' },
   bear: { tier: 10, xp: 28500, speed: 1.4, color: '#8B4513', size: 42, ability: 'claw' },
@@ -48,9 +48,9 @@ const LAND_ANIMALS = {
 // Ocean animals — base size / POV match land counterpart on the same tier (see animals.md)
 const OCEAN_ANIMALS = {
   shrimp: { tier: 1, xp: 0, speed: 1, color: '#FF7F50', size: 12, ability: 'sprint_injured' },
-  trout: { tier: 2, xp: 50, speed: 1.15, color: '#4682B4', size: 14, ability: 'sprint' },
+  trout: { tier: 2, xp: 50, speed: 1.15, color: '#4682B4', size: 14, ability: 'extra_boost' },
   crab: { tier: 3, xp: 200, speed: 1.1, color: '#DC143C', size: 18, ability: 'shell' },
-  seahorse: { tier: 4, xp: 450, speed: 1.25, color: '#FF69B4', size: 20, ability: 'boost' },
+  seahorse: { tier: 4, xp: 450, speed: 1.25, color: '#FF69B4', size: 20, ability: 'extra_boost' },
   squid: { tier: 5, xp: 1000, speed: 1.2, color: '#4B0082', size: 24, ability: 'ink' },
   jellyfish: { tier: 6, xp: 2100, speed: 1.1, color: '#E6E6FA', size: 22, ability: 'sting' },
   turtle: { tier: 7, xp: 4200, speed: 1.1, color: '#228B22', size: 28, ability: 'shell' },
@@ -74,7 +74,7 @@ const ARCTIC_ANIMALS = {
   arctic_fox: { tier: 6, xp: 2100, speed: 1.35, color: '#E6E6FA', size: 22, ability: 'pull_hole' },
   muskox: { tier: 7, xp: 4200, speed: 1.4, color: '#4A4A4A', size: 28, ability: 'dash' },
   wolf: { tier: 8, xp: 7900, speed: 1.4, color: '#C0C0C0', size: 30, ability: 'roar' },
-  snow_leopard: { tier: 9, xp: 15000, speed: 1.45, color: '#E6E6FA', size: 30, ability: 'boost' },
+  snow_leopard: { tier: 9, xp: 15000, speed: 1.45, color: '#E6E6FA', size: 30, ability: 'extra_boost' },
   walrus: { tier: 10, xp: 28500, speed: 1.3, color: '#808080', size: 42, ability: 'slide' },
   polar_bear: { tier: 11, xp: 54000, speed: 1.35, color: '#F5F5F5', size: 42, ability: 'claw' },
   wolverine: { tier: 12, xp: 105000, speed: 1.4, color: '#2F4F4F', size: 50, ability: 'roar' },
@@ -172,7 +172,7 @@ function foodEdibleImagePath(basePath) {
 
 /** XP granted by berry/plankton by player tier (tiers 15–16 share the top value). */
 function getBerryPlanktonXp(tier) {
-  if (tier <= 6) return 1;
+  if (tier <= 6) return 1 + Math.floor(Math.random() * 3);
   if (tier <= 10) return 10;
   if (tier <= 14) return 25;
   return 100;
@@ -293,9 +293,10 @@ const PLAYER_CONTOUR_DIAMETER_OFFSET_PX = 10;
 /** Pulse adds this many diameter px at peak (500×500 ref). */
 const PLAYER_CONTOUR_DIAMETER_PULSE_PX = 4;
 const MOUSE_CONTOUR_PULSE_HZ = 0.5;
-/** Ring thickness in world px: mouse–pig (tier ≤3) vs mole and above. */
+/** Ring thickness in world px: mouse–pig (tier ≤3) vs mole and above (grows a bit with tier). */
 const PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD = 5;
 const PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD = 7;
+const PLAYER_CONTOUR_RING_THICKNESS_PER_TIER = 0.32;
 const PIG_ANIMAL_TIER = 3;
 /** Pulse adds this much world px to ring thickness at peak (0 = fixed 5 px ring). */
 const PLAYER_CONTOUR_RING_PULSE_WORLD = 0;
@@ -304,6 +305,12 @@ const MOUSE_CONTOUR_DIAMETER_MIN_PX =
   PLAYER_BODY_DIAMETER_REF_PX + PLAYER_CONTOUR_DIAMETER_OFFSET_PX;
 const MOUSE_CONTOUR_DIAMETER_MAX_PX =
   MOUSE_CONTOUR_DIAMETER_MIN_PX + PLAYER_CONTOUR_DIAMETER_PULSE_PX;
+/** Deer ring nudge: 1 sprite px down-left (opposite of the original up-right shift). */
+const DEER_CONTOUR_RING_OFFSET_SPRITE_PX = { x: -1, y: 1 };
+
+function getPlayerContourRingOffsetSpritePx(animal) {
+  return animal === 'deer' ? DEER_CONTOUR_RING_OFFSET_SPRITE_PX : { x: 0, y: 0 };
+}
 
 function computePlayerContourPulseT(timeSec) {
   const t = timeSec != null ? timeSec : performance.now() / 1000;
@@ -344,21 +351,21 @@ function getPlayerBodyRadiusWorld(animal, visualTileScale, imgHeight) {
   return (bodyDiam / 2) * drawScaleWorld;
 }
 
-function getPlayerContourRingThicknessWorld(timeSec, animal) {
-  const pulse = computePlayerContourPulseT(timeSec);
+function getPlayerContourRingThicknessBase(animal) {
   const tier = animal ? getAnimalConfigTier(animal) : 1;
-  const base =
-    tier > PIG_ANIMAL_TIER
-      ? PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD
-      : PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD;
-  return base + PLAYER_CONTOUR_RING_PULSE_WORLD * pulse;
+  if (tier <= PIG_ANIMAL_TIER) return PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD;
+  return (
+    PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD +
+    Math.max(0, tier - (PIG_ANIMAL_TIER + 1)) * PLAYER_CONTOUR_RING_THICKNESS_PER_TIER
+  );
+}
+
+function getPlayerContourRingThicknessWorld(timeSec, animal) {
+  return getPlayerContourRingThicknessBase(animal) + PLAYER_CONTOUR_RING_PULSE_WORLD * computePlayerContourPulseT(timeSec);
 }
 
 function getPlayerContourRingThicknessScreenPx(animal, timeSec) {
-  const tier = animal ? getAnimalConfigTier(animal) : 1;
-  return tier > PIG_ANIMAL_TIER
-    ? PLAYER_CONTOUR_RING_THICKNESS_AFTER_PIG_WORLD
-    : PLAYER_CONTOUR_RING_THICKNESS_EARLY_WORLD;
+  return getPlayerContourRingThicknessBase(animal);
 }
 
 function getPlayerContourOuterRadiusWorld(animal, visualTileScale, imgHeight, timeSec) {

@@ -271,6 +271,39 @@ function seededRandom(seed) {
   };
 }
 
+/** Max world radius from lake center for draw culling (boundary pulse, inners, edge blobs). */
+function lavaLakeDrawCoverageRadiusPx(lake, ts) {
+  const boundaryR = lake.boundaryRadius != null ? lake.boundaryRadius : lake.w / 2 + ts * 0.2;
+  let m = boundaryR + 8;
+  const inner = lake.innerCircles;
+  if (inner && inner.length) {
+    for (let i = 0; i < inner.length; i++) {
+      const c = inner[i];
+      const d = Math.hypot(c.x - lake.x, c.y - lake.y) + c.w / 2 * 1.05;
+      if (d > m) m = d;
+    }
+  }
+  const edges = lake.edgeCircles;
+  if (edges && edges.length) {
+    for (let i = 0; i < edges.length; i++) {
+      const c = edges[i];
+      const d = Math.hypot(c.x - lake.x, c.y - lake.y) + 25;
+      if (d > m) m = d;
+    }
+  }
+  return m;
+}
+
+function worldDiscInView(cx, cy, radiusPx, left, top, right, bottom) {
+  if (radiusPx <= 0) return false;
+  return (
+    cx + radiusPx >= left &&
+    cx - radiusPx <= right &&
+    cy + radiusPx >= top &&
+    cy - radiusPx <= bottom
+  );
+}
+
 // Baked lake data — user tile coords (bottom-left origin); positions relative to rivers, arctic, map size as before
 let BAKED_LAKE_DATA = null;
 
@@ -1563,6 +1596,311 @@ function getHillBumps(hill) {
     return hill._singleBumpRef;
   }
   return EMPTY_HILL_BUMPS;
+}
+
+/** Slide a circle from→to along hill/food discs. If two discs leave no gap, stay still. */
+function slideCircleAgainstBodies(fromX, fromY, toX, toY, radius, bodies, eps) {
+  const e = eps != null ? eps : 0.2;
+  if (!bodies || !bodies.length) return { x: toX, y: toY, pinched: false };
+
+  function gather(x, y) {
+    const hits = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const dx = x - b.x;
+      const dy = y - b.y;
+      const d = Math.hypot(dx, dy);
+      const minSep = b.r + radius + e;
+      if (d >= minSep - 1e-8) continue;
+      const nx = d < 1e-6 ? 1 : dx / d;
+      const ny = d < 1e-6 ? 0 : dy / d;
+      hits.push({ b, nx, ny, minSep, pen: minSep - d });
+    }
+    return hits;
+  }
+
+  function isPinched(hits) {
+    if (hits.length < 2) return false;
+    for (let i = 0; i < hits.length; i++) {
+      for (let j = i + 1; j < hits.length; j++) {
+        const a = hits[i].b;
+        const c = hits[j].b;
+        const gap = Math.hypot(a.x - c.x, a.y - c.y) - a.r - c.r;
+        if (gap < 2 * radius + 2 * e - 0.75) return true;
+      }
+    }
+    return false;
+  }
+
+  function projectOut(x, y, hits) {
+    let px = x;
+    let py = y;
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      const dx = px - h.b.x;
+      const dy = py - h.b.y;
+      const d = Math.hypot(dx, dy);
+      if (d < 1e-6) {
+        px = h.b.x + h.minSep;
+        py = h.b.y;
+        continue;
+      }
+      if (d < h.minSep) {
+        const s = h.minSep / d;
+        px = h.b.x + dx * s;
+        py = h.b.y + dy * s;
+      }
+    }
+    return { x: px, y: py };
+  }
+
+  let sx = fromX;
+  let sy = fromY;
+  let startHits = gather(sx, sy);
+  if (isPinched(startHits)) {
+    const escapeHits = gather(toX, toY);
+    if (!isPinched(escapeHits)) {
+      let x = toX;
+      let y = toY;
+      if (escapeHits.length) {
+        const p = projectOut(x, y, escapeHits);
+        x = p.x;
+        y = p.y;
+      }
+      return { x, y, pinched: false };
+    }
+    return { x: fromX, y: fromY, pinched: true };
+  }
+  if (startHits.length) {
+    const p = projectOut(sx, sy, startHits);
+    sx = p.x;
+    sy = p.y;
+    startHits = gather(sx, sy);
+    if (isPinched(startHits)) return { x: fromX, y: fromY, pinched: true };
+  }
+
+  let vx = toX - fromX;
+  let vy = toY - fromY;
+  for (let iter = 0; iter < 5; iter++) {
+    const hits = gather(sx, sy);
+    if (isPinched(hits)) return { x: fromX, y: fromY, pinched: true };
+    let clipped = false;
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      const vn = vx * h.nx + vy * h.ny;
+      if (vn < 0) {
+        vx -= h.nx * vn;
+        vy -= h.ny * vn;
+        clipped = true;
+      }
+    }
+    if (!clipped) break;
+  }
+
+  let x = sx + vx;
+  let y = sy + vy;
+  let endHits = gather(x, y);
+  if (isPinched(endHits)) return { x: fromX, y: fromY, pinched: true };
+  if (endHits.length) {
+    const p = projectOut(x, y, endHits);
+    x = p.x;
+    y = p.y;
+    if (isPinched(gather(x, y))) return { x: fromX, y: fromY, pinched: true };
+  }
+  return { x, y, pinched: false };
+}
+
+/** Keep only motion that is not into contact discs. Never steps into a surface then snaps back. */
+function clipDisplacementAgainstBodies(x, y, dx, dy, radius, bodies, eps) {
+  const e = eps != null ? eps : 0.2;
+  if (!bodies || !bodies.length) return { dx, dy, pinched: false };
+
+  function gather(px, py) {
+    const hits = [];
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const ox = px - b.x;
+      const oy = py - b.y;
+      const d = Math.hypot(ox, oy);
+      const minSep = b.r + radius + e;
+      if (d >= minSep - 1e-8) continue;
+      const nx = d < 1e-6 ? 1 : ox / d;
+      const ny = d < 1e-6 ? 0 : oy / d;
+      hits.push({ b, nx, ny, minSep });
+    }
+    return hits;
+  }
+
+  function isPinched(hits) {
+    if (hits.length < 2) return false;
+    for (let i = 0; i < hits.length; i++) {
+      for (let j = i + 1; j < hits.length; j++) {
+        const a = hits[i].b;
+        const c = hits[j].b;
+        const gap = Math.hypot(a.x - c.x, a.y - c.y) - a.r - c.r;
+        if (gap < 2 * radius + 2 * e - 0.75) return true;
+      }
+    }
+    return false;
+  }
+
+  const hits = gather(x, y);
+  const pinched = isPinched(hits);
+  let vx = dx;
+  let vy = dy;
+  for (let iter = 0; iter < 6; iter++) {
+    let clipped = false;
+    for (let i = 0; i < hits.length; i++) {
+      const h = hits[i];
+      const vn = vx * h.nx + vy * h.ny;
+      if (vn < 0) {
+        vx -= h.nx * vn;
+        vy -= h.ny * vn;
+        clipped = true;
+      }
+    }
+    if (!clipped) break;
+  }
+
+  if (pinched) {
+    return { dx: vx, dy: vy, pinched: true };
+  }
+
+  const mag2 = vx * vx + vy * vy;
+  if (mag2 > 1e-10 && bodies.length) {
+    let bestT = 1;
+    let hitN = null;
+    for (let i = 0; i < bodies.length; i++) {
+      const b = bodies[i];
+      const minSep = b.r + radius + e;
+      const relx = x - b.x;
+      const rely = y - b.y;
+      const a = mag2;
+      const bb = 2 * (relx * vx + rely * vy);
+      const c = relx * relx + rely * rely - minSep * minSep;
+      const disc = bb * bb - 4 * a * c;
+      if (disc < 0) continue;
+      const t = (-bb - Math.sqrt(disc)) / (2 * a);
+      if (t >= 0 && t < bestT) {
+        bestT = t;
+        const hx = relx + vx * t;
+        const hy = rely + vy * t;
+        const hd = Math.hypot(hx, hy);
+        hitN = hd < 1e-6 ? { nx: 1, ny: 0 } : { nx: hx / hd, ny: hy / hd };
+      }
+    }
+    if (bestT < 1 && hitN) {
+      const tStop = Math.max(0, bestT - 0.001);
+      let rx = vx * (1 - tStop);
+      let ry = vy * (1 - tStop);
+      const vn = rx * hitN.nx + ry * hitN.ny;
+      if (vn < 0) {
+        rx -= hitN.nx * vn;
+        ry -= hitN.ny * vn;
+      }
+      vx = vx * tStop + rx;
+      vy = vy * tStop + ry;
+    }
+    const endHits = gather(x + vx, y + vy);
+    if (endHits.length) {
+      let ex = x + vx;
+      let ey = y + vy;
+      for (let i = 0; i < endHits.length; i++) {
+        const h = endHits[i];
+        const ox = ex - h.b.x;
+        const oy = ey - h.b.y;
+        const d = Math.hypot(ox, oy);
+        if (d < 1e-6) {
+          ex = h.b.x + h.minSep;
+          ey = h.b.y;
+        } else if (d < h.minSep) {
+          const s = h.minSep / d;
+          ex = h.b.x + ox * s;
+          ey = h.b.y + oy * s;
+        }
+      }
+      vx = ex - x;
+      vy = ey - y;
+    }
+  }
+  return { dx: vx, dy: vy, pinched };
+}
+
+function circlePinchedByBodies(x, y, radius, bodies, eps) {
+  const e = eps != null ? eps : 0.2;
+  if (!bodies || !bodies.length) return false;
+  const hits = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
+    const d = Math.hypot(x - b.x, y - b.y);
+    if (d < b.r + radius + e) hits.push(b);
+  }
+  if (hits.length < 2) return false;
+  for (let i = 0; i < hits.length; i++) {
+    for (let j = i + 1; j < hits.length; j++) {
+      const a = hits[i];
+      const c = hits[j];
+      const gap = Math.hypot(a.x - c.x, a.y - c.y) - a.r - c.r;
+      if (gap < 2 * radius + 2 * e - 0.75) return true;
+    }
+  }
+  return false;
+}
+
+/** Hills that belong to at least one too-small gap around this circle. */
+function getHillPinchHills(x, y, radius, bodies, eps) {
+  const e = eps != null ? eps : 0.2;
+  if (!bodies || !bodies.length) return [];
+  const hits = [];
+  for (let i = 0; i < bodies.length; i++) {
+    const b = bodies[i];
+    const d = Math.hypot(x - b.x, y - b.y);
+    if (d < b.r + radius + e) hits.push(b);
+  }
+  if (hits.length < 2) return [];
+  const marked = [];
+  for (let i = 0; i < hits.length; i++) {
+    for (let j = i + 1; j < hits.length; j++) {
+      const a = hits[i];
+      const c = hits[j];
+      const gap = Math.hypot(a.x - c.x, a.y - c.y) - a.r - c.r;
+      if (gap >= 2 * radius + 2 * e - 0.75) continue;
+      if (marked.indexOf(a) < 0) marked.push(a);
+      if (marked.indexOf(c) < 0) marked.push(c);
+    }
+  }
+  return marked;
+}
+
+/** True if this step gets closer to any hill in the pinch. */
+function movementTowardHillPinch(x, y, dx, dy, radius, bodies, eps) {
+  const hills = getHillPinchHills(x, y, radius, bodies, eps);
+  if (hills.length < 2) return false;
+  for (let i = 0; i < hills.length; i++) {
+    const b = hills[i];
+    const d0 = Math.hypot(x - b.x, y - b.y);
+    const d1 = Math.hypot(x + dx - b.x, y + dy - b.y);
+    if (d1 < d0 - 0.01) return true;
+  }
+  return false;
+}
+
+function facingTowardHillPinch(x, y, angle, radius, bodies, eps) {
+  const fx = Math.cos(angle + Math.PI / 2);
+  const fy = Math.sin(angle + Math.PI / 2);
+  const hills = getHillPinchHills(x, y, radius, bodies, eps);
+  if (hills.length < 2) return false;
+  const pair = hills.slice().sort((a, b) => {
+    return Math.hypot(x - a.x, y - a.y) - Math.hypot(x - b.x, y - b.y);
+  }).slice(0, 2);
+  let closer = 0;
+  for (let i = 0; i < pair.length; i++) {
+    const b = pair[i];
+    const d0 = Math.hypot(x - b.x, y - b.y);
+    const d1 = Math.hypot(x + fx * 24 - b.x, y + fy * 24 - b.y);
+    if (d1 < d0 - 0.01) closer += 1;
+  }
+  return closer >= 1;
 }
 
 function serializeHillsForCache(hills) {
@@ -3929,6 +4267,25 @@ function planktonSpawnerCenterInViewBounds(sp, vb) {
  * candidates within WATER_PELLET_MIN_ARC_SEP_TILES of any landed pellet (arc on this ring vs
  * same-spot pellets; center distance vs other spots).
  */
+function waterPelletRemoveIfInsideHill(map, pel, timeSec, nowMs) {
+  if (!map || !pel || !pel.active) return false;
+  if (typeof map.isPointNearHillOrRock !== 'function') return false;
+  const ts = map.tileSize;
+  const r = getWaterPelletWorldRadiusPx(ts, timeSec != null ? timeSec : 0, pel);
+  if (!map.isPointNearHillOrRock(pel.x, pel.y, r)) return false;
+  pel.active = false;
+  const rq = map._waterPelletRegenQueue;
+  if (rq) {
+    const wasEmpty = rq.length === 0;
+    rq.push(pel);
+    if (wasEmpty) {
+      const t = nowMs != null ? nowMs : performance.now();
+      map._waterPelletNextRegenMs = t + WATER_PELLET_REGEN_DELAY_MS;
+    }
+  }
+  return true;
+}
+
 function pickWaterPelletRingTarget(map, ws, spotIndex, existingPellets) {
   const ts = map.tileSize;
   const R = ws.radius;
@@ -4679,6 +5036,7 @@ class GameMap {
       trySaveResourceSpawnersToCache(this, this.berrySpawners, this.planktonSpawners);
     }
     this.planktonSpawnerPellets = [];
+    this._buildBerryPlanktonSpawnerSpatialIndex();
     if (typeof FoodSystem !== 'undefined') FoodSystem.init(this);
   }
 
@@ -4869,6 +5227,87 @@ class GameMap {
     return out;
   }
 
+  /** Spatial index for berry/plankton spawners — avoids scanning every spawner each draw / hill obstacle build. */
+  _buildCircleListSpatialIndex(list, getX, getY, getRadiusPx) {
+    if (!list || !list.length) {
+      list._spatial = null;
+      return;
+    }
+    const CELL = this._hillCell || 1000;
+    const cols = Math.max(1, Math.ceil(this.width / CELL));
+    const rows = Math.max(1, Math.ceil(this.height / CELL));
+    const grid = new Array(cols * rows);
+    for (let i = 0; i < grid.length; i++) grid[i] = [];
+    for (let si = 0; si < list.length; si++) {
+      const item = list[si];
+      const cx = getX(item);
+      const cy = getY(item);
+      const cullR = getRadiusPx(item);
+      const ix0 = Math.max(0, Math.floor((cx - cullR) / CELL));
+      const ix1 = Math.min(cols - 1, Math.floor((cx + cullR) / CELL));
+      const iy0 = Math.max(0, Math.floor((cy - cullR) / CELL));
+      const iy1 = Math.min(rows - 1, Math.floor((cy + cullR) / CELL));
+      for (let iy = iy0; iy <= iy1; iy++) {
+        for (let ix = ix0; ix <= ix1; ix++) {
+          grid[ix + iy * cols].push(si);
+        }
+      }
+    }
+    list._spatial = { CELL, cols, rows, grid };
+  }
+
+  _buildBerryPlanktonSpawnerSpatialIndex() {
+    const cullR = (sp) => resourceSpawnerCoverageRadiusPx(sp) * (1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA);
+    this._buildCircleListSpatialIndex(
+      this.berrySpawners,
+      (sp) => sp.cx,
+      (sp) => sp.cy,
+      cullR
+    );
+    this._buildCircleListSpatialIndex(
+      this.planktonSpawners,
+      (sp) => sp.cx,
+      (sp) => sp.cy,
+      cullR
+    );
+  }
+
+  /** Spawners whose footprint may intersect a world rectangle (uses spatial buckets when built). */
+  _getCircleListForViewport(list, left, top, right, bottom, getCullRadiusPx) {
+    if (!list || !list.length) return list;
+    const meta = list._spatial;
+    if (!meta) return list;
+    const { CELL, cols, rows, grid } = meta;
+    const ix0 = Math.max(0, Math.floor(left / CELL) - 1);
+    const ix1 = Math.min(cols - 1, Math.floor(right / CELL) + 1);
+    const iy0 = Math.max(0, Math.floor(top / CELL) - 1);
+    const iy1 = Math.min(rows - 1, Math.floor(bottom / CELL) + 1);
+    const out = [];
+    const seen = new Set();
+    for (let iy = iy0; iy <= iy1; iy++) {
+      for (let ix = ix0; ix <= ix1; ix++) {
+        const bucket = grid[ix + iy * cols];
+        for (let k = 0; k < bucket.length; k++) {
+          const si = bucket[k];
+          if (seen.has(si)) continue;
+          seen.add(si);
+          const sp = list[si];
+          const cullR = getCullRadiusPx(sp);
+          if (
+            sp.cx + cullR < left ||
+            sp.cx - cullR > right ||
+            sp.cy + cullR < top ||
+            sp.cy - cullR > bottom
+          ) {
+            continue;
+          }
+          out.push(sp);
+        }
+      }
+    }
+    return out;
+  }
+
   isWater(x, y) {
     const b = this.getBiome(x, y);
     return b === BIOMES.OCEAN || b === BIOMES.LAKE || b === BIOMES.RIVER;
@@ -5041,11 +5480,12 @@ class GameMap {
   getRiverCurrent(x, y, isDashing = false) {
     if (this.getBiome(x, y) === BIOMES.LAKE) return { vx: 0, vy: 0 };
     if (!this.isInRiver(x, y)) return { vx: 0, vy: 0 };
+    if (this.isPointOnHillOrRock(x, y, true)) return { vx: 0, vy: 0 };
     const ts = this.tileSize;
     const RIVER_IMG_H = MAP_CONFIG.riverImgH;
     const UPPER_TY = this.tilesH - 1 - MAP_CONFIG.upperRiverOffset - RIVER_TY_SHIFT;
     const LOWER_TY = this.tilesH - 1 - MAP_CONFIG.lowerRiverOffset + RIVER_TY_SHIFT;
-    const CURRENT_SPEED = ts * (isDashing ? 0.65 : 2.2);
+    const CURRENT_SPEED = ts * (isDashing ? 0.55 : 1.7);
     const riverYUpper = UPPER_TY * ts;
     const riverYLower = LOWER_TY * ts;
     if (y >= riverYUpper && y <= riverYUpper + RIVER_IMG_H) return { vx: CURRENT_SPEED, vy: 0 };
@@ -5222,14 +5662,65 @@ class GameMap {
   /**
    * Keep a circle from overlapping hills/rocks and resource spawner main disks.
    */
-  resolveCircleHillCollision(x, y, radiusPx, hillOpts) {
-    const r = radiusPx;
-    return this._resolveHillCollisionPasses(
-      x,
-      y,
-      (px, py) => [{ x: px, y: py, r }],
+  collectHillBodiesNear(x, y, radiusPx, hillOpts) {
+    const skipNonRock = hillOpts && hillOpts.skipNonRockHills;
+    const skipRocks = hillOpts && hillOpts.skipRocks;
+    const nearR = Math.max(220, (radiusPx || 0) + 180);
+    const near = this._getHillsNearPoint(x, y, nearR);
+    const bodies = [];
+    for (let hi = 0; hi < near.length; hi++) {
+      const hill = near[hi];
+      const parts = [{ x: hill.x, y: hill.y, r: hill.radius, isRock: !!hill.isRock }];
+      const bumps = getHillBumps(hill);
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        parts.push({ x: b.x, y: b.y, r: b.radius, isRock: !!b.isRock });
+      }
+      for (let bi = 0; bi < parts.length; bi++) {
+        const body = parts[bi];
+        if (body.isRock && skipRocks) continue;
+        if (!body.isRock && skipNonRock) continue;
+        bodies.push({ x: body.x, y: body.y, r: body.r });
+      }
+    }
+    const reach = nearR;
+    const spawnerLists = [this.berrySpawners, this.planktonSpawners];
+    for (let li = 0; li < spawnerLists.length; li++) {
+      const list = spawnerLists[li];
+      if (!list) continue;
+      for (let si = 0; si < list.length; si++) {
+        const sp = list[si];
+        const r = sp.mainRadiusPx || 0;
+        if (Math.hypot(x - sp.cx, y - sp.cy) > reach + r) continue;
+        bodies.push({ x: sp.cx, y: sp.cy, r });
+      }
+    }
+    return bodies;
+  }
+
+  slideCircleAgainstHills(fromX, fromY, toX, toY, radiusPx, hillOpts) {
+    const mx = (fromX + toX) * 0.5;
+    const my = (fromY + toY) * 0.5;
+    const span = Math.hypot(toX - fromX, toY - fromY) * 0.5 + (radiusPx || 0) + 80;
+    const bodies = this.collectHillBodiesNear(mx, my, span, hillOpts);
+    return slideCircleAgainstBodies(fromX, fromY, toX, toY, radiusPx, bodies);
+  }
+
+  /** One-pass overlap vector (no multi-pass snap). Used for dive-exit shove. */
+  getHillOverlapPush(x, y, radiusPx, hillOpts) {
+    const near = this._getHillsNearPoint(x, y, 900);
+    if (!near.length) return { dx: 0, dy: 0 };
+    const push = this._hillCollisionPushForWorldPoints(
+      [{ x, y, r: radiusPx }],
+      near,
+      0.2,
       hillOpts
     );
+    return { dx: push.totalDx, dy: push.totalDy };
+  }
+
+  resolveCircleHillCollision(x, y, radiusPx, hillOpts) {
+    return this.slideCircleAgainstHills(x, y, x, y, radiusPx, hillOpts);
   }
 
   /**
@@ -5307,6 +5798,27 @@ class GameMap {
     return false;
   }
 
+  /** Like isPointOnHillOrRock, but counts a pad outside the rim (post-dive shove sits just outside). */
+  isPointNearHillOrRock(x, y, padPx) {
+    const pad = padPx > 0 ? padPx : 0;
+    if (!this._hillGrid || !this._hillCell) return false;
+    const near = this._getHillsNearPoint(x, y, 180 + pad);
+    for (let hi = 0; hi < near.length; hi++) {
+      const hill = near[hi];
+      const bodies = [{ x: hill.x, y: hill.y, r: hill.radius, isRock: !!hill.isRock }];
+      const bumps = getHillBumps(hill);
+      for (let bi = 0; bi < bumps.length; bi++) {
+        const b = bumps[bi];
+        bodies.push({ x: b.x, y: b.y, r: b.radius, isRock: !!b.isRock });
+      }
+      for (let bi = 0; bi < bodies.length; bi++) {
+        const body = bodies[bi];
+        if (Math.hypot(x - body.x, y - body.y) < body.r + pad) return true;
+      }
+    }
+    return false;
+  }
+
   initWaterPelletSpawnState() {
     const n = this.waterSpots.length;
     this._waterPelletSpotMax = new Array(n);
@@ -5342,6 +5854,7 @@ class GameMap {
         };
         assignWaterPelletPulseParams(pel);
         pellets.push(pel);
+        waterPelletRemoveIfInsideHill(this, pel, 0, performance.now());
       }
     }
   }
@@ -5412,6 +5925,7 @@ class GameMap {
           pel.landed = true;
           pel.x = pel.targetX;
           pel.y = pel.targetY;
+          waterPelletRemoveIfInsideHill(this, pel, nowMs / 1000, nowMs);
         }
       }
     }
@@ -5646,10 +6160,6 @@ class GameMap {
         : typeof player.getTier === 'function'
           ? player.getTier()
           : getTier(player.xp || 0);
-    const xp =
-      typeof getFoodXpForKind === 'function'
-        ? getFoodXpForKind('plankton', playerTier, player.animal)
-        : 5;
     const pellets = this.planktonSpawnerPellets;
     const nowEat = nowMs != null ? nowMs : performance.now();
     const bodyR = Math.hypot(halfW, halfH);
@@ -5683,6 +6193,10 @@ class GameMap {
         if (wasEmpty) {
           this._planktonPelletNextRegenMs = nowEat + PLANKTON_PELLET_REGEN_DELAY_MS;
         }
+        const xp =
+          typeof getFoodXpForKind === 'function'
+            ? getFoodXpForKind('plankton', playerTier, player.animal)
+            : 5;
         if (typeof applyPlayerXp === 'function') applyPlayerXp(player, player.xp + xp);
         else if (typeof grantPlayerXp === 'function') grantPlayerXp(player, xp);
         else {
@@ -6161,79 +6675,74 @@ class GameMap {
     const volcanoCenterX = vciDraw.x;
     const volcanoCenterY = vciDraw.y;
     const VOLCANO_RADIUS_PX = (VOLCANO_TILE1_DIAMETER_TILES / 2) * ts;  // volcano_tile1 radius
-    const drawVolcanoLayer = (texture, radiusPx) => {
-      if (!texture) return;
-      const volcanoLeft = volcanoCenterX - radiusPx;
-      const volcanoTop = volcanoCenterY - radiusPx;
-      const volcanoRight = volcanoCenterX + radiusPx;
-      const volcanoBottom = volcanoCenterY + radiusPx;
-      if (volcanoRight > left && volcanoLeft < right && volcanoBottom > top && volcanoTop < bottom) {
-        ctx.save();
-        const volcanoScreenX = (volcanoCenterX - camX) * scale + screenW / 2;
-        const volcanoScreenY = (volcanoCenterY - camY) * scale + screenH / 2;
-        const volcanoScreenR = radiusPx * scale;
-        const volcanoScreenLeft = (volcanoLeft - camX) * scale + screenW / 2;
-        const volcanoScreenTop = (volcanoTop - camY) * scale + screenH / 2;
-        ctx.beginPath();
-        ctx.arc(volcanoScreenX, volcanoScreenY, volcanoScreenR, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.translate(volcanoScreenLeft, volcanoScreenTop);
-        ctx.scale(scale, scale);
-        ctx.fillStyle = MapPerf.getCachedPattern(ctx, texture);
-        ctx.fillRect(0, 0, radiusPx * 2, radiusPx * 2);
-        ctx.restore();
-      }
-    };
-    drawVolcanoLayer(TileTextures.volcanoTile1, VOLCANO_RADIUS_PX);
-    const volcanoTileRadiusBase = VOLCANO_RADIUS_PX * (1484 / 1500);  // volcano_tile inner layer, scaled
-    const volcanoPhase = 0.5 + 0.5 * Math.sin(time * 0.15);  // 0→1→0, expand then contract
-    const volcanoTileRadiusPx = Math.min(VOLCANO_RADIUS_PX, volcanoTileRadiusBase + (VOLCANO_RADIUS_PX - volcanoTileRadiusBase - 10) * volcanoPhase);  // same timing as inner circles, never past volcano_tile1
-    drawVolcanoLayer(TileTextures.volcanoTile, volcanoTileRadiusPx);
+    const volcanoTileRadiusBase = VOLCANO_RADIUS_PX * (1484 / 1500);
+    const volcanoPhase = 0.5 + 0.5 * Math.sin(time * 0.15);
+    const volcanoTileRadiusPx = Math.min(
+      VOLCANO_RADIUS_PX,
+      volcanoTileRadiusBase + (VOLCANO_RADIUS_PX - volcanoTileRadiusBase - 10) * volcanoPhase
+    );
+    if (worldDiscInView(volcanoCenterX, volcanoCenterY, VOLCANO_RADIUS_PX, left, top, right, bottom)) {
+      MapPerf.drawWorldPatternDisc(
+        ctx,
+        volcanoCenterX,
+        volcanoCenterY,
+        VOLCANO_RADIUS_PX,
+        TileTextures.volcanoTile1,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH
+      );
+    }
+    if (worldDiscInView(volcanoCenterX, volcanoCenterY, volcanoTileRadiusPx, left, top, right, bottom)) {
+      MapPerf.drawWorldPatternDisc(
+        ctx,
+        volcanoCenterX,
+        volcanoCenterY,
+        volcanoTileRadiusPx,
+        TileTextures.volcanoTile,
+        camX,
+        camY,
+        scale,
+        screenW,
+        screenH
+      );
+    }
 
-    // 4 volcano circles: same phase/timing as main volcano_tile, expand/contract in sync
     const volcanoCircleTexture = TileTextures.volcanoTiles || TileTextures.volcanoTile;
     const volcanoCirclePulse = 0.9 + 0.1 * volcanoPhase;
     if (volcanoCircleTexture) {
       for (const circle of this.volcanoCircles) {
-        const circleX = circle.x;
-        const circleY = circle.y;
-        const baseRadius = circle.w / 2;
-        const circleRadius = baseRadius * volcanoCirclePulse;
-        const lx = circleX - circle.w / 2;
-        const ly = circleY - circle.h / 2;
-        if (lx + circle.w > left && lx < right && ly + circle.h > top && ly < bottom) {
-          ctx.save();
-          const circleScreenX = (circleX - camX) * scale + screenW / 2;
-          const circleScreenY = (circleY - camY) * scale + screenH / 2;
-          const circleScreenR = circleRadius * scale;
-          const circleScreenLeft = (circleX - circleRadius - camX) * scale + screenW / 2;
-          const circleScreenTop = (circleY - circleRadius - camY) * scale + screenH / 2;
-          ctx.beginPath();
-          ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.translate(circleScreenLeft, circleScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = MapPerf.getCachedPattern(ctx, volcanoCircleTexture);
-          ctx.fillRect(0, 0, circleRadius * 2, circleRadius * 2);
-          ctx.restore();
-        }
+        const baseR = circle.w / 2;
+        const circleRadius = baseR * volcanoCirclePulse;
+        if (!worldDiscInView(circle.x, circle.y, circleRadius, left, top, right, bottom)) continue;
+        MapPerf.drawWorldPatternDisc(
+          ctx,
+          circle.x,
+          circle.y,
+          circleRadius,
+          volcanoCircleTexture,
+          camX,
+          camY,
+          scale,
+          screenW,
+          screenH
+        );
       }
     }
 
-    // Volcano biome center: concentric filled circles (largest bottom, smallest top)
-    {
-      const sx = (volcanoCenterX - camX) * scale + screenW / 2;
-      const sy = (volcanoCenterY - camY) * scale + screenH / 2;
-      for (let li = 0; li < VOLCANO_CENTER_STACK_LAYERS.length; li++) {
-        const L = VOLCANO_CENTER_STACK_LAYERS[li];
-        const rPx = (L.dTiles * ts) / 2;
-        if (volcanoCenterX + rPx < left || volcanoCenterX - rPx > right || volcanoCenterY + rPx < top || volcanoCenterY - rPx > bottom) continue;
-        const sr = rPx * scale;
-        ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx.fillStyle = L.color;
-        ctx.fill();
-      }
+    const sx = (volcanoCenterX - camX) * scale + screenW / 2;
+    const sy = (volcanoCenterY - camY) * scale + screenH / 2;
+    for (let li = 0; li < VOLCANO_CENTER_STACK_LAYERS.length; li++) {
+      const L = VOLCANO_CENTER_STACK_LAYERS[li];
+      const rPx = (L.dTiles * ts) / 2;
+      if (!worldDiscInView(volcanoCenterX, volcanoCenterY, rPx, left, top, right, bottom)) continue;
+      const sr = rPx * scale;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fillStyle = L.color;
+      ctx.fill();
     }
 
     // Wave layer: upper_wave.png and lower_wave.png on top of rivers, moving right at 1.5 tiles/sec
@@ -6600,150 +7109,167 @@ class GameMap {
     }
 
     // Lava lakes + volcano small circles (food draws after these — see below).
-    const lavaPhasePreHills = 0.5 + 0.5 * Math.sin(time * 0.6); // faster pulsation
+    const lavaPhasePreHills = 0.5 + 0.5 * Math.sin(time * 0.6);
     const lavaBoundaryTexturePreHills =
       TileTextures.volcanoTiles || TileTextures.volcanoTile1 || TileTextures.volcanoTile;
-    if (lavaBoundaryTexturePreHills) {
-      for (const lake of this.lavaLakes) {
-        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
-        const blx = lake.x - boundaryR;
-        const bly = lake.y - boundaryR;
-        if (blx + boundaryR * 2 > left && blx < right && bly + boundaryR * 2 > top && bly < bottom) {
-          ctx.save();
-          const boundaryScreenX = (lake.x - camX) * scale + screenW / 2;
-          const boundaryScreenY = (lake.y - camY) * scale + screenH / 2;
-          const boundaryScreenR = boundaryR * scale;
-          const boundaryScreenLeft = (blx - camX) * scale + screenW / 2;
-          const boundaryScreenTop = (bly - camY) * scale + screenH / 2;
-          ctx.beginPath();
-          ctx.arc(boundaryScreenX, boundaryScreenY, boundaryScreenR, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.translate(boundaryScreenLeft, boundaryScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = MapPerf.getCachedPattern(ctx, lavaBoundaryTexturePreHills);
-          ctx.fillRect(0, 0, boundaryR * 2, boundaryR * 2);
-          ctx.restore();
-        }
+    const lavaTileTex = TileTextures.lavaTile;
+    const tSpotsPreHills = time * 5.5;
+    const lavaLakes = this.lavaLakes;
+    const edgeR = 25;
+    for (let li = 0; li < lavaLakes.length; li++) {
+      const lake = lavaLakes[li];
+      const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
+      const lakeCullR = lavaLakeDrawCoverageRadiusPx(lake, ts);
+      if (
+        lake.x + lakeCullR < left ||
+        lake.x - lakeCullR > right ||
+        lake.y + lakeCullR < top ||
+        lake.y - lakeCullR > bottom
+      ) {
+        continue;
       }
-    }
-    const tSpotsPreHills = time * 5.5; // faster lava pop pulsation
-    if (TileTextures.lavaTile) {
-      for (const lake of this.lavaLakes) {
-        const boundaryR = lake.boundaryRadius ?? (lake.w / 2 + ts * 0.2);
-        const lavaRadiusMin = boundaryR - 8; // volcano_tiles1 is 8px bigger than lava lake
-        const lavaRadiusMax = boundaryR + 8; // can expand slightly past volcano_tiles1 circumference
-        const lakeRadius = lavaRadiusMin + (lavaRadiusMax - lavaRadiusMin) * lavaPhasePreHills;
-        const lx = lake.x - lakeRadius;
-        const ly = lake.y - lakeRadius;
-        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
-          ctx.save();
-          const lakeScreenX = (lake.x - camX) * scale + screenW / 2;
-          const lakeScreenY = (lake.y - camY) * scale + screenH / 2;
-          const lakeScreenR = lakeRadius * scale;
-          const lakeScreenLeft = (lx - camX) * scale + screenW / 2;
-          const lakeScreenTop = (ly - camY) * scale + screenH / 2;
-          ctx.beginPath();
-          ctx.arc(lakeScreenX, lakeScreenY, lakeScreenR, 0, Math.PI * 2);
-          ctx.clip();
-          ctx.translate(lakeScreenLeft, lakeScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
-          ctx.fillRect(0, 0, lakeRadius * 2, lakeRadius * 2);
-          ctx.restore();
+        if (lavaBoundaryTexturePreHills) {
+          MapPerf.drawWorldPatternDisc(
+            ctx,
+            lake.x,
+            lake.y,
+            boundaryR,
+            lavaBoundaryTexturePreHills,
+            camX,
+            camY,
+            scale,
+            screenW,
+            screenH
+          );
         }
-        if (lake.innerCircles && lake.innerCircles.length) {
-          for (const circle of lake.innerCircles) {
-            const circleBaseRadius = circle.w / 2;
-            const circleRadius = circleBaseRadius * (0.9 + 0.1 * lavaPhasePreHills);
-            const clx = circle.x - circleRadius;
-            const cly = circle.y - circleRadius;
-            if (clx + circleRadius * 2 > left && clx < right && cly + circleRadius * 2 > top && cly < bottom) {
-              ctx.save();
-              const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-              const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-              const circleScreenR = circleRadius * scale;
-              const circleScreenLeft = (clx - camX) * scale + screenW / 2;
-              const circleScreenTop = (cly - camY) * scale + screenH / 2;
-              ctx.beginPath();
-              ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-              ctx.clip();
-              ctx.translate(circleScreenLeft, circleScreenTop);
-              ctx.scale(scale, scale);
-              ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
-              ctx.fillRect(0, 0, circleRadius * 2, circleRadius * 2);
-              ctx.restore();
+        if (lavaTileTex) {
+          const lavaRadiusMin = boundaryR - 8;
+          const lavaRadiusMax = boundaryR + 8;
+          const lakeRadius = lavaRadiusMin + (lavaRadiusMax - lavaRadiusMin) * lavaPhasePreHills;
+          MapPerf.drawWorldPatternDisc(
+            ctx,
+            lake.x,
+            lake.y,
+            lakeRadius,
+            lavaTileTex,
+            camX,
+            camY,
+            scale,
+            screenW,
+            screenH
+          );
+          const innerCircles = lake.innerCircles;
+          if (innerCircles && innerCircles.length) {
+            const innerPulse = 0.9 + 0.1 * lavaPhasePreHills;
+            for (let ci = 0; ci < innerCircles.length; ci++) {
+              const circle = innerCircles[ci];
+              const circleRadius = (circle.w / 2) * innerPulse;
+              MapPerf.drawWorldPatternDisc(
+                ctx,
+                circle.x,
+                circle.y,
+                circleRadius,
+                lavaTileTex,
+                camX,
+                camY,
+                scale,
+                screenW,
+                screenH
+              );
+            }
+          }
+          const spots = lake.spots;
+          if (spots && spots.length) {
+            const maxSpotSize = (lake.w / 2) * 0.35 * scale;
+            const lakeCx = (lake.x - camX) * scale + screenW / 2;
+            const lakeCy = (lake.y - camY) * scale + screenH / 2;
+            const halfW = (lake.w / 2) * scale;
+            const halfH = (lake.h / 2) * scale;
+            ctx.fillStyle = LAVA_POP_FILL;
+            ctx.beginPath();
+            for (let si = 0; si < spots.length; si++) {
+              const s = spots[si];
+              const spotPulse = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(tSpotsPreHills * 0.9 + s.phase));
+              const spotR = (maxSpotSize * spotPulse) / 2;
+              if (spotR < 0.5) continue;
+              const px = lakeCx + s.ox * halfW;
+              const py = lakeCy + s.oy * halfH;
+              ctx.moveTo(px + spotR, py);
+              ctx.arc(px, py, spotR, 0, Math.PI * 2);
+            }
+            ctx.fill();
+          }
+          const edgeCircles = lake.edgeCircles;
+          if (edgeCircles && edgeCircles.length) {
+            for (let ei = 0; ei < edgeCircles.length; ei++) {
+              const circle = edgeCircles[ei];
+              if (
+                circle.x + edgeR < left ||
+                circle.x - edgeR > right ||
+                circle.y + edgeR < top ||
+                circle.y - edgeR > bottom
+              ) {
+                continue;
+              }
+              MapPerf.drawWorldPatternDisc(
+                ctx,
+                circle.x,
+                circle.y,
+                edgeR,
+                lavaTileTex,
+                camX,
+                camY,
+                scale,
+                screenW,
+                screenH
+              );
             }
           }
         }
-        if (lx + lakeRadius * 2 > left && lx < right && ly + lakeRadius * 2 > top && ly < bottom) {
-          const maxSpotSize = (lake.w / 2) * 0.35 * scale;
-          const lakeCx = (lake.x - camX) * scale + screenW / 2;
-          const lakeCy = (lake.y - camY) * scale + screenH / 2;
-          for (const s of lake.spots || []) {
-            const spotPulse = 0.2 + 0.8 * (0.5 + 0.5 * Math.sin(tSpotsPreHills * 0.9 + s.phase));
-            const spotSize = maxSpotSize * spotPulse;
-            const px = lakeCx + s.ox * (lake.w / 2) * scale;
-            const py = lakeCy + s.oy * (lake.h / 2) * scale;
-            ctx.fillStyle = LAVA_POP_FILL;
-            ctx.beginPath();
-            ctx.arc(px, py, spotSize / 2, 0, Math.PI * 2);
-            ctx.fill();
-          }
-        }
-      }
-    }
-    if (TileTextures.lavaTile) {
-      for (const lake of this.lavaLakes) {
-        if (!lake.edgeCircles || !lake.edgeCircles.length) continue;
-        for (const circle of lake.edgeCircles) {
-          const edgeR = 25; // 25px radius
-          const clx = circle.x - edgeR;
-          const cly = circle.y - edgeR;
-          if (clx + edgeR * 2 > left && clx < right && cly + edgeR * 2 > top && cly < bottom) {
-            ctx.save();
-            const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-            const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-            const circleScreenR = Math.max(4, edgeR * scale);
-            ctx.beginPath();
-            ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-            ctx.clip();
-            const circleScreenLeft = (clx - camX) * scale + screenW / 2;
-            const circleScreenTop = (cly - camY) * scale + screenH / 2;
-            ctx.translate(circleScreenLeft, circleScreenTop);
-            ctx.scale(scale, scale);
-            ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
-            ctx.fillRect(0, 0, edgeR * 2, edgeR * 2);
-            ctx.restore();
-          }
-        }
-      }
     }
     const smallCircleTexturePreHills = TileTextures.volcanoTiles || TileTextures.volcanoTile;
     const volcanoTileColorPreHills = '#8B7355';
-    for (const circle of this.volcanoSmallCircles) {
-      const lx = circle.x - circle.w / 2;
-      const ly = circle.y - circle.h / 2;
-      if (lx + circle.w > left && lx < right && ly + circle.h > top && ly < bottom) {
-        ctx.save();
-        const circleScreenX = (circle.x - camX) * scale + screenW / 2;
-        const circleScreenY = (circle.y - camY) * scale + screenH / 2;
-        const circleScreenR = Math.max(4, (circle.w / 2) * scale); // min 4px so visible when zoomed out
-        ctx.beginPath();
-        ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
-        if (smallCircleTexturePreHills) {
-          ctx.clip();
-          const circleScreenLeft = (lx - camX) * scale + screenW / 2;
-          const circleScreenTop = (ly - camY) * scale + screenH / 2;
-          ctx.translate(circleScreenLeft, circleScreenTop);
-          ctx.scale(scale, scale);
-          ctx.fillStyle = MapPerf.getCachedPattern(ctx, smallCircleTexturePreHills);
-          ctx.fillRect(0, 0, circle.w, circle.h);
-        } else {
-          ctx.fillStyle = volcanoTileColorPreHills;
-          ctx.fill();
-        }
-        ctx.restore();
+    const smallCircles = this.volcanoSmallCircles;
+    for (let sci = 0; sci < smallCircles.length; sci++) {
+      const circle = smallCircles[sci];
+      const cr = circle.w / 2;
+      if (
+        circle.x + cr < left ||
+        circle.x - cr > right ||
+        circle.y + cr < top ||
+        circle.y - cr > bottom
+      ) {
+        continue;
       }
+      if (
+        smallCircleTexturePreHills &&
+        MapPerf.drawWorldPatternDisc(
+          ctx,
+          circle.x,
+          circle.y,
+          cr,
+          smallCircleTexturePreHills,
+          camX,
+          camY,
+          scale,
+          screenW,
+          screenH
+        )
+      ) {
+        continue;
+      }
+      const circleScreenX = (circle.x - camX) * scale + screenW / 2;
+      const circleScreenY = (circle.y - camY) * scale + screenH / 2;
+      const circleScreenR = Math.max(4, cr * scale);
+      ctx.beginPath();
+      ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
+      ctx.fillStyle = volcanoTileColorPreHills;
+      ctx.fill();
+    }
+
+    // Diving player sits under food, hills, spawners, and later overlay props.
+    if (drawHooks && typeof drawHooks.drawPlayerBelowFood === 'function') {
+      drawHooks.drawPlayerBelowFood(ctx);
     }
 
     // All food sprites — above lava lakes/pops, lava inner/edge circles, and volcano small circles; below hills.
@@ -6754,25 +7280,24 @@ class GameMap {
     // Player + hills + spawners (order depends on terrain-climbing animals).
     const climbMode = drawHooks && drawHooks.terrainClimbMode;
 
+    if (!climbMode && drawHooks && typeof drawHooks.drawFoodBeforePlayer === 'function') {
+      drawHooks.drawFoodBeforePlayer(ctx);
+    }
+    if (!climbMode && drawHooks && typeof drawHooks.drawCauseWavesBeforePlayer === 'function') {
+      drawHooks.drawCauseWavesBeforePlayer(ctx);
+    }
     if (!climbMode && drawHooks && typeof drawHooks.drawPlayerBelowHills === 'function') {
       drawHooks.drawPlayerBelowHills(ctx);
     }
 
+    const spawnerCullR = (sp) =>
+      resourceSpawnerCoverageRadiusPx(sp) * (1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA);
     const drawResourceSpawnerList = (targetCtx, list, mainFill, satelliteRgba, contourStroke, contourW) => {
       if (!list || !list.length) return;
+      const visible = this._getCircleListForViewport(list, left, top, right, bottom, spawnerCullR);
       const tSp = time * RESOURCE_SPAWNER_PULSE_TSPOTS;
-      for (let si = 0; si < list.length; si++) {
-        const sp = list[si];
-        const cullExtra = 1 + RESOURCE_SPAWNER_PULSE_DIAMETER_EXTRA;
-        const cullR = resourceSpawnerCoverageRadiusPx(sp) * cullExtra;
-        if (
-          sp.cx + cullR < left ||
-          sp.cx - cullR > right ||
-          sp.cy + cullR < top ||
-          sp.cy - cullR > bottom
-        ) {
-          continue;
-        }
+      for (let si = 0; si < visible.length; si++) {
+        const sp = visible[si];
         const mainSr = sp.mainRadiusPx * scale;
         const circleScreenX = (sp.cx - camX) * scale + screenW / 2;
         const circleScreenY = (sp.cy - camY) * scale + screenH / 2;

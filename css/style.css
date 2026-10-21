@@ -4,6 +4,15 @@
   box-sizing: border-box;
 }
 
+html,
+body,
+#game-container,
+#game-canvas {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
+
 body {
   background: #1a1a2e;
   font-family: 'Liberation Serif', serif;
@@ -37,6 +46,11 @@ body {
 }
 
 #ui-overlay > * {
+  pointer-events: none;
+}
+
+#minimap-container,
+#chat-container {
   pointer-events: auto;
 }
 
@@ -109,11 +123,15 @@ body {
   background: rgb(74, 110, 209);
 }
 
+.hud-bar-air .hud-bar-fill-water {
+  background: #90d1f2;
+}
+
 .hud-bar-lava .hud-bar-fill-water {
   background: rgb(255, 107, 53);
 }
 
-.hud-bar-low-water .hud-bar-label {
+.hud-bar-water.hud-bar-low-water .hud-bar-label {
   color: #ff4444;
   animation: hud-water-low-blink 1.25s ease-in-out infinite;
 }
@@ -151,8 +169,151 @@ body {
   pointer-events: none;
 }
 
+.hud-bar-water .hud-bar-label {
+  color: #e6c34a;
+}
+
 .hud-bar-xp .hud-bar-label {
   font-size: clamp(14px, 2vh, 20px);
+}
+
+/* Ability slot: Mope.io reference square (16,502) 50×49 on 1024×573 */
+#ability-slot {
+  position: absolute;
+  z-index: 20;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#ability-slot.ability-slot-hidden {
+  display: none;
+}
+
+#ability-slot .hud-bar-track {
+  background: rgba(0, 0, 0, 0.22);
+  z-index: 0;
+}
+
+#ability-slot-active-mask {
+  position: absolute;
+  inset: 0;
+  background: rgba(255, 255, 255, 0.26);
+  z-index: 1;
+  pointer-events: none;
+  opacity: 0;
+}
+
+#ability-slot.ability-slot-active #ability-slot-active-mask {
+  opacity: 1;
+}
+
+#ability-slot.ability-slot-charge-active #ability-slot-active-mask {
+  background: #52c373;
+}
+
+#ability-slot-animal {
+  position: absolute;
+  left: 50%;
+  top: 56%;
+  width: 82%;
+  height: 82%;
+  transform: translate(-50%, -50%);
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#ability-slot-label {
+  align-items: flex-start;
+  padding-top: 2px;
+  font-size: clamp(11px, 1.4vh, 14px);
+  z-index: 3;
+}
+
+#ability-slot-cd {
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 66.666%;
+  height: 66.666%;
+  transform: translate(-50%, -50%);
+  overflow: hidden;
+  background: rgba(0, 0, 0, 0.38);
+  z-index: 5;
+  pointer-events: none;
+}
+
+#ability-slot-cd.ability-slot-cd-hidden {
+  display: none;
+}
+
+#ability-slot-cd-fill {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  background: rgb(247, 181, 77);
+}
+
+#ability-slot.hud-slot-swapped #ability-slot-label {
+  padding-top: 1px;
+  font-size: clamp(8px, 1.05vh, 11px);
+}
+
+#dive-slot {
+  position: absolute;
+  z-index: 20;
+  overflow: hidden;
+  pointer-events: none;
+}
+
+#dive-slot.dive-slot-hidden {
+  display: none;
+}
+
+#dive-slot .hud-bar-track {
+  background: rgba(0, 0, 0, 0.22);
+}
+
+#dive-slot.dive-slot-active .hud-bar-track {
+  background: #52c373;
+}
+
+#dive-slot-cooldown {
+  position: absolute;
+  left: 0;
+  top: 0;
+  bottom: 0;
+  width: 0%;
+  background: rgba(255, 255, 255, 0.1);
+  z-index: 4;
+  pointer-events: none;
+}
+
+#dive-slot-icon {
+  position: absolute;
+  left: 50%;
+  top: 56%;
+  width: 82%;
+  height: 82%;
+  transform: translate(-50%, -50%);
+  object-fit: contain;
+  pointer-events: none;
+  z-index: 2;
+}
+
+#dive-slot-label {
+  align-items: flex-start;
+  padding-top: 1px;
+  font-size: clamp(8px, 1.05vh, 11px);
+  z-index: 3;
+}
+
+#dive-slot.dive-slot-full #dive-slot-label,
+#dive-slot.hud-slot-swapped #dive-slot-label {
+  padding-top: 2px;
+  font-size: clamp(11px, 1.4vh, 14px);
 }
 
 /* Legacy HUD selectors — keep hidden */
@@ -171,24 +332,71 @@ body {
   visibility: hidden !important;
 }
 
-/* Chat / command input - positioned above player (center of screen) */
+/* Chat / command input — slightly above player center */
 #chat-container {
   position: absolute;
   left: 50%;
-  top: 40%;
-  transform: translate(-50%, -100%);
+  top: calc(50% - 46px);
+  transform: translate(-50%, -50%);
   z-index: 10;
 }
-#chat-container input {
-  padding: 8px 12px;
-  font-size: 14px;
-  border: 1px solid rgba(255,255,255,0.3);
-  border-radius: 4px;
-  background: rgba(0,0,0,0.6);
-  color: #fff;
-  width: 220px;
-  outline: none;
+
+#chat-skin-preview {
+  display: none;
 }
-#chat-container input::placeholder {
-  color: rgba(255,255,255,0.5);
+
+#chat-input-wrap {
+  position: relative;
+  overflow: hidden;
+  border-radius: 0;
+}
+
+#chat-caret {
+  position: absolute;
+  top: 50%;
+  left: 10px;
+  width: 2px;
+  height: 1.05em;
+  transform: translateY(-50%);
+  background: #e6c34a;
+  pointer-events: none;
+  animation: chat-caret-blink 1.05s step-end infinite;
+}
+
+@keyframes chat-caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+#chat-container input {
+  display: block;
+  width: 180px;
+  height: 34px;
+  padding: 2px 10px;
+  font-family: Arial, Helvetica, sans-serif;
+  font-size: 24px;
+  line-height: 1.05;
+  border: none;
+  border-radius: 0;
+  -webkit-appearance: none;
+  appearance: none;
+  background: rgba(28, 132, 58, 0.52);
+  color: #e6c34a;
+  caret-color: transparent;
+  outline: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+#chat-container input::placeholder,
+#chat-container input::-webkit-input-placeholder {
+  color: #686b67;
+  opacity: 1;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.38), 0 1px 2px rgba(0, 0, 0, 0.22);
 }
