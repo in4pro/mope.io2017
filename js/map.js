@@ -101,6 +101,8 @@ const TileTextures = {
   hillRock: null,
   /** `map_features/food/plankton.png`; plankton spawner pickups. */
   planktonFood: null,
+  /** `map_features/fire.png`; volcano fire hazards. */
+  fire: null,
   loaded: false,
 
   load(callback) {
@@ -151,8 +153,9 @@ const TileTextures = {
         loadImg('ocean_hill.png'),
         loadImg('arctic_hill.png'),
         loadImg('rock.png'),
-        loadImg('food/plankton.png')
-      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes, planktonRes]) => {
+        loadImg('food/plankton.png'),
+        loadImg('fire.png')
+      ]).then(([ltRes, ur, lr, uw, lw, vb, vt, vts, ll, lft, islandTileRes, beachTileRes, iceBaseRes, iceTopRes, mudBaseRes, mudTopRes, hillLandRes, hillOceanRes, hillArcticRes, hillRockRes, planktonRes, fireRes]) => {
         this.lakeTile = ltRes.status === 'fulfilled' ? ltRes.value : null;
         this.upperRiver = ur.status === 'fulfilled' ? ur.value : null;
         this.lowerRiver = lr.status === 'fulfilled' ? lr.value : null;
@@ -174,6 +177,7 @@ const TileTextures = {
         this.hillArctic = hillArcticRes && hillArcticRes.status === 'fulfilled' ? hillArcticRes.value : null;
         this.hillRock = hillRockRes && hillRockRes.status === 'fulfilled' ? hillRockRes.value : null;
         this.planktonFood = planktonRes && planktonRes.status === 'fulfilled' ? planktonRes.value : null;
+        this.fire = fireRes && fireRes.status === 'fulfilled' ? fireRes.value : null;
       });
       if (callback) callback();
     }).catch(err => {
@@ -269,6 +273,211 @@ function seededRandom(seed) {
     seed = (seed * 9301 + 49297) % 233280;
     return seed / 233280;
   };
+}
+
+const FIRE_SIZE_TILES = 1;
+const FIRE_COLLIDER_RADIUS_TILES = 0.5;
+const FIRE_FLIP_INTERVAL_SEC = 0.25;
+const FIRE_MIN_SEP_TILES = 1.5;
+const FIRE_LAUNCH_FLIGHT_MS = 520;
+const FIRE_LAUNCH_DECEL_START = 0.62;
+const FIRE_LAUNCH_STOP_SPEED = 7;
+const FIRE_LAND_IDLE_MS = 5000;
+const FIRE_DIE_MS = 5000;
+const FIRE_MAX_PER_LAKE_MIN = 2;
+const FIRE_MAX_PER_LAKE_MAX = 3;
+const FIRE_SPAWN_INTERVAL_MIN_MS = 2200;
+const FIRE_SPAWN_INTERVAL_MAX_MS = 4000;
+const FIRE_LAUNCH_SCALE_START = 0.08;
+const FIRE_DIE_SCALE_END = 0.12;
+const FIRE_LAND_EXTRA_MIN_TILES = 0.35;
+const FIRE_LAND_EXTRA_MAX_TILES = 2.15;
+
+function fireWorldRadiusPx(ts) {
+  return FIRE_COLLIDER_RADIUS_TILES * (ts || TILE_SIZE);
+}
+
+function fireSpawnIntervalMs() {
+  return (
+    FIRE_SPAWN_INTERVAL_MIN_MS +
+    Math.random() * (FIRE_SPAWN_INTERVAL_MAX_MS - FIRE_SPAWN_INTERVAL_MIN_MS)
+  );
+}
+
+function fireCurrentSizeScale(f, nowMs) {
+  if (!f) return 1;
+  if (f.phase === 'flight') {
+    if (f._travelPx > 0 && f._dist != null) {
+      const u = Math.min(1, f._dist / (f._travelPx + f._travelPx * 0.28));
+      const e = 1 - Math.pow(1 - u, 3);
+      return FIRE_LAUNCH_SCALE_START + (1 - FIRE_LAUNCH_SCALE_START) * e;
+    }
+    const start = f.spawnStartMs != null ? f.spawnStartMs : nowMs;
+    const t = Math.min(1, (nowMs - start) / FIRE_LAUNCH_FLIGHT_MS);
+    const e = 1 - Math.pow(1 - t, 3);
+    return FIRE_LAUNCH_SCALE_START + (1 - FIRE_LAUNCH_SCALE_START) * e;
+  }
+  if (f.phase === 'dying') {
+    const start = f.dieStartMs != null ? f.dieStartMs : nowMs;
+    const t = Math.min(1, (nowMs - start) / FIRE_DIE_MS);
+    return 1 - (1 - FIRE_DIE_SCALE_END) * t;
+  }
+  return 1;
+}
+
+function fireCurrentRadiusPx(f, nowMs) {
+  const base = f && f.r > 0 ? f.r : fireWorldRadiusPx(TILE_SIZE);
+  return base * fireCurrentSizeScale(f, nowMs);
+}
+
+function fireSpriteFlipped(timeSec) {
+  return Math.floor((timeSec || 0) / FIRE_FLIP_INTERVAL_SEC) % 2 === 1;
+}
+
+function drawFireSprite(ctx, img, sx, sy, w, h, timeSec, alpha) {
+  if (!ctx || !img || !(w > 0) || !(h > 0) || !(alpha > 0.001)) return;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.translate(sx, sy);
+  if (fireSpriteFlipped(timeSec)) ctx.scale(-1, 1);
+  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  ctx.restore();
+}
+
+function fireOverlapsLava(map, x, y, r) {
+  if (typeof map.isLava === 'function' && map.isLava(x, y)) return true;
+  const n = 8;
+  for (let i = 0; i < n; i++) {
+    const a = (i / n) * Math.PI * 2;
+    if (map.isLava(x + Math.cos(a) * r, y + Math.sin(a) * r)) return true;
+  }
+  return false;
+}
+
+function firePointBlocked(map, x, y, r, fires) {
+  if (!map.isInVolcanoTile1(x, y)) return true;
+  if (x - r < 0 || x + r > map.width || y - r < 0 || y + r > map.height) return true;
+  if (fireOverlapsLava(map, x, y, r)) return true;
+  if (typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(x, y)) return true;
+  if (typeof map.isPointOnHillOrRock === 'function' && map.isPointOnHillOrRock(x, y, true)) {
+    return true;
+  }
+  const list = fires || map.fires;
+  if (list) {
+    for (let i = 0; i < list.length; i++) {
+      const o = list[i];
+      if (!o || !o.active || !o.landed) continue;
+      const or = fireCurrentRadiusPx(o, performance.now());
+      if (Math.hypot(x - o.x, y - o.y) < r + or + map.tileSize * 0.35) return true;
+    }
+  }
+  return false;
+}
+
+function lavaLakeFireLaunchOrigin(lake) {
+  const mainR = (lake.w || 0) * 0.5;
+  const dist = mainR * (0.12 + Math.random() * 0.52);
+  const ang = Math.random() * Math.PI * 2;
+  return {
+    x: lake.x + Math.cos(ang) * dist,
+    y: lake.y + Math.sin(ang) * dist
+  };
+}
+
+function pickFireLaunchTarget(map, lake, fires) {
+  const ts = map.tileSize;
+  const r = fireWorldRadiusPx(ts);
+  const lakeR = lavaLakeDrawCoverageRadiusPx(lake, ts);
+  const minDist = lakeR + r + FIRE_LAND_EXTRA_MIN_TILES * ts;
+  const maxDist = lakeR + r + FIRE_LAND_EXTRA_MAX_TILES * ts;
+  let last = null;
+  for (let attempt = 0; attempt < 28; attempt++) {
+    const ang = Math.random() * Math.PI * 2;
+    const dist = minDist + Math.random() * Math.max(ts * 0.2, maxDist - minDist);
+    const x = lake.x + Math.cos(ang) * dist;
+    const y = lake.y + Math.sin(ang) * dist;
+    last = { x, y };
+    if (!firePointBlocked(map, x, y, r, fires)) return last;
+  }
+  if (last && !fireOverlapsLava(map, last.x, last.y, r) && map.isInVolcanoTile1(last.x, last.y)) {
+    return last;
+  }
+  return null;
+}
+
+function countFiresForLake(fires, lakeIndex) {
+  let n = 0;
+  if (!fires) return 0;
+  for (let i = 0; i < fires.length; i++) {
+    const f = fires[i];
+    if (f && f.active && f.lakeIndex === lakeIndex) n++;
+  }
+  return n;
+}
+
+function lavaLakeVisibleForFire(map, lake, vb) {
+  if (!vb) return true;
+  const r = lavaLakeDrawCoverageRadiusPx(lake, map.tileSize) + TILE_SIZE * 8;
+  return (
+    lake.x + r >= vb.left &&
+    lake.x - r <= vb.right &&
+    lake.y + r >= vb.top &&
+    lake.y - r <= vb.bottom
+  );
+}
+
+function createLaunchedFire(map, lakeIndex, nowMs) {
+  const lake = map.lavaLakes[lakeIndex];
+  if (!lake) return null;
+  const target = pickFireLaunchTarget(map, lake, map.fires);
+  if (!target) return null;
+  const from = lavaLakeFireLaunchOrigin(lake);
+  const ts = map.tileSize;
+  const dx = target.x - from.x;
+  const dy = target.y - from.y;
+  const travelPx = Math.hypot(dx, dy) || ts;
+  const cruiseSpeed = travelPx / Math.max(0.08, FIRE_LAUNCH_FLIGHT_MS / 1000);
+  if (map._nextFireId == null) map._nextFireId = 1;
+  return {
+    id: map._nextFireId++,
+    lakeIndex,
+    x: from.x,
+    y: from.y,
+    fromX: from.x,
+    fromY: from.y,
+    targetX: target.x,
+    targetY: target.y,
+    spawnStartMs: nowMs,
+    landedAtMs: null,
+    dieStartMs: null,
+    landed: false,
+    active: true,
+    phase: 'flight',
+    r: fireWorldRadiusPx(ts),
+    sizeScale: FIRE_LAUNCH_SCALE_START,
+    _dirX: dx / travelPx,
+    _dirY: dy / travelPx,
+    _travelPx: travelPx,
+    _dist: 0,
+    _speed: cruiseSpeed * 0.55,
+    _cruiseSpeed: cruiseSpeed,
+    _lastMs: nowMs
+  };
+}
+
+function initFireLaunchState(map) {
+  const lakes = map.lavaLakes || [];
+  map.fires = [];
+  map._nextFireId = 1;
+  map._fireLakeMax = new Array(lakes.length);
+  map._fireNextSpawnMs = new Array(lakes.length);
+  const now = typeof performance !== 'undefined' ? performance.now() : 0;
+  for (let i = 0; i < lakes.length; i++) {
+    map._fireLakeMax[i] =
+      FIRE_MAX_PER_LAKE_MIN +
+      Math.floor(Math.random() * (FIRE_MAX_PER_LAKE_MAX - FIRE_MAX_PER_LAKE_MIN + 1));
+    map._fireNextSpawnMs[i] = now + 200 + Math.random() * 3200;
+  }
 }
 
 /** Max world radius from lake center for draw culling (boundary pulse, inners, edge blobs). */
@@ -4811,6 +5020,7 @@ class GameMap {
     this.tilesH = MAP_TILES_H;
     this.lakes = [];
     this.lavaLakes = [];
+    this.fires = [];
     this.volcanoCircles = [];
     this.volcanoSmallCircles = [];
     this.mudPatches = [];
@@ -5013,6 +5223,7 @@ class GameMap {
     this._oceanContourGroups = buildOceanContourGroups(this);
     this._landRockContourGroups = buildLandRockContourGroups(this);
     this._buildHillSpatialIndex();
+    initFireLaunchState(this);
     this.berryBushes = generateChunkBushes(this);
     this._buildBerryBushSpatialIndex();
     if (TileTextures.loaded) {
@@ -5497,6 +5708,142 @@ class GameMap {
     return this.getBiome(x, y) === BIOMES.LAVA;
   }
 
+  getOverlappingFire(x, y, playerR) {
+    const fires = this.fires;
+    if (!fires || !fires.length) return null;
+    const extra = playerR > 0 ? playerR : 0;
+    const nowMs = performance.now();
+    for (let i = 0; i < fires.length; i++) {
+      const f = fires[i];
+      if (!f || !f.active || !f.landed) continue;
+      const dx = x - f.x;
+      const dy = y - f.y;
+      const rr = fireCurrentRadiusPx(f, nowMs) + extra;
+      if (dx * dx + dy * dy <= rr * rr) return f;
+    }
+    return null;
+  }
+
+  removeFire(fire) {
+    if (!fire) return false;
+    fire.active = false;
+    const fires = this.fires;
+    if (!fires || !fires.length) return true;
+    const idx = fires.indexOf(fire);
+    if (idx >= 0) fires.splice(idx, 1);
+    return true;
+  }
+
+  updateFires(nowMs, viewBounds) {
+    const fires = this.fires;
+    if (!fires) return;
+    const now = nowMs != null ? nowMs : performance.now();
+    for (let i = fires.length - 1; i >= 0; i--) {
+      const f = fires[i];
+      if (!f || !f.active) {
+        fires.splice(i, 1);
+        continue;
+      }
+      if (f.phase === 'flight') {
+        const dt = Math.min(0.05, Math.max(0, (now - (f._lastMs != null ? f._lastMs : now)) / 1000));
+        f._lastMs = now;
+        const travelPx = f._travelPx > 0 ? f._travelPx : Math.hypot(f.targetX - f.fromX, f.targetY - f.fromY);
+        const cruise = f._cruiseSpeed > 0 ? f._cruiseSpeed : travelPx / Math.max(0.08, FIRE_LAUNCH_FLIGHT_MS / 1000);
+        if (f._speed == null) f._speed = cruise * 0.55;
+        if (f._dist == null) f._dist = 0;
+        if (f._dirX == null || f._dirY == null) {
+          const mag = travelPx || 1;
+          f._dirX = (f.targetX - f.fromX) / mag;
+          f._dirY = (f.targetY - f.fromY) / mag;
+        }
+        if (f._dist < travelPx * FIRE_LAUNCH_DECEL_START) {
+          const accel = cruise / 0.08;
+          f._speed = Math.min(cruise, f._speed + accel * dt);
+        } else {
+          f._speed *= Math.exp(-dt / 0.38);
+        }
+        const step = f._speed * dt;
+        if (step > 0) {
+          f._dist += step;
+          f.x += f._dirX * step;
+          f.y += f._dirY * step;
+        }
+        f.sizeScale = fireCurrentSizeScale(f, now);
+        const nearlyStopped = f._speed <= FIRE_LAUNCH_STOP_SPEED && f._dist >= travelPx * 0.55;
+        const coastedFar = f._dist >= travelPx * 1.35 && f._speed <= cruise * 0.12;
+        if (nearlyStopped || coastedFar) {
+          f.landed = true;
+          f.landedAtMs = now;
+          f.phase = 'idle';
+          f.sizeScale = 1;
+          f._speed = 0;
+        }
+        continue;
+      }
+      if (f.phase === 'idle') {
+        f.sizeScale = 1;
+        if (now - (f.landedAtMs || now) >= FIRE_LAND_IDLE_MS) {
+          f.phase = 'dying';
+          f.dieStartMs = now;
+        }
+        continue;
+      }
+      if (f.phase === 'dying') {
+        const t = Math.min(1, (now - f.dieStartMs) / FIRE_DIE_MS);
+        f.sizeScale = 1 - (1 - FIRE_DIE_SCALE_END) * t;
+        if (t >= 1) {
+          f.active = false;
+          fires.splice(i, 1);
+        }
+      }
+    }
+
+    const lakes = this.lavaLakes || [];
+    if (!this._fireNextSpawnMs || this._fireNextSpawnMs.length !== lakes.length) {
+      initFireLaunchState(this);
+    }
+    for (let li = 0; li < lakes.length; li++) {
+      const nextAt = this._fireNextSpawnMs[li];
+      if (nextAt == null || now < nextAt) continue;
+      const lake = lakes[li];
+      if (!lavaLakeVisibleForFire(this, lake, viewBounds)) {
+        this._fireNextSpawnMs[li] = now + 180;
+        continue;
+      }
+      const cap = this._fireLakeMax[li] != null ? this._fireLakeMax[li] : FIRE_MAX_PER_LAKE_MIN;
+      if (countFiresForLake(this.fires, li) < cap) {
+        const spawned = createLaunchedFire(this, li, now);
+        if (spawned) this.fires.push(spawned);
+        this._fireNextSpawnMs[li] = now + (spawned ? fireSpawnIntervalMs() : 420);
+      } else {
+        this._fireNextSpawnMs[li] = now + fireSpawnIntervalMs();
+      }
+    }
+  }
+
+  drawFires(ctx, camera, time, left, top, right, bottom, hideFireId) {
+    const img = TileTextures.fire;
+    const fires = this.fires;
+    if (!img || !fires || !fires.length) return;
+    const scale = camera.scale;
+    const fullSize = this.tileSize * FIRE_SIZE_TILES * scale;
+    const nowMs = performance.now();
+    for (let i = 0; i < fires.length; i++) {
+      const f = fires[i];
+      if (!f || !f.active) continue;
+      if (hideFireId != null && f.id === hideFireId) continue;
+      const sizeScale = f.sizeScale != null ? f.sizeScale : fireCurrentSizeScale(f, nowMs);
+      const size = fullSize * sizeScale;
+      const pad = size / scale + this.tileSize * 0.2;
+      if (f.x + pad < left || f.x - pad > right || f.y + pad < top || f.y - pad > bottom) {
+        continue;
+      }
+      const sx = (f.x - camera.x) * scale + ctx.canvas.width / 2;
+      const sy = (f.y - camera.y) * scale + ctx.canvas.height / 2;
+      drawFireSprite(ctx, img, sx, sy, size, size, time, 1);
+    }
+  }
+
   isArctic(x, y) {
     return this.getBiome(x, y) === BIOMES.ARCTIC;
   }
@@ -5555,6 +5902,7 @@ class GameMap {
       return LAND;
     }
     if (this.isOnLakeIsland(x, y)) return LAND;
+    if (this.isPointOnHillOrRock(x, y, true)) return LAND;
     if (this.isBodyOfWater(x, y)) return WATER;
     if (this.isInVolcanoTile1(x, y) || this.isLava(x, y)) return VOLCANO;
     if (this.isArctic(x, y)) return ARCTIC;
@@ -7277,14 +7625,16 @@ class GameMap {
       FoodSystem.draw(ctx, this, camera, pelletT, left, top, right, bottom, null, playerTier);
     }
 
+    if (drawDynamicWorld) {
+      const hideFireId = drawHooks && drawHooks.hideFireId != null ? drawHooks.hideFireId : null;
+      this.drawFires(ctx, camera, time, left, top, right, bottom, hideFireId);
+    }
+
     // Player + hills + spawners (order depends on terrain-climbing animals).
     const climbMode = drawHooks && drawHooks.terrainClimbMode;
 
     if (!climbMode && drawHooks && typeof drawHooks.drawFoodBeforePlayer === 'function') {
       drawHooks.drawFoodBeforePlayer(ctx);
-    }
-    if (!climbMode && drawHooks && typeof drawHooks.drawCauseWavesBeforePlayer === 'function') {
-      drawHooks.drawCauseWavesBeforePlayer(ctx);
     }
     if (!climbMode && drawHooks && typeof drawHooks.drawPlayerBelowHills === 'function') {
       drawHooks.drawPlayerBelowHills(ctx);

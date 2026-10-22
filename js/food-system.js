@@ -772,14 +772,22 @@ function foodItemAgainstHill(map, f, foodR) {
   return false;
 }
 
+function foodPlayerSpitWaterDropStillMoving(f) {
+  if (!f || !f.playerSpit || f.landed) return false;
+  return !f._spitStopped;
+}
+
 function foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec) {
   if (!map || !f || !f.active) return false;
+  if (f.gorillaThrow && !f.landed) return false;
+  if (foodPlayerSpitWaterDropStillMoving(f)) return false;
   const spec = FOOD_KINDS[f.kind];
   const foodR = spec
     ? getFoodWorldMaxRadiusPx(ts, timeSec != null ? timeSec : 0, f, spec)
     : foodKindRadiusPx(map, f.kind);
   if (!foodItemAgainstHill(map, f, foodR)) return false;
   foodDecrementDynamicGroupActive(map, map.foodItems, f);
+  if (!f.landed) foodUnregisterInFlight(map, idx);
   f.active = false;
   foodGridRemoveItem(map, idx);
   return true;
@@ -1811,7 +1819,7 @@ function foodWaterGainForKind(kind) {
 
 function foodInFlightItemDrawn(f) {
   if (!f || !f.active || f.landed) return false;
-  if (f.mouthPull || f.playerSpit) return true;
+  if (f.mouthPull || f.playerSpit || f.gorillaThrow) return true;
   return f.spawnStartMs != null;
 }
 
@@ -1997,6 +2005,11 @@ function healingStonePointBlocked(map, x, y, r, zone, opts) {
     const lakes = map.lavaLakes || [];
     for (let li = 0; li < lakes.length; li++) {
       if (foodPointInLavaLake(lakes[li], x, y, r + map.tileSize * 0.12)) return true;
+    }
+    const fires = map.fires || [];
+    for (let fi = 0; fi < fires.length; fi++) {
+      const fire = fires[fi];
+      if (Math.hypot(x - fire.x, y - fire.y) < fire.r + r + map.tileSize * 0.15) return true;
     }
     const near = map._getHillsNearPoint(x, y, r + 20);
     for (let i = 0; i < near.length; i++) {
@@ -2915,7 +2928,7 @@ function foodRepairFlightAndGridState(map, items, nowMs) {
       if (!f._cellKey) foodGridAddItem(map, i);
       continue;
     }
-    if (f.playerSpit) continue;
+    if (f.playerSpit || f.gorillaThrow) continue;
     if (f.spawnStartMs != null) {
       const t = (nowMs - f.spawnStartMs) / flight;
       if (t >= 1) {
@@ -3427,6 +3440,7 @@ function foodItemInViewBounds(f, radiusPx, vb) {
 }
 
 function foodItemNeedsHillCollisionResolve(map, idx, f) {
+  if (f && f.playerSpit && f.kind === 'water_drop') return false;
   if (f._foodDraggedThisFrame) return true;
   const vx = f.vx || 0;
   const vy = f.vy || 0;
@@ -3457,6 +3471,13 @@ function foodResolveItemsHillCollision(map, items, timeSec, viewBounds, obstacle
     const idx = indices[qi];
     const f = items[idx];
     if (!f || !f.active || !f.landed) continue;
+    if (
+      f.playerSpit &&
+      f.kind === 'water_drop' &&
+      foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec)
+    ) {
+      continue;
+    }
     if (!foodItemNeedsHillCollisionResolve(map, idx, f)) continue;
     // On-tree fruit skip hills (so they can be knocked off) but still collide with spawners.
     const spawnerOnly = foodFruitDrawsOnTreeLayer(f);
@@ -3803,6 +3824,16 @@ function foodCirclesOverlap(x1, y1, r1, x2, y2, r2) {
   return dx * dx + dy * dy <= reach * reach;
 }
 
+function foodIsPlayerSpitLandedWaterDrop(f) {
+  return !!(f && f.kind === 'water_drop' && f.landed && f.active && f.playerSpit);
+}
+
+function foodIsWaterFeedLandedDrop(f) {
+  if (!f || f.kind !== 'water_drop' || !f.landed || !f.active) return false;
+  if (f.playerSpit) return true;
+  return foodIsNaturalLandedWaterDrop(f);
+}
+
 function foodIsNaturalLandedWaterDrop(f) {
   if (!f || f.kind !== 'water_drop' || !f.landed || !f.active || f.playerSpit) return false;
   if (
@@ -3868,7 +3899,23 @@ function foodSpitFlightTiming() {
   return { travelTiles, flightMs, decelMs, totalMs: flightMs + decelMs };
 }
 
-/** Smooth spit: quick accel, then coast with continuous exponential slowdown. */
+function foodGorillaThrowFlightTiming() {
+  const base = foodSpitFlightTiming();
+  const travelMult =
+    typeof GORILLA_THROW_TRAVEL_MULT !== 'undefined' ? GORILLA_THROW_TRAVEL_MULT : 1.6;
+  const speedMult =
+    typeof GORILLA_THROW_SPEED_MULT !== 'undefined' ? GORILLA_THROW_SPEED_MULT : 1.22;
+  const flightMs = base.flightMs / speedMult;
+  const decelMs = base.decelMs / speedMult;
+  return {
+    travelTiles: base.travelTiles * travelMult,
+    flightMs,
+    decelMs,
+    totalMs: flightMs + decelMs
+  };
+}
+
+/** Smooth spit: quick accel, then a long exponential coast that eases to a stop. */
 function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
   if (!f || !f.active || f.landed || !f.playerSpit) return;
   const ts = map.tileSize || TILE_SIZE;
@@ -3876,6 +3923,88 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
   const travelPx =
     f._spitTravelPx != null ? f._spitTravelPx : timing.travelTiles * ts;
   const cruiseSpeed = travelPx / Math.max(0.05, timing.flightMs / 1000);
+  const accel = cruiseSpeed / 0.05;
+
+  if (f._spitSpeed == null) f._spitSpeed = cruiseSpeed * 0.42;
+  if (f._spitDist == null) f._spitDist = 0;
+  if (f._spitDirX == null || f._spitDirY == null) {
+    const dx = (f.targetX != null ? f.targetX : f.x) - (f.fromX != null ? f.fromX : f.x);
+    const dy = (f.targetY != null ? f.targetY : f.y) - (f.fromY != null ? f.fromY : f.y);
+    const mag = Math.hypot(dx, dy) || 1;
+    f._spitDirX = dx / mag;
+    f._spitDirY = dy / mag;
+  }
+
+  if (f._spitDist < travelPx * 0.64) {
+    f._spitSpeed = Math.min(cruiseSpeed, f._spitSpeed + accel * dt);
+  } else {
+    f._spitPhase = 'decel';
+    f._spitSpeed *= Math.exp(-dt / 0.32);
+  }
+
+  const step = f._spitSpeed * dt;
+  if (step > 0) {
+    f._spitDist += step;
+    f.x += f._spitDirX * step;
+    f.y += f._spitDirY * step;
+  }
+
+  const shouldLand =
+    f._spitPhase === 'decel' &&
+    f._spitSpeed <= 6 &&
+    f._spitDist >= travelPx * 0.55;
+  if (shouldLand) {
+    f._spitSpeed = 0;
+    f._spitStopped = true;
+    if (foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec)) return;
+    f.landed = true;
+    f.targetX = f.x;
+    f.targetY = f.y;
+    foodGridAddItem(map, idx);
+  }
+}
+
+function foodSpitVisualScale(f, nowMs) {
+  if (!f.playerSpit || f.landed) return 1;
+  if (f._spitDist != null && f._spitTravelPx > 0) {
+    const travel = f._spitTravelPx;
+    const coast = travel * 0.22;
+    const u = Math.min(1, f._spitDist / (travel + coast));
+    return 0.12 + 0.88 * foodEaseOutCubic(u);
+  }
+  if (f.spawnStartMs == null) return 0.12;
+  const timing = foodSpitFlightTiming();
+  const t = Math.min(1, (nowMs - f.spawnStartMs) / Math.max(1, timing.totalMs));
+  return 0.12 + 0.88 * foodEaseOutCubic(t);
+}
+
+function foodGorillaThrowVisualScale(f, nowMs) {
+  if (!f.gorillaThrow || f.landed) return 1;
+  if (f._spitDist != null && f._spitTravelPx > 0) {
+    const travel = f._spitTravelPx;
+    const coast = travel * 0.22;
+    const u = Math.min(1, f._spitDist / (travel + coast));
+    return 0.12 + 0.88 * foodEaseOutCubic(u);
+  }
+  if (f.spawnStartMs == null) return 0.12;
+  const timing = foodGorillaThrowFlightTiming();
+  const t = Math.min(1, (nowMs - f.spawnStartMs) / Math.max(1, timing.totalMs));
+  return 0.12 + 0.88 * foodEaseOutCubic(t);
+}
+
+/** Gorilla throw: spit velocity, shorter range, spin while in flight. */
+function foodUpdateGorillaThrowFlight(map, f, idx, dt, nowMs, timeSec) {
+  if (!f || !f.active || f.landed || !f.gorillaThrow) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const spitTiming = foodSpitFlightTiming();
+  const throwTiming = foodGorillaThrowFlightTiming();
+  const travelPx =
+    f._spitTravelPx != null ? f._spitTravelPx : throwTiming.travelTiles * ts;
+  const spitTravelPx = spitTiming.travelTiles * ts;
+  const speedMult =
+    typeof GORILLA_THROW_SPEED_MULT !== 'undefined' ? GORILLA_THROW_SPEED_MULT : 1.22;
+  const cruiseSpeed =
+    (spitTravelPx / Math.max(0.05, spitTiming.flightMs / 1000)) * speedMult;
   const accel = cruiseSpeed / 0.035;
 
   if (f._spitSpeed == null) f._spitSpeed = cruiseSpeed * 0.55;
@@ -3915,24 +4044,11 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
     if (foodRemoveItemIfInsideHill(map, idx, f, ts, timeSec)) return;
     f._spitSpeed = 0;
     f.landed = true;
+    f.offTree = true;
     f.targetX = f.x;
     f.targetY = f.y;
     foodGridAddItem(map, idx);
   }
-}
-
-function foodSpitVisualScale(f, nowMs) {
-  if (!f.playerSpit || f.landed) return 1;
-  if (f._spitDist != null && f._spitTravelPx > 0) {
-    const travel = f._spitTravelPx;
-    const coast = travel * 0.22;
-    const u = Math.min(1, f._spitDist / (travel + coast));
-    return 0.12 + 0.88 * foodEaseOutCubic(u);
-  }
-  if (f.spawnStartMs == null) return 0.12;
-  const timing = foodSpitFlightTiming();
-  const t = Math.min(1, (nowMs - f.spawnStartMs) / Math.max(1, timing.totalMs));
-  return 0.12 + 0.88 * foodEaseOutCubic(t);
 }
 
 function foodMouthPullFlightMs() {
@@ -4108,6 +4224,13 @@ function foodConsumeItemForPlayer(map, player, f, itemIdx, nowMs) {
   if (waterDropGain > 0 && typeof playerApplyWaterDropGain === 'function') {
     playerApplyWaterDropGain(player, waterDropGain);
   }
+  if (
+    f.kind === 'water_drop' &&
+    f.playerSpit &&
+    typeof playerNotifyBurnWaterDropConsumed === 'function'
+  ) {
+    playerNotifyBurnWaterDropConsumed(player);
+  }
   return waterDropGain;
 }
 
@@ -4116,6 +4239,50 @@ function foodElephantCircleOverlapsPoint(circle, x, y, extraR) {
   const dy = y - circle.cy;
   const reach = circle.r + (extraR || 0);
   return dx * dx + dy * dy <= reach * reach;
+}
+
+function foodProcessBearClawSlashHits(map, player, nowMs) {
+  if (typeof getBearClawSlashCircleWorld !== 'function') return;
+  const circle = getBearClawSlashCircleWorld(player, nowMs, map.tileSize);
+  if (!circle) return;
+  const ts = map.tileSize || TILE_SIZE;
+  const playerTier = foodPlayerFeatureTier(player);
+  const margin = circle.r + TILE_SIZE * 4;
+  const mbList = map.mushroomBushes;
+  if (mbList && mbList.length && playerTier >= 7 && foodCanConsumeByTier('mushroom_bush', playerTier)) {
+    const mbNear = foodQueryMushroomBushIndices(
+      map,
+      circle.cx - margin,
+      circle.cy - margin,
+      circle.cx + margin,
+      circle.cy + margin
+    );
+    const bushR = mushroomBushCollisionRadiusWorld(ts);
+    for (let mi = 0; mi < mbNear.length; mi++) {
+      const mb = mbList[mbNear[mi]];
+      if (!mb) continue;
+      if (!foodElephantCircleOverlapsPoint(circle, mb.x, mb.y, bushR)) continue;
+      mushroomBushTryHit(mb, player, nowMs, map, mbNear[mi]);
+    }
+  }
+  const indices = foodQueryIndices(
+    map,
+    circle.cx - margin,
+    circle.cy - margin,
+    circle.cx + margin,
+    circle.cy + margin
+  );
+  if (!indices) return;
+  for (let i = 0; i < indices.length; i++) {
+    const idx = indices[i];
+    const f = map.foodItems[idx];
+    if (!f || !f.active || !f.landed || f.mouthPull || f.playerSpit || f.riverStream) continue;
+    if (!foodCanConsumeByTier(f.kind, playerTier)) continue;
+    if (!foodIsDestructibleFoodWithHealth(f)) continue;
+    const foodR = foodKindRadiusPx(map, f.kind);
+    if (!foodElephantCircleOverlapsPoint(circle, f.x, f.y, foodR)) continue;
+    foodDestructibleFoodTryHit(map, idx, f, player, nowMs);
+  }
 }
 
 function foodProcessElephantAbilityVacuum(map, player, nowMs) {
@@ -4597,6 +4764,14 @@ function foodBurstWatermelonIntoSlices(map, items, idx, nowMs, player, timeSec) 
   foodDeactivateEatenItem(map, melon, idx, nowMs);
 }
 
+function foodWaterFeedDropRadiusPx(ts, timeSec, drop, dropSpec, nowMs) {
+  let dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+  if (drop && drop.playerSpit && !drop.landed) {
+    dropR *= foodSpitVisualScale(drop, nowMs != null ? nowMs : performance.now());
+  }
+  return dropR;
+}
+
 function foodProcessInFlightWaterDropFeeding(map, items, timeSec, nowMs, player, povBounds) {
   const inFlight = map._foodListInFlight;
   if (!inFlight || !inFlight.length) return;
@@ -4610,7 +4785,7 @@ function foodProcessInFlightWaterDropFeeding(map, items, timeSec, nowMs, player,
     const di = inFlight[fi];
     const drop = items[di];
     if (!drop || !drop.active || drop.kind !== 'water_drop' || drop.landed) continue;
-    const dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+    const dropR = foodWaterFeedDropRadiusPx(ts, timeSec, drop, dropSpec, nowMs);
     if (pov && !foodItemOverlapsViewBounds(drop, dropR, pov)) continue;
     const margin = dropR + ts * 2.5;
     const gridIndices = foodQueryIndices(
@@ -4653,7 +4828,7 @@ function foodProcessNaturalLandedWaterDropFeedingInPov(map, items, timeSec, nowM
     const idx = indices[gi];
     const f = items[idx];
     if (!f || !f.active || !f.landed) continue;
-    if (f.kind === 'water_drop' && foodIsNaturalLandedWaterDrop(f)) {
+    if (f.kind === 'water_drop' && foodIsWaterFeedLandedDrop(f)) {
       drops.push(idx);
     } else if (FOOD_WATER_FEED_KINDS.has(f.kind)) {
       hosts.push(idx);
@@ -4663,8 +4838,8 @@ function foodProcessNaturalLandedWaterDropFeedingInPov(map, items, timeSec, nowM
   for (let di = 0; di < drops.length; di++) {
     const dropIdx = drops[di];
     const drop = items[dropIdx];
-    if (!drop || !drop.active || !foodIsNaturalLandedWaterDrop(drop)) continue;
-    const dropR = getFoodWorldMaxRadiusPx(ts, timeSec, drop, dropSpec);
+    if (!drop || !drop.active || !foodIsWaterFeedLandedDrop(drop)) continue;
+    const dropR = foodWaterFeedDropRadiusPx(ts, timeSec, drop, dropSpec, nowMs);
     for (let hi = 0; hi < hosts.length; hi++) {
       const hostIdx = hosts[hi];
       const host = items[hostIdx];
@@ -4929,6 +5104,15 @@ function foodIsFruitTreeItem(f) {
 /** Still on the fruit-tree hill disk (not the transparent bush): tree draw layer + no hill eject. */
 function foodFruitDrawsOnTreeLayer(f) {
   return !!(f && !f.offTree && foodIsFruitTreeItem(f));
+}
+
+/** Thrown / ground fruit — always drawn in the main food pass (not the tree layer only). */
+function foodDrawsInMainFoodPass(f) {
+  if (!f || !f.active) return false;
+  if (f.playerSpit) return true;
+  if (f.gorillaThrow) return false;
+  if ((f.kind === 'banana' || f.kind === 'coconut') && f.offTree) return true;
+  return !foodFruitDrawsOnTreeLayer(f);
 }
 
 function foodFruitTreeHill(map, f) {
@@ -7520,6 +7704,7 @@ function foodInFlightSpawnScale(f, nowMs) {
   if (f.mouthPull) return foodMouthPullVisualScale(f, nowMs);
   if (f.burstSpawn && f.spawnStartMs != null) return foodBurstSpawnVisualScale(f, nowMs);
   if (f.spawnStartMs == null || f.landed) return 1;
+  if (f.gorillaThrow) return foodGorillaThrowVisualScale(f, nowMs);
   if (f.playerSpit) return foodSpitVisualScale(f, nowMs);
   const flight =
     typeof WATER_PELLET_SPAWN_FLIGHT_MS !== 'undefined' ? WATER_PELLET_SPAWN_FLIGHT_MS : 380;
@@ -7540,7 +7725,11 @@ function foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, s
   const ext = getFoodWorldHalfExtentsPx(ts, timeSec, f, spec);
   const nowMs = performance.now();
   const spawnScale =
-    f.mouthPull || f.playerSpit || f.burstSpawn || (f.spawnStartMs != null && !f.landed)
+    f.mouthPull ||
+    f.playerSpit ||
+    f.gorillaThrow ||
+    f.burstSpawn ||
+    (f.spawnStartMs != null && !f.landed)
       ? foodInFlightSpawnScale(f, nowMs)
       : 1;
   const sx = (f.x - camX) * scale + screenW / 2;
@@ -7550,7 +7739,7 @@ function foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, s
   const img = FoodImages.getForTier(f.kind, playerTier);
   if (img && img.width > 0) {
     const ang = f.drawAngleRad != null ? f.drawAngleRad : 0;
-    if (spec.noRotate || Math.abs(ang) < 1e-6) {
+    if (spec.noRotate || f.gorillaThrow || Math.abs(ang) < 1e-6) {
       ctx.drawImage(img, sx - sw, sy - sh, sw * 2, sh * 2);
     } else {
       ctx.save();
@@ -8594,6 +8783,7 @@ const FoodSystem = {
     const inFlightList = foodListEnsure(map, '_foodListInFlight');
 
     if (player) foodProcessElephantAbilityVacuum(map, player, nowMs);
+    if (player) foodProcessBearClawSlashHits(map, player, nowMs);
 
     foodUpdateDestructibleFoodItems(map, dt > 0 ? dt : 1 / 60);
 
@@ -8632,6 +8822,14 @@ const FoodSystem = {
         }
         if (f.playerSpit) {
           foodUpdateSpitWaterFlight(map, f, i, dt > 0 ? dt : 1 / 60, nowMs, timeSec);
+          if (!f.active || f.landed) {
+            foodListSwapRemoveAt(inFlightList, fi);
+            fi--;
+          }
+          continue;
+        }
+        if (f.gorillaThrow) {
+          foodUpdateGorillaThrowFlight(map, f, i, dt > 0 ? dt : 1 / 60, nowMs, timeSec);
           if (!f.active || f.landed) {
             foodListSwapRemoveAt(inFlightList, fi);
             fi--;
@@ -8731,6 +8929,7 @@ const FoodSystem = {
         const f = map.foodItems[inFlightDraw[fi]];
         if (!foodInFlightItemDrawn(f)) continue;
         if (itemFilter && !itemFilter(f)) continue;
+        if (!foodDrawsInMainFoodPass(f)) continue;
         kindsNeeded.add(f.kind);
       }
     }
@@ -8743,7 +8942,7 @@ const FoodSystem = {
         const f = map.foodItems[drawList[di]];
         if (!f || !f.active) continue;
         if (itemFilter && !itemFilter(f)) continue;
-        if (foodFruitDrawsOnTreeLayer(f)) continue;
+        if (!foodDrawsInMainFoodPass(f)) continue;
         const spec = FOOD_KINDS[f.kind];
         if (!spec) continue;
         const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
@@ -8764,7 +8963,7 @@ const FoodSystem = {
         const f = map.foodItems[inFlightDraw[fi]];
         if (!foodInFlightItemDrawn(f)) continue;
         if (itemFilter && !itemFilter(f)) continue;
-        if (foodFruitDrawsOnTreeLayer(f)) continue;
+        if (!foodDrawsInMainFoodPass(f)) continue;
         const spec = FOOD_KINDS[f.kind];
         if (!spec) continue;
         const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
@@ -8788,6 +8987,7 @@ const FoodSystem = {
       const f = items[i];
       if (!foodInFlightItemDrawn(f)) continue;
       if (itemFilter && !itemFilter(f)) continue;
+      if (!foodDrawsInMainFoodPass(f)) continue;
       kindsNeeded.add(f.kind);
     }
     FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
@@ -8795,6 +8995,7 @@ const FoodSystem = {
       const f = items[i];
       if (!foodInFlightItemDrawn(f)) continue;
       if (itemFilter && !itemFilter(f)) continue;
+      if (!foodDrawsInMainFoodPass(f)) continue;
       const spec = FOOD_KINDS[f.kind];
       if (!spec) continue;
       const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
@@ -8803,9 +9004,55 @@ const FoodSystem = {
     }
   },
 
+  /** Player spit drops — main food layer (below hills), same pass as map FoodSystem.draw. */
+  drawPlayerSpitWaterDrops(ctx, map, camera, timeSec, left, top, right, bottom, playerTier) {
+    this.drawInFlightFoodItems(
+      ctx,
+      map,
+      camera,
+      timeSec,
+      left,
+      top,
+      right,
+      bottom,
+      playerTier,
+      function (f) {
+        return !!(f && f.active && f.playerSpit);
+      }
+    );
+  },
+
   /** @deprecated Use FoodSystem.draw — all food now draws after lava/volcano layers in map.draw. */
   drawLavaLakeFood(ctx, map, camera, timeSec, left, top, right, bottom, playerTier) {
     this.draw(ctx, map, camera, timeSec, left, top, right, bottom, null, playerTier);
+  },
+
+  drawGorillaThrows(ctx, map, camera, timeSec, left, top, right, bottom, playerTier) {
+    const items = map.foodItems;
+    if (!items || !items.length) return;
+    const ts = map.tileSize;
+    const scale = camera.scale;
+    const camX = Math.round(camera.x * 1e4) / 1e4;
+    const camY = Math.round(camera.y * 1e4) / 1e4;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const kindsNeeded = new Set();
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || !f.gorillaThrow) continue;
+      kindsNeeded.add(f.kind);
+    }
+    if (!kindsNeeded.size) return;
+    FoodImages.syncLoadedKinds(kindsNeeded, playerTier);
+    for (let i = 0; i < items.length; i++) {
+      const f = items[i];
+      if (!f || !f.active || !f.gorillaThrow) continue;
+      const spec = FOOD_KINDS[f.kind];
+      if (!spec) continue;
+      const pr = getFoodWorldMaxRadiusPx(ts, timeSec, f, spec);
+      if (f.x + pr < left || f.x - pr > right || f.y + pr < top || f.y - pr > bottom) continue;
+      foodDrawOneItem(ctx, f, map, camera, timeSec, playerTier, camX, camY, scale, screenW, screenH);
+    }
   },
 
   drawTreeFruit(ctx, map, camera, timeSec, playerTier) {
@@ -9006,6 +9253,54 @@ const FoodSystem = {
     }
   },
 
+  playerNearAnyFruitTree(map, x, y) {
+    return foodNearFruitTree(map, x, y, null);
+  },
+
+  spawnPlayerGorillaThrow(map, player, nowMs) {
+    if (!map || !player) return false;
+    const mouth = typeof playerMouthWorldPos === 'function' ? playerMouthWorldPos(player) : null;
+    if (!mouth) return false;
+    const kind = Math.random() < 0.8 ? 'banana' : 'coconut';
+    FoodImages.request(kind);
+    const ts = map.tileSize;
+    const timing = foodGorillaThrowFlightTiming();
+    const travelPx = timing.travelTiles * ts;
+    const spawnMs = nowMs != null ? nowMs : performance.now();
+    const pickupDelay =
+      typeof SPIT_WATER_PICKUP_DELAY_MS !== 'undefined' ? SPIT_WATER_PICKUP_DELAY_MS : 450;
+    const dirMag = Math.hypot(mouth.dirX, mouth.dirY) || 1;
+    const dirX = mouth.dirX / dirMag;
+    const dirY = mouth.dirY / dirMag;
+    const spawnPad = ts * 0.5;
+    const fromX = mouth.x + dirX * spawnPad;
+    const fromY = mouth.y + dirY * spawnPad;
+    const targetX = fromX + dirX * travelPx;
+    const targetY = fromY + dirY * travelPx;
+    const item = foodMakeItem(kind, fromX, fromY, {
+      groupId: 'gorilla_throw_' + spawnMs,
+      gorillaThrow: true,
+      offTree: true,
+      landed: false,
+      fromX,
+      fromY,
+      targetX,
+      targetY,
+      spawnStartMs: spawnMs,
+      _spitDirX: dirX,
+      _spitDirY: dirY,
+      _spitTravelPx: travelPx,
+      _spitDist: 0,
+      _spitSpeed: 0,
+      _spitPhase: 'accel'
+    });
+    item._noPickupUntil = spawnMs + timing.totalMs + pickupDelay;
+    map.foodItems.push(item);
+    const idx = map.foodItems.length - 1;
+    foodRegisterInFlight(map, idx);
+    return true;
+  },
+
   spawnPlayerSpitWaterDrop(map, player, nowMs) {
     if (!map || !player) return false;
     const mouth = typeof playerMouthWorldPos === 'function' ? playerMouthWorldPos(player) : null;
@@ -9076,7 +9371,9 @@ const FoodSystem = {
     for (let i = 0; i < indices.length; i++) {
       const f = map.foodItems[indices[i]];
       if (!f || !f.active || !f.landed || f.mouthPull) continue;
-      if (f.playerSpit && f._noPickupUntil != null && nowEat < f._noPickupUntil) continue;
+      if ((f.playerSpit || f.gorillaThrow) && f._noPickupUntil != null && nowEat < f._noPickupUntil) {
+        continue;
+      }
       if (!foodCanConsumeByTier(f.kind, playerTier)) continue;
       if (foodIsDestructibleFoodWithHealth(f)) continue;
       const foodR = foodKindRadiusPx(map, f.kind);

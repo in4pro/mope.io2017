@@ -73,7 +73,7 @@ const ARCTIC_ANIMALS = {
   reindeer: { tier: 5, xp: 1000, speed: 1.3, color: '#8B4513', size: 24, ability: 'snow' },
   arctic_fox: { tier: 6, xp: 2100, speed: 1.35, color: '#E6E6FA', size: 22, ability: 'pull_hole' },
   muskox: { tier: 7, xp: 4200, speed: 1.4, color: '#4A4A4A', size: 28, ability: 'dash' },
-  wolf: { tier: 8, xp: 7900, speed: 1.4, color: '#C0C0C0', size: 30, ability: 'roar' },
+  wolf: { tier: 8, xp: 7900, speed: 1.4, color: '#C0C0C0', size: 30, ability: 'howl' },
   snow_leopard: { tier: 9, xp: 15000, speed: 1.45, color: '#E6E6FA', size: 30, ability: 'extra_boost' },
   walrus: { tier: 10, xp: 28500, speed: 1.3, color: '#808080', size: 42, ability: 'slide' },
   polar_bear: { tier: 11, xp: 54000, speed: 1.35, color: '#F5F5F5', size: 42, ability: 'claw' },

@@ -88,9 +88,57 @@ function layoutHudBars() {
   }
 }
 
+function playerUsesConditionalAbilityHud(animal) {
+  if (animal === 'gorilla') return true;
+  if (animal === 'crab' || animal === 'turtle') return true;
+  return playerUsesIceSlideBoostAbility(animal);
+}
+
+function playerAbilityHudEligible(player, map) {
+  if (!player || !map) return true;
+  if (player.animal === 'gorilla') return playerGorillaCanThrow(map, player);
+  if (playerIsCrabOrTurtle(player)) return playerCrabOrTurtleShellEligible(map, player);
+  if (playerUsesIceSlideBoostAbility(player.animal)) return playerIsIceSliding(player, map);
+  return true;
+}
+
+function playerAbilityHudDimmed(player, map) {
+  if (!player || !map) return false;
+  if (!playerUsesConditionalAbilityHud(player.animal)) return false;
+  return !playerAbilityHudEligible(player, map);
+}
+
 function playerShowsAbilitySlot(player) {
   if (!player || typeof getAnimalTier !== 'function') return false;
   return getAnimalTier(player.animal) > 1;
+}
+
+function playerShowsDiveHudSlot(player, map) {
+  if (!player || !map || player._died) return false;
+  return playerIsInDiveWater(player, map);
+}
+
+/** When both HUD slots show: true = dive uses the large bottom slot (ability uses the small top slot). */
+function playerConditionalHudDivePrimary(map, player) {
+  if (!map || !player || !playerIsInDiveWater(player, map)) return false;
+  if (playerUsesConditionalAbilityHud(player.animal)) {
+    return !playerAbilityHudEligible(player, map);
+  }
+  return false;
+}
+
+function playerGorillaCanThrow(map, player) {
+  if (!map || !player || player.animal !== 'gorilla') return false;
+  if (
+    playerClimbsTerrain(player.animal) &&
+    map.isPointOnHillOrRock(player.x, player.y, playerClimbsRocks(player.animal))
+  ) {
+    return true;
+  }
+  if (typeof FoodSystem !== 'undefined' && FoodSystem.playerNearAnyFruitTree) {
+    return FoodSystem.playerNearAnyFruitTree(map, player.x, player.y);
+  }
+  return false;
 }
 
 function hudLayoutPlayer() {
@@ -108,15 +156,14 @@ function playerAbilityCooldownActive(player, nowMs) {
 }
 
 function playerCrabOrTurtleHudDivePrimary(map, player) {
-  if (!map || !player) return false;
-  if (playerCrabOrTurtleShellEligible(map, player)) return false;
-  return playerIsInDiveWater(player, map);
+  return playerConditionalHudDivePrimary(map, player);
 }
 
 function playerHudSlotsSwapped(player, nowMs) {
-  if (playerIsCrabOrTurtle(player)) {
+  if (!player) return false;
+  if (playerUsesConditionalAbilityHud(player.animal)) {
     try {
-      return playerCrabOrTurtleHudDivePrimary(game.map, player);
+      return playerConditionalHudDivePrimary(game.map, player);
     } catch (e) {
       return false;
     }
@@ -484,6 +531,20 @@ const ICE_VEL_STEER_RATE = 1.6;
 const ICE_V0_REDIRECT = 0.22;
 const ICE_STEER_FADE = 1.4;
 const ICE_STEER_TURN_THRESHOLD = 0.2;
+/** Penguin / seal / walrus: hold RMB on ice for boosted slide + body hit-zone circles. */
+const ICE_SLIDE_BOOST_ANIMALS = new Set(['penguin', 'seal', 'walrus']);
+const ICE_SLIDE_BOOST_SPEED_MULT = 1.82;
+const ICE_SLIDE_BOOST_F2_MULT = 1.85;
+const ICE_SLIDE_BOOST_STEER_RATE_MULT = 1.05;
+const ICE_SLIDE_BOOST_V0_REDIRECT_MULT = 0.94;
+const ICE_SLIDE_CIRCLE_ALPHA = 0.08;
+const ICE_SLIDE_OUTER_CENTER_Y_FRAC = -0.26;
+const ICE_SLIDE_INNER_CENTER_Y_FRAC = 0.48;
+const ICE_SLIDE_OUTER_CIRCLE_RADIUS_FRAC = 0.96;
+const ICE_SLIDE_INNER_CIRCLE_RADIUS_FRAC = 0.74;
+const ICE_SLIDE_PULSE_FREQ = 4.2;
+const ICE_SLIDE_PULSE_AMP = 0.09;
+const ICE_SLIDE_PULSE_MIN_SPEED = TILE_SIZE * 0.28;
 
 // Camera zoom: pov.w tiles visible across screen width; based on current animal, not XP tier.
 function getDefaultScale(player) {
@@ -607,6 +668,8 @@ const game = {
   mouse: { x: 0, y: 0, worldX: 0, worldY: 0 },
   mouseLeftHeld: false,
   mouseRightHeld: false,
+  /** performance.now() when scheduled tryBeginAbilityInput should run; null if none. */
+  _abilityInputPendingFireMs: null,
   mouseInitialized: false,
   lastTime: 0,
   upgradeUI: null,
@@ -615,6 +678,9 @@ const game = {
   floatingMessage: null,  // { text, until } - drawn above player in world
   chatBubble: null,       // { text, until } - opaque chat box above health bar
   causeWaves: [],         // killer whale Cause Wave entities in world space
+  howls: [],              // wolf Howl traveling circles in world space
+  /** Other players / bots with Player-like fields (x, y, animal, draw, getCenter). */
+  worldAnimals: [],
   /** When true, minimap draws chunk border grid (see /sb, /hb). */
   showMinimapChunkBorders: false,
   /** When true, minimap draws resource-spawner tier (1–3) on each chunk (see /st, /ht). */
@@ -809,6 +875,10 @@ const SPIT_WATER_DECEL_MS = 320;
 const DAMAGE_FLASH_DURATION_MS = 250;
 /** Minimum ms between spit attempts (prevents double-spit on a single tap). */
 const SPIT_WATER_COOLDOWN_MS = 180;
+const GORILLA_THROW_COOLDOWN_MS = 6000;
+/** Range = spit travel × this; cruise speed = spit × GORILLA_THROW_SPEED_MULT. */
+const GORILLA_THROW_TRAVEL_MULT = 1.6;
+const GORILLA_THROW_SPEED_MULT = 1.22;
 /** Food vacuumed into mouth (elephant trunk ability). */
 const MOUTH_PULL_FLIGHT_MS = 280;
 const LOW_WATER_INDICATOR_BELOW_OFFSET_PX = 6;
@@ -828,6 +898,11 @@ const DONKEY_KICK_EXTEND_MS = 140;
 const DONKEY_KICK_HOLD_MS = 250;
 const DONKEY_KICK_FADE_MS = 200;
 const DONKEY_ABILITY_COOLDOWN_MS = 5000;
+const BEAR_ABILITY_COOLDOWN_MS = 5000;
+const BEAR_CLAW_IMAGE_SCALE = 1.55;
+const BEAR_CLAW_COLLIDER_RADIUS_MULT = 1.14;
+/** Gap between body disk and claw art (fraction of inner body radius). */
+const BEAR_CLAW_BODY_GAP_FRAC = 0.06;
 const DONKEY_KICK_CIRCLE_ALPHA = 0.08;
 const DONKEY_KICK_IMAGE_SCALE = 1.6;
 const DONKEY_KICK_SLOW_SEC = 0.2;
@@ -860,6 +935,13 @@ const CAUSE_WAVE_PLAYER_SLOW_MS = 1000;
 const CAUSE_WAVE_SLOW_BLEND_SEC = CAUSE_WAVE_PLAYER_SLOW_MS / 1000;
 const CAUSE_WAVE_SLOW_SPEED_FRAC = 0.62;
 const CAUSE_WAVE_SMOOTH_RECOVER_MS = 520;
+/** Wolf Howl — dim traveling circle; lifetime matches Cause Wave travel + fade-out. */
+const WOLF_HOWL_PLAYER_SLOW_MS = 500;
+const WOLF_HOWL_RADIUS_MULT = 1.45;
+const WOLF_HOWL_SPEED_TILES = 2.05;
+const WOLF_HOWL_CIRCLE_ALPHA = ROAR_STYLE_CIRCLE_ALPHA;
+const WOLF_HOWL_HIT_CHAT = 'Ahhh!';
+const WOLF_HOWL_CAST_CHAT = 'AWOOOO!';
 let causeWaveHitMask = null;
 const EXTRA_BOOST_COOLDOWN_MS = 4000;
 const EXTRA_BOOST_DURATION_SEC = 1.35;
@@ -900,6 +982,8 @@ const CHARGE_ABILITY_DURATION_MS = 4000;
 const CHARGE_ABILITY_COOLDOWN_MS = 5000;
 const CHARGE_ABILITY_SPEED_MULT = 3;
 const CHARGE_ABILITY_BLEND_MS = 280;
+/** Wind-up after W / right-click before ability (or ability-path dive) begins. */
+const ABILITY_INPUT_DELAY_MS = 100;
 const PUFFERFISH_INFLATE_IMAGE = 'pufferfish_ability';
 const PUFFERFISH_INFLATE_MS = 380;
 const PUFFERFISH_INFLATED_HOLD_MS = 8000;
@@ -1055,16 +1139,17 @@ const MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE = 9;
 /** World health bar (above player). Empty track matches HUD water/XP bars. */
 const HEALTH_BAR_TRACK_RGBA = 'rgba(0, 0, 0, 0.38)';
 const HEALTH_BAR_FILL_RGBA = 'rgb(22, 215, 41)';
-/** Length = this fraction of the inner body-circle diameter. */
-const HEALTH_BAR_INNER_DIAM_FRAC = 0.6;
+/** Bar length = fraction of inner body diameter; longer on tiny tiers, shorter on mammoth-scale. */
+const HEALTH_BAR_INNER_DIAM_FRAC_SMALL = 0.68;
+const HEALTH_BAR_INNER_DIAM_FRAC_LARGE = 0.46;
 /** Thickness / length: thicker for tiny animals, thinner for huge ones. */
-const HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL = 0.42;
-const HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE = 0.14;
+const HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL = 0.46;
+const HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE = 0.11;
 const HEALTH_BAR_THICKNESS_SIZE_MIN_TILES = 0.96;
-const HEALTH_BAR_THICKNESS_SIZE_MAX_TILES = 4.84;
+const HEALTH_BAR_THICKNESS_SIZE_MAX_TILES = 6.65;
 const HEALTH_BAR_ABOVE_GAP_SCREEN_PX = 20;
 
-function getHealthBarHeightToLength(player) {
+function getHealthBarVisualSizeU(player) {
   const tiles = Math.max(
     HEALTH_BAR_THICKNESS_SIZE_MIN_TILES,
     Math.min(
@@ -1076,9 +1161,22 @@ function getHealthBarHeightToLength(player) {
         : HEALTH_BAR_THICKNESS_SIZE_MIN_TILES
     )
   );
-  const u =
+  return (
     (tiles - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES) /
-    (HEALTH_BAR_THICKNESS_SIZE_MAX_TILES - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES);
+    (HEALTH_BAR_THICKNESS_SIZE_MAX_TILES - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES)
+  );
+}
+
+function getHealthBarInnerDiamFrac(player) {
+  const u = getHealthBarVisualSizeU(player);
+  return (
+    HEALTH_BAR_INNER_DIAM_FRAC_SMALL +
+    (HEALTH_BAR_INNER_DIAM_FRAC_LARGE - HEALTH_BAR_INNER_DIAM_FRAC_SMALL) * u
+  );
+}
+
+function getHealthBarHeightToLength(player) {
+  const u = getHealthBarVisualSizeU(player);
   return (
     HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL +
     (HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE - HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL) * u
@@ -1098,6 +1196,11 @@ const HEALTH_SIZE_MIN_MULT = 0.75;
 const LAVA_DAMAGE_INTERVAL_MS = 1000;
 const HEALTH_DAMAGE_PER_TICK = 10 / 9;
 const LAVA_DAMAGE_DRAIN_MS = 420;
+const BURN_DURATION_MS = 5000;
+const BURN_WATER_DROPS_TO_EXTINGUISH = 3;
+const FIRE_ATTACH_MS = 260;
+const FIRE_FADE_MS = 680;
+const FIRE_OVERLAY_ALPHA = 0.62;
 
 const DEATH_XP_KEEP_FRAC = 0.3;
 const DEATH_UPGRADE_DELAY_MS = 2000;
@@ -1165,6 +1268,190 @@ function playerTakesLavaDamage(player, map) {
   if (typeof playerIsDragonTier === 'function' && playerIsDragonTier(player.animal)) return false;
   if (player.invulnerable > 0) return false;
   return typeof map.isLava === 'function' ? map.isLava(player.x, player.y) : false;
+}
+
+function playerCanCatchFire(player) {
+  if (!player || player._died) return false;
+  if (player.invulnerable > 0) return false;
+  if (typeof playerIsDragonTier === 'function' && playerIsDragonTier(player.animal)) return false;
+  return true;
+}
+
+function playerIsBurning(player) {
+  return !!(player && player._burning);
+}
+
+function playerBurnFxHidesFireId(player) {
+  const fx = player && player._burnFx;
+  if (!fx || fx.phase !== 'attach' || fx.hideFireId == null) return null;
+  return fx.hideFireId;
+}
+
+function playerInnerRingDiameterWorld(player) {
+  if (!player) return TILE_SIZE;
+  const imgH =
+    typeof getPlayerSpriteImageHeight === 'function'
+      ? getPlayerSpriteImageHeight(player.animal)
+      : PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const tiles =
+    typeof getPlayerEffectiveVisualTileScale === 'function'
+      ? getPlayerEffectiveVisualTileScale(player)
+      : player.visualTileScale || 1;
+  const r = getPlayerBodyRadiusWorld(player.animal, tiles, imgH);
+  const inflate =
+    typeof getPlayerInflateScale === 'function' ? getPlayerInflateScale(player, performance.now()) : 1;
+  return Math.max(1, r * 2 * inflate);
+}
+
+function playerBodyRadiusWorldForFire(player, map) {
+  if (typeof foodPlayerBodyRadiusWorld === 'function') {
+    return foodPlayerBodyRadiusWorld(player, map && map.tileSize);
+  }
+  return playerInnerRingDiameterWorld(player) * 0.5;
+}
+
+function playerOverlappingStationaryFire(player, map) {
+  if (!player || !map || typeof map.getOverlappingFire !== 'function') return null;
+  return map.getOverlappingFire(player.x, player.y, playerBodyRadiusWorldForFire(player, map));
+}
+
+function playerConsumeOverlappingFire(player, map) {
+  const fire = playerOverlappingStationaryFire(player, map);
+  if (!fire || typeof map.removeFire !== 'function') return fire;
+  map.removeFire(fire);
+  return fire;
+}
+
+function playerTouchesBurnHazard(player, map) {
+  if (!playerCanCatchFire(player) || !map) return null;
+  if (typeof map.isLava === 'function' && map.isLava(player.x, player.y)) {
+    return { type: 'lava' };
+  }
+  const fire = playerOverlappingStationaryFire(player, map);
+  if (fire) return { type: 'fire', fire };
+  return null;
+}
+
+function playerStartBurnFx(player, fromX, fromY, fromSize, hideFireId, nowMs) {
+  player._burnFx = {
+    phase: 'attach',
+    startMs: nowMs,
+    fromX: fromX,
+    fromY: fromY,
+    fromSize: fromSize > 0 ? fromSize : TILE_SIZE,
+    hideFireId: hideFireId != null ? hideFireId : null
+  };
+}
+
+function playerIgnite(player, nowMs, source) {
+  if (!playerCanCatchFire(player)) return;
+  const fx = player._burnFx;
+  const activeBurn =
+    player._burning && fx && (fx.phase === 'attach' || fx.phase === 'active');
+  player._burning = true;
+  player._burnExtinguishOnNextTick = false;
+  if (activeBurn) {
+    if (nowMs >= player._burnUntilMs) player._burnUntilMs = nowMs + BURN_DURATION_MS;
+    return;
+  }
+  player._burnUntilMs = nowMs + BURN_DURATION_MS;
+  player._burnNextTickMs = nowMs;
+  player._burnWaterDropsThisTick = 0;
+  if (source && source.x != null && source.y != null) {
+    playerStartBurnFx(
+      player,
+      source.x,
+      source.y,
+      source.size,
+      source.hideFireId,
+      nowMs
+    );
+  } else {
+    playerStartBurnFx(player, player.x, player.y, TILE_SIZE, null, nowMs);
+  }
+}
+
+function playerClearBurnState(player) {
+  if (!player) return;
+  player._burning = false;
+  player._burnUntilMs = 0;
+  player._burnNextTickMs = null;
+  player._burnWaterDropsThisTick = 0;
+  player._burnExtinguishOnNextTick = false;
+  player._lavaDrainRemaining = 0;
+  player._lavaDrainRate = 0;
+}
+
+function playerExtinguishBurn(player, nowMs) {
+  if (!player) return;
+  const hadFx = !!(player._burnFx && player._burnFx.phase !== 'fade');
+  playerClearBurnState(player);
+  if (hadFx) {
+    player._burnFx.phase = 'fade';
+    player._burnFx.startMs = nowMs != null ? nowMs : performance.now();
+    player._burnFx.hideFireId = null;
+  }
+}
+
+function playerNotifyBurnWaterDropConsumed(player) {
+  if (!player || !player._burning) return;
+  player._burnWaterDropsThisTick = (player._burnWaterDropsThisTick || 0) + 1;
+  if (player._burnWaterDropsThisTick >= BURN_WATER_DROPS_TO_EXTINGUISH) {
+    playerExtinguishBurn(player, performance.now());
+  }
+}
+
+function getPlayerBurnFxDrawState(player, nowMs) {
+  const fx = player && player._burnFx;
+  if (!fx) return null;
+  const destSize = playerInnerRingDiameterWorld(player);
+  const destX = player.x;
+  const destY = player.y;
+  if (fx.phase === 'attach') {
+    const t = Math.min(1, (nowMs - fx.startMs) / FIRE_ATTACH_MS);
+    const e = 1 - Math.pow(1 - t, 3);
+    if (t >= 1) {
+      fx.phase = 'active';
+      fx.hideFireId = null;
+      return { x: destX, y: destY, size: destSize, alpha: FIRE_OVERLAY_ALPHA };
+    }
+    return {
+      x: fx.fromX + (destX - fx.fromX) * e,
+      y: fx.fromY + (destY - fx.fromY) * e,
+      size: fx.fromSize + (destSize - fx.fromSize) * e,
+      alpha: 1 + (FIRE_OVERLAY_ALPHA - 1) * e
+    };
+  }
+  if (fx.phase === 'fade') {
+    const t = Math.min(1, (nowMs - fx.startMs) / FIRE_FADE_MS);
+    const e = t * t;
+    if (t >= 1) {
+      player._burnFx = null;
+      return null;
+    }
+    return {
+      x: destX,
+      y: destY,
+      size: destSize,
+      alpha: FIRE_OVERLAY_ALPHA * (1 - e)
+    };
+  }
+  return { x: destX, y: destY, size: destSize, alpha: FIRE_OVERLAY_ALPHA };
+}
+
+function drawPlayerBurnFx(ctx, player, camera, timeSec, nowMs) {
+  if (!ctx || !player || !camera) return;
+  const st = getPlayerBurnFxDrawState(player, nowMs != null ? nowMs : performance.now());
+  if (!st) return;
+  const img = typeof TileTextures !== 'undefined' ? TileTextures.fire : null;
+  if (!img) return;
+  const sx = (st.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (st.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const size = st.size * camera.scale;
+  const deathAlpha = player._died && player._deathDrawAlpha != null ? player._deathDrawAlpha : 1;
+  if (typeof drawFireSprite === 'function') {
+    drawFireSprite(ctx, img, sx, sy, size, size, timeSec, st.alpha * deathAlpha);
+  }
 }
 
 function playerIncomingDamageMult(player, nowMs) {
@@ -1364,7 +1651,7 @@ function playerIsHealthRegening(player) {
   if (player.health >= player.maxHealth - 0.02) return false;
   if (playerIsOnHealingStone(player)) return true;
   if (player._lavaDrainRemaining > 0) return false;
-  if (playerTakesLavaDamage(player, game.map)) return false;
+  if (playerIsBurning(player) || playerTakesLavaDamage(player, game.map)) return false;
   if (playerHasNoWaterHealthDrain(player)) return false;
   return true;
 }
@@ -1490,7 +1777,7 @@ function getPlayerHealthBarLayout(player, camera, canvasW, canvasH, timeSec) {
           timeSec
         )
       : innerR + 5;
-  const barW = Math.max(8, innerR * 2 * HEALTH_BAR_INNER_DIAM_FRAC);
+  const barW = Math.max(8, innerR * 2 * getHealthBarInnerDiamFrac(player));
   const barH = Math.max(4, barW * getHealthBarHeightToLength(player));
   const barX = sx - barW / 2;
   const barY = sy - outerR - barH - HEALTH_BAR_ABOVE_GAP_SCREEN_PX;
@@ -1530,18 +1817,70 @@ const CHAT_BUBBLE_DURATION_MS = 5200;
 const CHAT_BUBBLE_FADE_MS = 700;
 const CHAT_BUBBLE_PAD_X = 10;
 const CHAT_BUBBLE_PAD_Y = 3;
-const CHAT_BUBBLE_ABOVE_BODY_PX = 20;
+/** Gap between health bar top and chat bubble / chat input (screen px). */
+const CHAT_UI_ABOVE_HEALTH_BAR_PX = 4;
 const CHAT_BUBBLE_FONT_PX = 24;
 const CHAT_BUBBLE_RADIUS = 0;
-const CHAT_INPUT_ABOVE_CENTER_PX = 46;
-const CHAT_INPUT_WIDTH_TO_ANIMAL = 1.7;
-const CHAT_INPUT_MIN_W = 180;
+const CHAT_INPUT_PLACEHOLDER = 'Chat here...';
+const CHAT_INPUT_PAD_LEFT_PX = 10;
+const CHAT_INPUT_TRAILING_AFTER_TEXT_PX = 10;
 const CHAT_INPUT_MAX_W = 520;
 const CHAT_INPUT_HEIGHT_TO_ANIMAL = 0.28;
 const CHAT_INPUT_MIN_H = 32;
 const CHAT_INPUT_MAX_H = 46;
+/** Screen contour diameter at which chat height begins shrinking (px). */
+const CHAT_UI_HEIGHT_REF_DIAM = 72;
+/** Large-tier contour diameter — max height reduction (px). */
+const CHAT_UI_HEIGHT_LARGE_DIAM = 240;
+const CHAT_UI_HEIGHT_LARGE_SHRINK = 0.36;
+
+function chatUiBoxHeightPx(outerRadiusScreenPx) {
+  const diam = Math.max(0, outerRadiusScreenPx * 2);
+  let h = Math.max(
+    CHAT_INPUT_MIN_H,
+    Math.min(CHAT_INPUT_MAX_H, diam * CHAT_INPUT_HEIGHT_TO_ANIMAL)
+  );
+  if (diam <= CHAT_UI_HEIGHT_REF_DIAM) return h;
+  const t = Math.min(
+    1,
+    (diam - CHAT_UI_HEIGHT_REF_DIAM) / Math.max(1, CHAT_UI_HEIGHT_LARGE_DIAM - CHAT_UI_HEIGHT_REF_DIAM)
+  );
+  h *= 1 - t * CHAT_UI_HEIGHT_LARGE_SHRINK;
+  return Math.max(CHAT_INPUT_MIN_H, h);
+}
+
+function chatUiBubbleFontPx(boxH) {
+  return Math.max(20, Math.min(CHAT_BUBBLE_FONT_PX, boxH - 4));
+}
+
+function measureChatInputTextWidthPx(fontPx, text) {
+  if (!chatCaretMeasureCtx) {
+    chatCaretMeasureCtx = document.createElement('canvas').getContext('2d');
+  }
+  chatCaretMeasureCtx.font = fontPx + 'px Arial, Helvetica, sans-serif';
+  return chatCaretMeasureCtx.measureText(String(text || '')).width;
+}
+
+function chatInputWidthPx(boxH, value, placeholder) {
+  const fontPx = chatUiBubbleFontPx(boxH);
+  const ph = placeholder != null ? placeholder : CHAT_INPUT_PLACEHOLDER;
+  const textW = Math.max(measureChatInputTextWidthPx(fontPx, ph), measureChatInputTextWidthPx(fontPx, value));
+  const w =
+    CHAT_INPUT_PAD_LEFT_PX + textW + CHAT_INPUT_TRAILING_AFTER_TEXT_PX;
+  return Math.min(CHAT_INPUT_MAX_W, Math.ceil(w));
+}
+
+function showEntityChatBubble(entity, text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed || !entity) return;
+  entity._chatBubble = {
+    text: trimmed,
+    until: performance.now() + CHAT_BUBBLE_DURATION_MS
+  };
+}
 
 function showPlayerChatBubble(text) {
+  showEntityChatBubble(game.player, text);
   const trimmed = String(text || '').trim();
   if (!trimmed) return;
   game.chatBubble = {
@@ -1559,6 +1898,51 @@ function fillChatRoundRect(ctx, x, y, w, h, r) {
     ctx.rect(x, y, w, h);
   }
   ctx.fill();
+}
+
+function drawEntityWorldChatBubble(ctx, camera, entity) {
+  const bubble = entity && entity._chatBubble;
+  if (!bubble) return;
+  const now = performance.now();
+  if (now >= bubble.until) {
+    entity._chatBubble = null;
+    return;
+  }
+  const center =
+    typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
+  const sx = (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const offsetAbove = 72;
+  const timeLeft = bubble.until - now;
+  const opacity = timeLeft < CHAT_BUBBLE_FADE_MS ? Math.max(0, timeLeft / CHAT_BUBBLE_FADE_MS) : 1;
+
+  ctx.save();
+  ctx.font = CHAT_BUBBLE_FONT_PX + 'px Arial, Helvetica, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'middle';
+  const textW = ctx.measureText(bubble.text).width;
+  const boxW = textW + CHAT_BUBBLE_PAD_X * 2;
+  const boxH = CHAT_BUBBLE_FONT_PX + CHAT_BUBBLE_PAD_Y * 2;
+  const boxX = sx - boxW / 2;
+  const boxY = sy - offsetAbove - boxH;
+  ctx.globalAlpha = opacity;
+  ctx.fillStyle = CHAT_BUBBLE_BG;
+  fillChatRoundRect(ctx, boxX, boxY, boxW, boxH, CHAT_BUBBLE_RADIUS);
+  ctx.fillStyle = CHAT_BUBBLE_TEXT;
+  ctx.fillText(bubble.text, boxX + CHAT_BUBBLE_PAD_X, boxY + boxH / 2);
+  ctx.restore();
+}
+
+function drawWorldEntityChatBubbles(ctx, camera) {
+  const list = game.worldAnimals;
+  if (!list || !list.length) return;
+  for (let i = 0; i < list.length; i++) drawEntityWorldChatBubble(ctx, camera, list[i]);
+  if (game.players && game.players.length) {
+    for (let j = 0; j < game.players.length; j++) {
+      const p = game.players[j];
+      if (p && p !== game.player) drawEntityWorldChatBubble(ctx, camera, p);
+    }
+  }
 }
 
 function drawPlayerChatBubble(ctx, player, camera, timeSec) {
@@ -1582,16 +1966,17 @@ function drawPlayerChatBubble(ctx, player, camera, timeSec) {
   if (!layout) return;
   const timeLeft = bubble.until - now;
   const opacity = timeLeft < CHAT_BUBBLE_FADE_MS ? Math.max(0, timeLeft / CHAT_BUBBLE_FADE_MS) : 1;
+  const boxH = chatUiBoxHeightPx(layout.outerR);
+  const fontPx = chatUiBubbleFontPx(boxH);
 
   ctx.save();
-  ctx.font = CHAT_BUBBLE_FONT_PX + 'px Arial, Helvetica, sans-serif';
+  ctx.font = fontPx + 'px Arial, Helvetica, sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   const textW = ctx.measureText(bubble.text).width;
   const boxW = textW + CHAT_BUBBLE_PAD_X * 2;
-  const boxH = CHAT_BUBBLE_FONT_PX + CHAT_BUBBLE_PAD_Y * 2;
   const boxX = layout.sx - boxW / 2;
-  const boxY = layout.sy - layout.outerR - CHAT_BUBBLE_ABOVE_BODY_PX - boxH;
+  const boxY = layout.barY - CHAT_UI_ABOVE_HEALTH_BAR_PX - boxH;
   ctx.globalAlpha = opacity;
   ctx.fillStyle = CHAT_BUBBLE_BG;
   fillChatRoundRect(ctx, boxX, boxY, boxW, boxH, CHAT_BUBBLE_RADIUS);
@@ -1669,6 +2054,10 @@ function playerUsesRoarStyleAbility(animal) {
 
 function playerUsesCauseWaveAbility(animal) {
   return animal === 'killer_whale';
+}
+
+function playerUsesWolfHowlAbility(animal) {
+  return animal === 'wolf';
 }
 
 function roarStyleAbilityConfig(animal) {
@@ -1821,6 +2210,9 @@ function playerCrabOrTurtleOnLandFeature(map, player) {
 /** True on lakes, rivers, ocean inner circles, etc. — not dry ocean-column land tiles. */
 function playerPointInWaterSource(map, x, y) {
   if (map.isOnLakeIsland(x, y)) return false;
+  if (typeof map.isPointOnHillOrRock === 'function' && map.isPointOnHillOrRock(x, y, true)) {
+    return false;
+  }
   if (map.isInWaterSpot(x, y)) return true;
   if (map.isLava(x, y)) return false;
   if (map.isInRiver(x, y)) return true;
@@ -2022,6 +2414,9 @@ function playerApplyDiveUnstuck(player, dt) {
 
 function playerIsInDiveWater(player, map) {
   if (!player || !map) return false;
+  if (typeof map.isPointOnHillOrRock === 'function' && map.isPointOnHillOrRock(player.x, player.y, true)) {
+    return false;
+  }
   if (playerPointInWaterSource(map, player.x, player.y)) return true;
   return !!(typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(player.x, player.y));
 }
@@ -2081,6 +2476,10 @@ function abilitySlotLabelForAnimal(animal) {
   if (playerUsesHoldInflateAbility(animal)) return 'Inflate';
   if (playerUsesHoldShellAbility(animal)) return 'Hide in Shell';
   if (playerUsesExtraBoostAbility(animal)) return 'Extra Boost';
+  if (animal === 'gorilla') return 'Throw Banana';
+  if (animal === 'bear' || animal === 'polar_bear') return 'Claw Slash';
+  if (playerUsesWolfHowlAbility(animal)) return 'Howl';
+  if (playerUsesIceSlideBoostAbility(animal)) return 'Slide on Ice';
   const roarCfg = roarStyleAbilityConfig(animal);
   if (roarCfg) return roarCfg.slotLabel;
   if (playerUsesCauseWaveAbility(animal)) return 'Cause Wave';
@@ -2088,7 +2487,7 @@ function abilitySlotLabelForAnimal(animal) {
 }
 
 function playerAbilityKeyHeld() {
-  if (typeof chatOpen !== 'undefined' && chatOpen) return false;
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return false;
   return !!game.keys['KeyW'];
 }
 
@@ -2096,9 +2495,41 @@ function playerAbilityInputHeld() {
   return !!(game.mouseRightHeld || playerAbilityKeyHeld());
 }
 
+function abilityInputDelayBlocksAction(nowMs) {
+  const pending = game._abilityInputPendingFireMs;
+  if (pending == null) return false;
+  if (!playerAbilityInputHeld()) return false;
+  return nowMs < pending;
+}
+
+function scheduleAbilityInputBegin(nowMs) {
+  if (!game.ready || !game.player) return;
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return;
+  if (game._abilityInputPendingFireMs != null) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  game._abilityInputPendingFireMs = now + ABILITY_INPUT_DELAY_MS;
+}
+
+function clearAbilityInputPendingIfReleased() {
+  if (!playerAbilityInputHeld()) game._abilityInputPendingFireMs = null;
+}
+
+function updateAbilityInputDelay(nowMs) {
+  const pending = game._abilityInputPendingFireMs;
+  if (pending == null) return;
+  if (!playerAbilityInputHeld()) {
+    game._abilityInputPendingFireMs = null;
+    return;
+  }
+  if (nowMs >= pending) {
+    game._abilityInputPendingFireMs = null;
+    tryBeginAbilityInput();
+  }
+}
+
 function tryBeginAbilityInput() {
   if (!game.ready || !game.player) return;
-  if (typeof chatOpen !== 'undefined' && chatOpen) return;
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return;
   const player = game.player;
   if (playerUsesHoldChargeAbility(player.animal)) {
     if (tryStartChargeAbility()) player._skipDiveUntilRmbRelease = true;
@@ -2201,7 +2632,8 @@ function updateChargeAbilityState(nowMs) {
     playerUsesHoldChargeAbility(player.animal) &&
     playerAbilityInputHeld() &&
     !player._chargeBlockedUntilRmbRelease &&
-    playerCanUseAbility()
+    playerCanUseAbility() &&
+    !abilityInputDelayBlocksAction(nowMs)
   ) {
     tryStartChargeAbility();
   }
@@ -2333,7 +2765,8 @@ function updateInflateAbilityState(nowMs) {
   if (
     playerAbilityInputHeld() &&
     !player._inflateBlockedUntilRelease &&
-    playerCanUseAbility()
+    playerCanUseAbility() &&
+    !abilityInputDelayBlocksAction(nowMs)
   ) {
     tryStartInflateAbility();
   }
@@ -2491,7 +2924,8 @@ function updateShellAbilityState(nowMs) {
     playerCrabOrTurtleShellEligible(game.map, player) &&
     !playerChargeAbilityActive(player) &&
     !playerInflateAbilityActive(player) &&
-    !playerKickAbilityLocksMove(player)
+    !playerKickAbilityLocksMove(player) &&
+    !abilityInputDelayBlocksAction(nowMs)
   ) {
     tryStartShellAbility();
   }
@@ -2998,6 +3432,7 @@ function playerStopChargeOnPlayerHit(player) {
 }
 
 function playerWantsDive() {
+  if (abilityInputDelayBlocksAction(performance.now())) return false;
   if (game.player && playerChargeAbilityActive(game.player)) return false;
   if (game.player && playerInflateAbilityActive(game.player)) return false;
   if (game.player && playerShellAbilityActive(game.player)) return false;
@@ -3034,6 +3469,7 @@ function playerWantsDive() {
   ) {
     return false;
   }
+  if (game.player && game.map && playerIceSlideBoostInputHeld(game.player, game.map)) return false;
   return !!game.mouseRightHeld;
 }
 
@@ -3044,7 +3480,7 @@ function tryBeginDiveFromInput() {
 
 function playerCanUseAbility() {
   if (!game.ready || !game.player || game.player._died || isDeathSpectating()) return false;
-  if (typeof chatOpen !== 'undefined' && chatOpen) return false;
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return false;
   if (playerChargeAbilityActive(game.player)) return false;
   if (playerInflateAbilityActive(game.player)) return false;
   if (playerShellAbilityActive(game.player)) return false;
@@ -3062,11 +3498,29 @@ function startKickAbilityCooldown(player, nowMs) {
   player.abilityCooldown = DONKEY_ABILITY_COOLDOWN_MS / 1000;
 }
 
+function startBearClawAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + BEAR_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = BEAR_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = BEAR_ABILITY_COOLDOWN_MS / 1000;
+}
+
 function startRoarStyleAbilityCooldown(player, nowMs) {
   const now = nowMs != null ? nowMs : performance.now();
   player._abilityCooldownUntilMs = now + ROAR_STYLE_ABILITY_COOLDOWN_MS;
   player._abilityCooldownTotalMs = ROAR_STYLE_ABILITY_COOLDOWN_MS;
   player.abilityCooldown = ROAR_STYLE_ABILITY_COOLDOWN_MS / 1000;
+}
+
+function startWolfHowlAbilityCooldown(player, nowMs) {
+  startRoarStyleAbilityCooldown(player, nowMs);
+}
+
+function startGorillaThrowCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + GORILLA_THROW_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = GORILLA_THROW_COOLDOWN_MS;
+  player.abilityCooldown = GORILLA_THROW_COOLDOWN_MS / 1000;
 }
 
 function startCauseWaveAbilityCooldown(player, nowMs) {
@@ -3178,12 +3632,14 @@ function playerCauseWaveSmoothRecoverActive(player, nowMs) {
   return now < player._causeWaveSmoothRecoverUntilMs;
 }
 
-function beginCauseWavePlayerSlow(player, nowMs) {
+function beginAbilityCastSlow(player, nowMs, slowMs) {
   const now = nowMs != null ? nowMs : performance.now();
+  const dur = slowMs != null && slowMs > 0 ? slowMs : CAUSE_WAVE_PLAYER_SLOW_MS;
   playerInterruptLeftClickDash(player);
   player._causeWaveSmoothRecoverUntilMs = null;
   player._causeWaveSlowStartMs = now;
-  player._causeWaveSlowUntilMs = now + CAUSE_WAVE_PLAYER_SLOW_MS;
+  player._causeWaveSlowUntilMs = now + dur;
+  player._abilityCastSlowBlendSec = dur / 1000;
   player._kickStopFromSpeed = Math.max(
     player.currentMoveSpeed || 0,
     Math.hypot(player.vx || 0, player.vy || 0),
@@ -3192,12 +3648,17 @@ function beginCauseWavePlayerSlow(player, nowMs) {
   player._kickLockAngle = player.angle;
 }
 
+function beginCauseWavePlayerSlow(player, nowMs) {
+  beginAbilityCastSlow(player, nowMs, CAUSE_WAVE_PLAYER_SLOW_MS);
+}
+
 function updateCauseWavePlayerSlow(player, nowMs) {
   if (!player || !player._causeWaveSlowUntilMs) return;
   const now = nowMs != null ? nowMs : performance.now();
   if (now < player._causeWaveSlowUntilMs) return;
   player._causeWaveSlowUntilMs = null;
   player._causeWaveSlowStartMs = null;
+  player._abilityCastSlowBlendSec = null;
   player._causeWaveSmoothRecoverUntilMs = now + CAUSE_WAVE_SMOOTH_RECOVER_MS;
   playerInterruptLeftClickDash(player);
   if (!playerKickAbilityActiveFx(player)) {
@@ -3305,6 +3766,140 @@ function drawCauseWaves(ctx, camera, nowMs) {
   }
 }
 
+function wolfHowlRadiusWorldForPlayer(player, nowMs) {
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const timeSec = (nowMs != null ? nowMs : performance.now()) / 1000;
+  if (typeof getPlayerContourOuterRadiusWorld === 'function') {
+    return getPlayerContourOuterRadiusWorld(player.animal, visualTiles, imgH, timeSec);
+  }
+  return getPlayerBodyRadiusWorld(player.animal, visualTiles, imgH) * 1.15;
+}
+
+function entityContourRadiusWorld(entity, nowMs) {
+  if (!entity) return 0;
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(entity);
+  const animal = entity.animal || 'mouse';
+  const timeSec = (nowMs != null ? nowMs : performance.now()) / 1000;
+  if (typeof getPlayerContourOuterRadiusWorld === 'function') {
+    return getPlayerContourOuterRadiusWorld(animal, visualTiles, imgH, timeSec);
+  }
+  return getPlayerBodyRadiusWorld(animal, visualTiles, imgH) * 1.15;
+}
+
+function forEachHowlCollisionTarget(exclude, fn) {
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let i = 0; i < world.length; i++) {
+      const a = world[i];
+      if (!a || a === exclude || a._died) continue;
+      fn(a);
+    }
+  }
+  const players = game.players;
+  if (players && players.length) {
+    for (let j = 0; j < players.length; j++) {
+      const p = players[j];
+      if (!p || p === exclude || p._died) continue;
+      fn(p);
+    }
+  }
+}
+
+function howlCircleHitsEntity(howl, entity, nowMs) {
+  if (!howl || !entity || howl.alpha <= 0.001) return false;
+  const center =
+    typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
+  const entityR = entityContourRadiusWorld(entity, nowMs);
+  const dist = Math.hypot(center.x - howl.cx, center.y - howl.cy);
+  return dist <= howl.radiusWorld + entityR;
+}
+
+function spawnWolfHowl(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  beginAbilityCastSlow(player, now, WOLF_HOWL_PLAYER_SLOW_MS);
+  const dir = playerAbilityForwardDir(player);
+  const radiusWorld = wolfHowlRadiusWorldForPlayer(player, now) * WOLF_HOWL_RADIUS_MULT;
+  const center = typeof player.getCenter === 'function' ? player.getCenter() : { x: player.x, y: player.y };
+  const speed = TILE_SIZE * WOLF_HOWL_SPEED_TILES;
+  const spawnDist = radiusWorld * 0.45;
+  if (!game.howls) game.howls = [];
+  game.howls.push({
+    cx: center.x + dir.x * spawnDist,
+    cy: center.y + dir.y * spawnDist,
+    vx: dir.x * speed,
+    vy: dir.y * speed,
+    angle: player.angle,
+    startMs: now,
+    alpha: 0,
+    radiusWorld,
+    owner: player,
+    hitEntities: new Set()
+  });
+  showPlayerChatBubble(WOLF_HOWL_CAST_CHAT);
+  startWolfHowlAbilityCooldown(player, now);
+}
+
+function updateHowls(dt, nowMs) {
+  const list = game.howls;
+  if (!list || !list.length) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let i = list.length - 1; i >= 0; i--) {
+    const howl = list[i];
+    const age = now - howl.startMs;
+    if (age >= CAUSE_WAVE_TRAVEL_MS + CAUSE_WAVE_FADEOUT_MS) {
+      list.splice(i, 1);
+      continue;
+    }
+    howl.cx += howl.vx * dt;
+    howl.cy += howl.vy * dt;
+    if (age < CAUSE_WAVE_FADEIN_MS) {
+      howl.alpha = age / CAUSE_WAVE_FADEIN_MS;
+    } else if (age > CAUSE_WAVE_TRAVEL_MS) {
+      howl.alpha = Math.max(0, 1 - (age - CAUSE_WAVE_TRAVEL_MS) / CAUSE_WAVE_FADEOUT_MS);
+    } else {
+      howl.alpha = 1;
+    }
+  }
+}
+
+function updateHowlAnimalHits(nowMs) {
+  const list = game.howls;
+  if (!list || !list.length) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let hi = 0; hi < list.length; hi++) {
+    const howl = list[hi];
+    if (howl.alpha <= 0.001) continue;
+    forEachHowlCollisionTarget(howl.owner, function (target) {
+      if (howl.hitEntities.has(target)) return;
+      if (!howlCircleHitsEntity(howl, target, now)) return;
+      howl.hitEntities.add(target);
+      showEntityChatBubble(target, WOLF_HOWL_HIT_CHAT);
+    });
+  }
+}
+
+function drawHowls(ctx, camera, nowMs, baseAlpha) {
+  const list = game.howls;
+  if (!list || !list.length) return;
+  const alphaMult = baseAlpha != null ? baseAlpha : 1;
+  for (let i = 0; i < list.length; i++) {
+    const howl = list[i];
+    if (howl.alpha <= 0.001) continue;
+    const sx = (howl.cx - camera.x) * camera.scale + ctx.canvas.width / 2;
+    const sy = (howl.cy - camera.y) * camera.scale + ctx.canvas.height / 2;
+    const radius = howl.radiusWorld * camera.scale;
+    ctx.save();
+    ctx.globalAlpha = alphaMult * howl.alpha * WOLF_HOWL_CIRCLE_ALPHA;
+    ctx.fillStyle = '#000';
+    ctx.beginPath();
+    ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+}
+
 function startKickAbility(player, now, fxType) {
   playerInterruptLeftClickDash(player);
   player._kickStopFromSpeed = Math.max(
@@ -3321,6 +3916,55 @@ function startKickAbility(player, now, fxType) {
   player.abilityActive = true;
 }
 
+function computeBearClawSlashAnchorWorld(player) {
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const innerRWorld = foodPlayerBodyRadiusWorld(player, ts);
+  const scaleWorld = (visualTiles * ts) / imgH;
+  const layout = bearClawSlashLayout(innerRWorld, scaleWorld);
+  const ang = player.angle;
+  const dirX = Math.cos(ang + Math.PI / 2);
+  const dirY = Math.sin(ang + Math.PI / 2);
+  return {
+    worldCx: player.x + dirX * layout.centerLocalY,
+    worldCy: player.y + dirY * layout.centerLocalY,
+    worldAngle: ang,
+    colliderR: layout.colliderR,
+    clawAwWorld: layout.aw,
+    clawAhWorld: layout.ah
+  };
+}
+
+function playerUsesBearClawAbility(animal) {
+  return animal === 'bear' || animal === 'polar_bear';
+}
+
+function finishBearClawAbility(player, nowMs) {
+  if (!player || !player._abilityFx || player._abilityFx.type !== 'bear_claw_slash') return;
+  startBearClawAbilityCooldown(player, nowMs);
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (player._skipDiveUntilRmbRelease) tryBeginDiveFromInput();
+}
+
+function startBearClawAbility(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  playerInterruptLeftClickDash(player);
+  const anchor = computeBearClawSlashAnchorWorld(player);
+  player._abilityFx = {
+    type: 'bear_claw_slash',
+    startMs: now,
+    worldCx: anchor.worldCx,
+    worldCy: anchor.worldCy,
+    worldAngle: anchor.worldAngle,
+    colliderR: anchor.colliderR,
+    clawAwWorld: anchor.clawAwWorld,
+    clawAhWorld: anchor.clawAhWorld
+  };
+  player.abilityActive = true;
+}
+
 function tryUsePlayerAbility() {
   if (!playerCanUseAbility()) return false;
   const player = game.player;
@@ -3328,6 +3972,11 @@ function tryUsePlayerAbility() {
   if (player.animal === 'donkey') {
     AbilityImages.load('donkey_ability');
     startKickAbility(player, now, 'donkey_kick');
+    return true;
+  }
+  if (playerUsesBearClawAbility(player.animal)) {
+    AbilityImages.load('bear_ability');
+    startBearClawAbility(player, now);
     return true;
   }
   if (player.animal === 'zebra') {
@@ -3349,8 +3998,20 @@ function tryUsePlayerAbility() {
     startRoarAbility(player, now);
     return true;
   }
+  if (playerUsesWolfHowlAbility(player.animal)) {
+    spawnWolfHowl(player, now);
+    return true;
+  }
   if (playerUsesCauseWaveAbility(player.animal)) {
     spawnCauseWave(player, now);
+    return true;
+  }
+  if (player.animal === 'gorilla') {
+    if (!playerGorillaCanThrow(game.map, player)) return false;
+    if (typeof FoodSystem === 'undefined' || !FoodSystem.spawnPlayerGorillaThrow) return false;
+    if (!FoodSystem.spawnPlayerGorillaThrow(game.map, player, now)) return false;
+    showPlayerChatBubble('OOOoo Ooo!');
+    startGorillaThrowCooldown(player, now);
     return true;
   }
   if (playerUsesExtraBoostAbility(player.animal)) {
@@ -3371,7 +4032,8 @@ function isKickStyleAbilityFxType(type) {
     type === 'donkey_kick' ||
     type === 'zebra_kick' ||
     type === 'blue_whale_tail_slap' ||
-    type === 'elephant_trunk_swing'
+    type === 'elephant_trunk_swing' ||
+    type === 'bear_claw_slash'
   );
 }
 
@@ -3473,6 +4135,7 @@ function playerKickAbilityLocksMove(player) {
   if (playerCauseWaveSlowActive(player)) return true;
   const fx = playerKickAbilityActiveFx(player);
   if (!fx) return false;
+  if (fx.type === 'bear_claw_slash') return false;
   return kickAbilityFadeAlpha(performance.now() - fx.startMs) > 0.001;
 }
 
@@ -3483,6 +4146,7 @@ function playerAbilityHudActive(player, nowMs) {
   if (playerInflateAbilityActive(player)) return true;
   if (playerShellAbilityActive(player)) return true;
   if (playerExtraBoostActive(player)) return true;
+  if (playerIceSlideBoostActive(player, game.map)) return true;
   if (playerCauseWaveSlowActive(player, nowMs)) return true;
   const roarFx = playerRoarAbilityActiveFx(player);
   if (roarFx) {
@@ -3492,22 +4156,29 @@ function playerAbilityHudActive(player, nowMs) {
   const fx = playerKickAbilityActiveFx(player);
   if (!fx) return false;
   const now = nowMs != null ? nowMs : performance.now();
-  return kickAbilityFadeAlpha(now - fx.startMs) > 0.001;
+  const elapsed = now - fx.startMs;
+  if (fx.type === 'bear_claw_slash') return bearClawSlashAlpha(elapsed) > 0.001;
+  return kickAbilityFadeAlpha(elapsed) > 0.001;
 }
 
 function applyKickAbilityDecel(player, dt, iceSliding) {
   const now = performance.now();
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'bear_claw_slash') return;
   let startMs = null;
   if (playerCauseWaveSlowActive(player, now)) {
     startMs = player._causeWaveSlowStartMs != null ? player._causeWaveSlowStartMs : now;
   } else {
-    const fx = player._abilityFx;
     if (!fx) return;
     startMs = fx.startMs;
   }
   const causeWaveSlow = playerCauseWaveSlowActive(player, now);
   const elapsedSec = (now - startMs) / 1000;
-  const slowSec = causeWaveSlow ? CAUSE_WAVE_SLOW_BLEND_SEC : DONKEY_KICK_SLOW_SEC;
+  const slowSec = causeWaveSlow
+    ? player._abilityCastSlowBlendSec != null
+      ? player._abilityCastSlowBlendSec
+      : CAUSE_WAVE_SLOW_BLEND_SEC
+    : DONKEY_KICK_SLOW_SEC;
   const t = Math.min(1, elapsedSec / slowSec);
   const ease = t * t * (3 - 2 * t);
   const from = player._kickStopFromSpeed > 0 ? player._kickStopFromSpeed : 0;
@@ -3563,6 +4234,73 @@ function drawExtraBoostWorldMark(ctx, camera, fx, baseAlpha, nowMs) {
   ctx.beginPath();
   ctx.arc(sx, sy, dimR, 0, Math.PI * 2);
   ctx.fill();
+  ctx.restore();
+  return true;
+}
+
+function bearClawSlashTotalMs() {
+  return DONKEY_KICK_EXTEND_MS + DONKEY_KICK_HOLD_MS + DONKEY_KICK_FADE_MS;
+}
+
+/** Fade in (extend window), hold, then fade out — no positional motion. */
+function bearClawSlashAlpha(elapsed) {
+  if (elapsed <= 0) return 0;
+  const fadeInMs = DONKEY_KICK_EXTEND_MS;
+  const holdMs = DONKEY_KICK_HOLD_MS;
+  const fadeOutMs = DONKEY_KICK_FADE_MS;
+  if (elapsed < fadeInMs) {
+    const t = elapsed / fadeInMs;
+    return t * t * (3 - 2 * t);
+  }
+  if (elapsed < fadeInMs + holdMs) return 1;
+  const out = elapsed - fadeInMs - holdMs;
+  if (out >= fadeOutMs) return 0;
+  return 1 - out / fadeOutMs;
+}
+
+function bearClawSlashLayout(innerRadius, scale) {
+  const img = AbilityImages.get('bear_ability');
+  const clawScale = scale * BEAR_CLAW_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 148) * clawScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 132) * clawScale;
+  const gap = innerRadius * BEAR_CLAW_BODY_GAP_FRAC;
+  const centerLocalY = innerRadius + gap + ah / 2;
+  const colliderR = Math.max(aw, ah) * 0.5 * BEAR_CLAW_COLLIDER_RADIUS_MULT;
+  return { img, aw, ah, centerLocalY, colliderR };
+}
+
+function getBearClawSlashCircleWorld(player, nowMs, tileSize) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== 'bear_claw_slash') return null;
+  const now = nowMs != null ? nowMs : performance.now();
+  const elapsed = now - fx.startMs;
+  if (bearClawSlashAlpha(elapsed) <= 0.001) return null;
+  if (fx.worldCx == null || fx.worldCy == null || fx.colliderR == null) return null;
+  return {
+    cx: fx.worldCx,
+    cy: fx.worldCy,
+    r: fx.colliderR
+  };
+}
+
+function drawBearClawSlashFxWorld(ctx, camera, nowMs, fx, baseAlpha) {
+  const elapsed = nowMs - fx.startMs;
+  const fade = bearClawSlashAlpha(elapsed);
+  if (fade <= 0.001) return false;
+  const img = AbilityImages.get('bear_ability');
+  const aw = (fx.clawAwWorld || 0) * camera.scale;
+  const ah = (fx.clawAhWorld || 0) * camera.scale;
+  const sx = (fx.worldCx - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (fx.worldCy - camera.y) * camera.scale + ctx.canvas.height / 2;
+
+  ctx.save();
+  ctx.globalAlpha = baseAlpha * fade;
+  ctx.translate(sx, sy);
+  ctx.rotate(fx.worldAngle);
+  if (img && aw > 0 && ah > 0) {
+    ctx.scale(-1, 1);
+    ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+  }
   ctx.restore();
   return true;
 }
@@ -3766,6 +4504,7 @@ function drawPlayerAbilityFx(ctx, player, innerRadius, outerRadius, ringOffset, 
   const fx = player && player._abilityFx;
   if (!fx) return;
   if (fx.type === 'charge' || fx.type === 'inflate' || fx.type === 'extra_boost') return;
+  if (fx.type === 'bear_claw_slash') return;
   let alive = false;
   if (fx.type === 'donkey_kick') {
     alive = drawDonkeyBackKickFx(
@@ -3812,13 +4551,81 @@ function drawPlayerAbilityFx(ctx, player, innerRadius, outerRadius, ringOffset, 
       baseAlpha
     );
   }
-  if (!alive && isKickStyleAbilityFxType(fx.type)) {
+  if (!alive && isKickStyleAbilityFxType(fx.type) && fx.type !== 'bear_claw_slash') {
     startKickAbilityCooldown(player, nowMs);
     player._abilityFx = null;
     player.abilityActive = false;
     player._kickStopFromSpeed = null;
     player._kickLockAngle = null;
     if (player._skipDiveUntilRmbRelease) tryBeginDiveFromInput();
+  }
+}
+
+function playerAbilityOverlayAlpha(player) {
+  if (!player) return 0;
+  const deathAlpha = player._died && player._deathDrawAlpha != null ? player._deathDrawAlpha : 1;
+  if (deathAlpha <= 0.01) return 0;
+  const diveAlpha = player._diveVisualAlpha != null ? player._diveVisualAlpha : 0;
+  return deathAlpha * (1 - diveAlpha);
+}
+
+/** Ability VFX above hills, rocks, and spawners (world-anchored or player-attached). */
+function drawPlayerAbilityOverlays(ctx, player, camera, timeSec, nowMs) {
+  if (!player) return;
+  const animalAlpha = playerAbilityOverlayAlpha(player);
+  if (animalAlpha <= 0.001) return;
+  const now = nowMs != null ? nowMs : performance.now();
+
+  drawCauseWaves(ctx, camera, now);
+  drawHowls(ctx, camera, now, animalAlpha);
+
+  if (playerExtraBoostActive(player)) {
+    const boostFx = player._abilityFx;
+    if (!drawExtraBoostWorldMark(ctx, camera, boostFx, animalAlpha, now)) {
+      finishExtraBoostAbility(player, now, true);
+    }
+  }
+  if (playerUsesRoarStyleAbility(player.animal)) {
+    if (!drawLionRoarFx(ctx, camera, player, now, animalAlpha)) {
+      finishRoarAbility(player, now, true);
+    }
+  }
+
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'bear_claw_slash') {
+    const clawAlive = drawBearClawSlashFxWorld(ctx, camera, now, fx, animalAlpha);
+    if (!clawAlive) finishBearClawAbility(player, now);
+  }
+
+  const kickFx = playerKickAbilityActiveFx(player);
+  if (kickFx && kickFx.type !== 'bear_claw_slash') {
+    const sx = (player.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+    const sy = (player.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+    const imgW = PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
+    const img = PlayerSprite.getImage(player.animal);
+    const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
+    const visualTiles = getPlayerEffectiveVisualTileScale(player);
+    const tileOnScreen = TILE_SIZE * camera.scale;
+    const drawH = tileOnScreen * visualTiles;
+    const scale = drawH / imgH;
+    const inflateScaleMult = getPlayerInflateScale(player, now);
+    const innerRadius =
+      computePlayerBodyRadiusScreenPx(player.animal, visualTiles, imgH, camera.scale) * inflateScaleMult;
+    const ringThickness =
+      computePlayerContourRingThicknessScreenPx(timeSec, camera.scale, player.animal) * inflateScaleMult;
+    const outerRadius = innerRadius + ringThickness;
+    const ringOffSprite =
+      typeof getPlayerContourRingOffsetSpritePx === 'function'
+        ? getPlayerContourRingOffsetSpritePx(player.animal)
+        : { x: 0, y: 0 };
+    const ringOffset = { x: ringOffSprite.x * scale, y: ringOffSprite.y * scale };
+
+    ctx.save();
+    ctx.globalAlpha = animalAlpha;
+    ctx.translate(sx, sy);
+    ctx.rotate(player.angle);
+    drawPlayerAbilityFx(ctx, player, innerRadius, outerRadius, ringOffset, scale, now, 1);
+    ctx.restore();
   }
 }
 
@@ -3906,6 +4713,46 @@ function updateDiveVisualAlpha(player, dt) {
   else alpha = Math.max(0, alpha - rate);
   player._diveVisualAlpha = alpha;
   if (!player.diving && alpha <= 0) player._diveBubbleFill = null;
+}
+
+function playerUsesIceSlideBoostAbility(animal) {
+  return ICE_SLIDE_BOOST_ANIMALS.has(animal);
+}
+
+function playerIceSlideBoostInputHeld(player, map) {
+  if (!player || !map) return false;
+  if (!playerUsesIceSlideBoostAbility(player.animal)) return false;
+  if (!playerIsIceSliding(player, map)) return false;
+  return !!game.mouseRightHeld;
+}
+
+function playerIceSlideBoostActive(player, map) {
+  return playerIceSlideBoostInputHeld(player, map);
+}
+
+function iceSlideBoostCirclePulseScale(timeSec, iceSpeedWorld) {
+  if (!(iceSpeedWorld > ICE_SLIDE_PULSE_MIN_SPEED)) return 1;
+  const w = 0.5 + 0.5 * Math.sin(timeSec * ICE_SLIDE_PULSE_FREQ);
+  return 1 + ICE_SLIDE_PULSE_AMP * w;
+}
+
+function drawIceSlideBoostCircles(ctx, outerRadius, timeSec, iceSpeedWorld) {
+  if (!(outerRadius > 0)) return;
+  const pulse = iceSlideBoostCirclePulseScale(timeSec, iceSpeedWorld);
+  const outerY = outerRadius * ICE_SLIDE_OUTER_CENTER_Y_FRAC;
+  const innerY = outerRadius * ICE_SLIDE_INNER_CENTER_Y_FRAC;
+  const outerR = outerRadius * ICE_SLIDE_OUTER_CIRCLE_RADIUS_FRAC * pulse;
+  const innerR = outerRadius * ICE_SLIDE_INNER_CIRCLE_RADIUS_FRAC * pulse;
+  ctx.save();
+  ctx.fillStyle = '#000';
+  ctx.globalAlpha *= ICE_SLIDE_CIRCLE_ALPHA;
+  ctx.beginPath();
+  ctx.arc(0, outerY, outerR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.beginPath();
+  ctx.arc(0, innerY, innerR, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
 }
 
 function drawPlayerDivingCircles(ctx, innerRadius, timeSec, alpha, fill) {
@@ -4181,6 +5028,12 @@ class Player {
     this._thirstDamageNextMs = null;
     this._lavaDrainRemaining = 0;
     this._lavaDrainRate = 0;
+    this._burning = false;
+    this._burnUntilMs = 0;
+    this._burnNextTickMs = null;
+    this._burnWaterDropsThisTick = 0;
+    this._burnExtinguishOnNextTick = false;
+    this._burnFx = null;
     this._died = false;
     this.animal = 'mouse';
     this.biome = 'land';
@@ -4267,6 +5120,7 @@ class Player {
       );
     }
     if (this.animal === 'donkey') AbilityImages.load('donkey_ability');
+    else if (playerUsesBearClawAbility(this.animal)) AbilityImages.load('bear_ability');
     else if (this.animal === 'zebra') AbilityImages.load('zebra_ability');
     else if (this.animal === 'blue_whale') AbilityImages.load('blue_whale_ability');
     else if (this.animal === 'elephant') AbilityImages.load('elephant_ability');
@@ -4277,13 +5131,15 @@ class Player {
     const kickFxForAnimal =
       this.animal === 'donkey'
         ? 'donkey_kick'
-        : this.animal === 'zebra'
-          ? 'zebra_kick'
-          : this.animal === 'blue_whale'
-            ? 'blue_whale_tail_slap'
-            : this.animal === 'elephant'
-              ? 'elephant_trunk_swing'
-              : null;
+        : playerUsesBearClawAbility(this.animal)
+          ? 'bear_claw_slash'
+          : this.animal === 'zebra'
+            ? 'zebra_kick'
+            : this.animal === 'blue_whale'
+              ? 'blue_whale_tail_slap'
+              : this.animal === 'elephant'
+                ? 'elephant_trunk_swing'
+                : null;
     if (kickFxForAnimal == null && this._abilityFx && isKickStyleAbilityFxType(this._abilityFx.type)) {
       this._abilityFx = null;
       this._kickStopFromSpeed = null;
@@ -4427,19 +5283,56 @@ class Player {
     if (dMax > 0) this.health += dMax;
 
     const noWater = playerHasNoWaterHealthDrain(this);
-    const inLava = playerTakesLavaDamage(this, game.map);
     const nowMs = performance.now();
+    const hazard = playerTouchesBurnHazard(this, game.map);
+    const inWater = playerWaterSourceKind(game.map, this) === 'water';
 
-    if (inLava) {
-      this._thirstDamageNextMs = null;
-      if (this._lavaDamageNextMs == null) {
-        this._lavaDamageNextMs = nowMs;
+    if (hazard) {
+      if (hazard.type === 'fire' && hazard.fire) {
+        const fireScale =
+          hazard.fire.sizeScale != null
+            ? hazard.fire.sizeScale
+            : typeof fireCurrentSizeScale === 'function'
+              ? fireCurrentSizeScale(hazard.fire, nowMs)
+              : 1;
+        playerIgnite(this, nowMs, {
+          x: hazard.fire.x,
+          y: hazard.fire.y,
+          size: TILE_SIZE * fireScale,
+          hideFireId: hazard.fire.id
+        });
+        playerConsumeOverlappingFire(this, game.map);
+      } else {
+        playerIgnite(this, nowMs, {
+          x: this.x,
+          y: this.y,
+          size: TILE_SIZE,
+          hideFireId: null
+        });
       }
-      if (nowMs >= this._lavaDamageNextMs) {
-        while (this._lavaDamageNextMs <= nowMs) {
-          this._lavaDamageNextMs += LAVA_DAMAGE_INTERVAL_MS;
+    } else {
+      playerConsumeOverlappingFire(this, game.map);
+      if (this._burning && inWater) {
+        this._burnExtinguishOnNextTick = true;
+      }
+    }
+
+    const burning = playerIsBurning(this);
+
+    if (burning) {
+      this._thirstDamageNextMs = null;
+      this._lavaDamageNextMs = null;
+      if (this._burnNextTickMs == null) this._burnNextTickMs = nowMs;
+      if (nowMs >= this._burnNextTickMs) {
+        while (this._burnNextTickMs <= nowMs) {
+          this._burnNextTickMs += LAVA_DAMAGE_INTERVAL_MS;
         }
-        playerStartLavaDamagePulse(this);
+        if (this._burnExtinguishOnNextTick || nowMs >= this._burnUntilMs) {
+          playerExtinguishBurn(this, nowMs);
+        } else {
+          this._burnWaterDropsThisTick = 0;
+          playerStartLavaDamagePulse(this);
+        }
       }
     } else if (noWater) {
       this._lavaDamageNextMs = null;
@@ -4455,9 +5348,11 @@ class Player {
     } else {
       this._lavaDamageNextMs = null;
       this._thirstDamageNextMs = null;
-      this._lavaDrainRemaining = 0;
-      this._lavaDrainRate = 0;
-      if (this._healthHud) this._healthHud._lockTargetUntilMs = null;
+      if (!this._burnFx || this._burnFx.phase === 'fade') {
+        this._lavaDrainRemaining = 0;
+        this._lavaDrainRate = 0;
+        if (this._healthHud) this._healthHud._lockTargetUntilMs = null;
+      }
     }
 
     if (this._lavaDrainRemaining > 0 && this._lavaDrainRate > 0) {
@@ -4475,7 +5370,7 @@ class Player {
     const healMult = this._healingStoneHealMult > 1 ? this._healingStoneHealMult : 1;
     const onHealingStone = healMult > 1;
     const canNormalRegen =
-      !inLava && !noWater && !(this._lavaDrainRemaining > 0) && this.health < this.maxHealth;
+      !burning && !noWater && !(this._lavaDrainRemaining > 0) && this.health < this.maxHealth;
     if (lost > 1e-4) {
       playerNotifyHealthDamage(this, lost);
     }
@@ -4776,6 +5671,9 @@ class Player {
         targetSpeed *= turnSlowdown;
       }
       landTargetSpeed = targetSpeed;
+      if (useIceSlide && playerIceSlideBoostActive(this, game.map)) {
+        landTargetSpeed *= ICE_SLIDE_BOOST_SPEED_MULT;
+      }
       targetVx = nx * targetSpeed;
       targetVy = ny * targetSpeed;
       this.movedTowardCursor = true;
@@ -4786,6 +5684,7 @@ class Player {
     if (kickLock) {
       /* Decel already applied above. */
     } else if (useIceSlide) {
+      const iceSlideBoost = playerIceSlideBoostActive(this, game.map);
       const phi1 = this.angle + Math.PI / 2;
       const v0 = Math.hypot(this.iceVx, this.iceVy);
       const phi0 = this.iceVelPhiPrev != null
@@ -4802,9 +5701,10 @@ class Player {
       const speedCap = (landTargetSpeed > 0 ? landTargetSpeed : ICE_REF_SPEED) * foodDragKeep;
       const atSpeedCap = v0 >= speedCap;
 
-      const F2 = dist > deadZone && landTargetSpeed > 0 && !atSpeedCap && !this._hillPinchBraking
-        ? landTargetSpeed * ICE_F2_SCALE
-        : 0;
+      const F2 =
+        dist > deadZone && landTargetSpeed > 0 && !atSpeedCap && !this._hillPinchBraking
+          ? landTargetSpeed * ICE_F2_SCALE * (iceSlideBoost ? ICE_SLIDE_BOOST_F2_MULT : 1)
+          : 0;
       const F1 = v0 > 0.5 ? ICE_F1 * (v0 / ICE_REF_SPEED) : 0;
       const forceMag = F2 - F1;
 
@@ -4813,7 +5713,7 @@ class Player {
 
       const prevVx = this.iceVx;
       const prevVy = this.iceVy;
-      const redirect = ICE_V0_REDIRECT;
+      const redirect = ICE_V0_REDIRECT * (iceSlideBoost ? ICE_SLIDE_BOOST_V0_REDIRECT_MULT : 1);
       this.iceVx = prevVx * (1 - redirect) + v0 * Math.cos(phi0) * redirect + ax * dt;
       this.iceVy = prevVy * (1 - redirect) + v0 * Math.sin(phi0) * redirect + ay * dt;
 
@@ -4828,7 +5728,9 @@ class Player {
           this.iceSteerFade *= Math.exp(-ICE_STEER_FADE * dt);
         }
 
-        const velSteer = (1 - Math.exp(-ICE_VEL_STEER_RATE * dt)) * this.iceSteerFade;
+        const steerRate =
+          ICE_VEL_STEER_RATE * (iceSlideBoost ? ICE_SLIDE_BOOST_STEER_RATE_MULT : 1);
+        const velSteer = (1 - Math.exp(-steerRate * dt)) * this.iceSteerFade;
         const alignVx = curSpeed * Math.cos(phi1);
         const alignVy = curSpeed * Math.sin(phi1);
         this.iceVx += (alignVx - this.iceVx) * velSteer;
@@ -5095,7 +5997,8 @@ class Player {
     } else if (
       this.animal === 'mole' &&
       playerAbilityInputHeld() &&
-      playerMoleCanDig(game.map, this)
+      playerMoleCanDig(game.map, this) &&
+      !abilityInputDelayBlocksAction(performance.now())
     ) {
       tryStartMoleDig(this);
     }
@@ -5148,19 +6051,6 @@ class Player {
     const bubbleAlpha = deathAlpha * diveAlpha;
 
     if (animalAlpha > 0.001) {
-      if (playerExtraBoostActive(this)) {
-        const boostFx = this._abilityFx;
-        const boostNow = performance.now();
-        if (!drawExtraBoostWorldMark(ctx, camera, boostFx, animalAlpha, boostNow)) {
-          finishExtraBoostAbility(this, boostNow, true);
-        }
-      }
-      if (playerUsesRoarStyleAbility(this.animal)) {
-        const roarNow = performance.now();
-        if (!drawLionRoarFx(ctx, camera, this, roarNow, animalAlpha)) {
-          finishRoarAbility(this, roarNow, true);
-        }
-      }
       ctx.save();
       ctx.globalAlpha = animalAlpha;
       ctx.globalCompositeOperation = 'source-over';
@@ -5171,6 +6061,11 @@ class Player {
         ? game.map.getPlayerContourColor(this.x, this.y, this)
         : '#09992f';
       const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
+
+      if (playerIceSlideBoostActive(this, game.map)) {
+        const iceSpeed = Math.hypot(this.iceVx || 0, this.iceVy || 0);
+        drawIceSlideBoostCircles(ctx, outerRadius, timeSec, iceSpeed);
+      }
 
       ctx.save();
       ctx.translate(ringOffset.x, ringOffset.y);
@@ -5183,17 +6078,6 @@ class Player {
         drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
       }
       ctx.restore();
-
-      drawPlayerAbilityFx(
-        ctx,
-        this,
-        innerRadius,
-        outerRadius,
-        ringOffset,
-        scale,
-        performance.now(),
-        animalAlpha
-      );
 
       const sprite = PlayerSprite.getImage(this.animal);
       const inflateFx = playerInflateAbilityActive(this) ? this._abilityFx : null;
@@ -6392,17 +7276,22 @@ function updateAbilitySlot(nowMs) {
   const player = game.player;
   const hud = document.getElementById('hud-bottom');
   const hudHidden = !!(hud && hud.classList.contains('hud-hidden'));
-  const tier =
-    player && typeof getAnimalTier === 'function' ? getAnimalTier(player.animal) : 1;
   const show = !!(
     player &&
     !player._died &&
     !isDeathSpectating() &&
     !hudHidden &&
-    tier > 1
+    playerShowsAbilitySlot(player)
   );
   const now = nowMs != null ? nowMs : performance.now();
   slot.classList.toggle('ability-slot-hidden', !show);
+  let abilityDimmed = false;
+  try {
+    abilityDimmed = !!(show && game.map && playerAbilityHudDimmed(player, game.map));
+  } catch (e) {
+    abilityDimmed = false;
+  }
+  slot.classList.toggle('ability-slot-dimmed', abilityDimmed);
   const abilityHudActive = show && playerAbilityHudActive(player, now);
   slot.classList.toggle('ability-slot-active', abilityHudActive);
   slot.classList.toggle(
@@ -6422,7 +7311,9 @@ function updateAbilitySlot(nowMs) {
     DONKEY_ABILITY_COOLDOWN_MS ||
     ROAR_STYLE_ABILITY_COOLDOWN_MS ||
     CAUSE_WAVE_ABILITY_COOLDOWN_MS ||
-    EXTRA_BOOST_COOLDOWN_MS;
+    EXTRA_BOOST_COOLDOWN_MS ||
+    GORILLA_THROW_COOLDOWN_MS ||
+    BEAR_ABILITY_COOLDOWN_MS;
   const onCd = show && remaining > 0;
   if (cd) cd.classList.toggle('ability-slot-cd-hidden', !onCd);
   if (cdFill) {
@@ -6443,13 +7334,19 @@ function updateDiveSlot(nowMs) {
   const player = game.player;
   const hud = document.getElementById('hud-bottom');
   const hudHidden = !!(hud && hud.classList.contains('hud-hidden'));
-  let inWater = false;
+  let showDive = false;
   try {
-    inWater = !!(player && game.map && playerIsInDiveWater(player, game.map));
+    showDive = !!(
+      player &&
+      game.map &&
+      !player._died &&
+      !isDeathSpectating() &&
+      playerShowsDiveHudSlot(player, game.map)
+    );
   } catch (e) {
-    inWater = false;
+    showDive = false;
   }
-  const show = !!(player && !player._died && !isDeathSpectating() && !hudHidden && inWater);
+  const show = !!(player && !player._died && !isDeathSpectating() && !hudHidden && showDive);
   slot.classList.toggle('dive-slot-hidden', !show);
   if (!show) {
     slot.classList.remove('dive-slot-active');
@@ -6672,10 +7569,13 @@ function die() {
   player.health = 0;
   player._lavaDrainRemaining = 0;
   player._lavaDrainRate = 0;
+  playerClearBurnState(player);
+  player._burnFx = null;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
   player._deathDrawAlpha = 1;
   game.causeWaves = [];
+  game.howls = [];
   player._causeWaveSlowUntilMs = null;
   player._causeWaveSlowStartMs = null;
   player._causeWaveSmoothRecoverUntilMs = null;
@@ -6843,8 +7743,9 @@ document.addEventListener('keydown', e => {
       }
     }
   }
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return;
   game.keys[e.code] = true;
-  if (e.code === 'Space') game.player.running = true;
+  if (e.code === 'Space' && game.player) game.player.running = true;
 });
 document.addEventListener('keyup', e => {
   game.keys[e.code] = false;
@@ -6854,6 +7755,7 @@ document.addEventListener('keyup', e => {
       stopChargeAbility(game.player, performance.now(), true);
     }
     if (!playerAbilityInputHeld()) {
+      clearAbilityInputPendingIfReleased();
       game.player._chargeBlockedUntilRmbRelease = false;
       game.player._inflateBlockedUntilRelease = false;
       game.player._shellBlockedUntilRelease = false;
@@ -6876,8 +7778,9 @@ function syncMouseFromPointerEvent(e) {
 function setMouseRightHeld(held) {
   const wasHeld = !!game.mouseRightHeld;
   game.mouseRightHeld = !!held;
-  if (held && !wasHeld) tryBeginAbilityInput();
+  if (held && !wasHeld) scheduleAbilityInputBegin();
   if (!held && wasHeld && game.player) {
+    clearAbilityInputPendingIfReleased();
     if (playerChargeAbilityActive(game.player) && !playerAbilityKeyHeld()) {
       stopChargeAbility(game.player, performance.now(), true);
     }
@@ -6920,6 +7823,7 @@ canvas.addEventListener('mousedown', e => {
   const local = canvasLocalFromEvent(e);
   syncMouseFromCanvas(local.x, local.y);
   if (e.button === 0) {
+    dismissChatInputFocusForGameplay();
     if (tryUpgradeClickAt(local.x, local.y)) return;
     game.mouseLeftHeld = true;
     game.player.dash();
@@ -6966,8 +7870,8 @@ canvas.addEventListener('mousemove', e => {
 // Ability (W)
 document.addEventListener('keydown', e => {
   if (e.code !== 'KeyW' || e.repeat) return;
-  if (typeof chatOpen !== 'undefined' && chatOpen) return;
-  tryBeginAbilityInput();
+  if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return;
+  scheduleAbilityInputBegin();
 });
 
 // Chat / commands: T to open, Enter to submit, Escape to close
@@ -6977,14 +7881,27 @@ const chatCaret = document.getElementById('chat-caret');
 let chatOpen = false;
 let chatCaretMeasureCtx = null;
 
+function chatInputFocused() {
+  return !!(chatOpen && chatInput && document.activeElement === chatInput);
+}
+
+function chatBlocksGameplay() {
+  return chatInputFocused();
+}
+
+function dismissChatInputFocusForGameplay() {
+  if (!chatInputFocused()) return;
+  chatInput.blur();
+  for (const code in game.keys) {
+    if (Object.prototype.hasOwnProperty.call(game.keys, code)) game.keys[code] = false;
+  }
+  if (game.player) game.player.running = false;
+  updateChatCaretPosition();
+}
+
 function updateChatInputPosition() {
   if (!chatOpen || !chatContainer || !game.player || !game.camera) return;
   const cam = game.camera;
-  const x = (game.player.x - cam.x) * cam.scale + canvas.width / 2;
-  const y = (game.player.y - cam.y) * cam.scale + canvas.height / 2 - CHAT_INPUT_ABOVE_CENTER_PX;
-  chatContainer.style.left = x + 'px';
-  chatContainer.style.top = y + 'px';
-  if (!chatInput) return;
   const layout = getPlayerHealthBarLayout(
     game.player,
     cam,
@@ -6993,22 +7910,25 @@ function updateChatInputPosition() {
     performance.now() / 1000
   );
   if (!layout) return;
-  const diam = layout.outerR * 2;
-  const w = Math.max(
-    CHAT_INPUT_MIN_W,
-    Math.min(CHAT_INPUT_MAX_W, diam * CHAT_INPUT_WIDTH_TO_ANIMAL)
-  );
-  const h = Math.max(
-    CHAT_INPUT_MIN_H,
-    Math.min(CHAT_INPUT_MAX_H, diam * CHAT_INPUT_HEIGHT_TO_ANIMAL)
-  );
-  chatInput.style.width = w + 'px';
-  chatInput.style.height = h + 'px';
+  const h = chatUiBoxHeightPx(layout.outerR);
+  const w = chatInput
+    ? chatInputWidthPx(h, chatInput.value, chatInput.placeholder || CHAT_INPUT_PLACEHOLDER)
+    : chatInputWidthPx(h, '', CHAT_INPUT_PLACEHOLDER);
+  if (chatInput) {
+    chatInput.style.width = w + 'px';
+    chatInput.style.height = h + 'px';
+    chatInput.style.fontSize = chatUiBubbleFontPx(h) + 'px';
+    chatInput.style.paddingRight = CHAT_INPUT_TRAILING_AFTER_TEXT_PX + 'px';
+    chatInput.style.paddingLeft = CHAT_INPUT_PAD_LEFT_PX + 'px';
+  }
+  const centerY = layout.barY - CHAT_UI_ABOVE_HEALTH_BAR_PX - h / 2;
+  chatContainer.style.left = layout.sx + 'px';
+  chatContainer.style.top = centerY + 'px';
 }
 
 function updateChatCaretPosition() {
   if (!chatCaret || !chatInput) return;
-  if (!chatOpen) {
+  if (!chatOpen || document.activeElement !== chatInput) {
     chatCaret.style.display = 'none';
     return;
   }
@@ -7038,7 +7958,7 @@ function openChat() {
   chatOpen = true;
   chatContainer.style.display = 'block';
   chatInput.value = '';
-  chatInput.placeholder = 'Chat here...';
+  chatInput.placeholder = CHAT_INPUT_PLACEHOLDER;
   updateChatInputPosition();
   updateChatCaretPosition();
   restartChatCaretBlink();
@@ -7183,6 +8103,16 @@ document.addEventListener('keydown', e => {
   }
 });
 
+document.addEventListener(
+  'pointerdown',
+  e => {
+    if (e.button !== 0 || !chatInputFocused()) return;
+    if (chatContainer && chatContainer.contains(e.target)) return;
+    dismissChatInputFocusForGameplay();
+  },
+  true
+);
+
 if (chatInput) {
   chatInput.addEventListener('keydown', e => {
     if (e.code === 'Enter') {
@@ -7195,10 +8125,22 @@ if (chatInput) {
     requestAnimationFrame(updateChatCaretPosition);
   });
   chatInput.addEventListener('input', () => {
+    updateChatInputPosition();
     updateChatCaretPosition();
     restartChatCaretBlink();
   });
-  chatInput.addEventListener('click', updateChatCaretPosition);
+  chatInput.addEventListener('focus', () => {
+    updateChatCaretPosition();
+    restartChatCaretBlink();
+  });
+  chatInput.addEventListener('blur', () => {
+    updateChatCaretPosition();
+  });
+  chatInput.addEventListener('click', () => {
+    chatInput.focus();
+    updateChatCaretPosition();
+    restartChatCaretBlink();
+  });
   chatInput.addEventListener('keyup', updateChatCaretPosition);
   chatInput.addEventListener('scroll', updateChatCaretPosition);
 }
@@ -7210,6 +8152,7 @@ function init() {
       try {
         PlayerSprite.load();
         AbilityImages.load('donkey_ability');
+        AbilityImages.load('bear_ability');
         AbilityImages.load('zebra_ability');
         AbilityImages.load('blue_whale_ability');
         AbilityImages.load('elephant_ability');
@@ -7373,8 +8316,11 @@ function gameLoop(timestamp) {
       const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
       const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, null);
+      if (game.map && typeof game.map.updateFires === 'function') {
+        game.map.updateFires(nowMs, foodViewBounds);
+      }
     } else {
-      if (!chatOpen && game.keys['KeyU']) {
+      if (!chatBlocksGameplay() && game.keys['KeyU']) {
         if (nowMs - game.lastDevXpBoostMs >= DEV_XP_BOOST_COOLDOWN_MS) {
           const boost = getDevXpBoostAmount(game.player.xp);
           if (boost > 0) {
@@ -7383,18 +8329,19 @@ function gameLoop(timestamp) {
           }
         }
       }
-      if (!chatOpen && game.keys['KeyI']) {
+      if (!chatBlocksGameplay() && game.keys['KeyI']) {
         if (nowMs - game.lastDevXpHoldMs >= DEV_XP_HOLD_COOLDOWN_MS) {
           grantPlayerXp(game.player, 1);
           game.lastDevXpHoldMs = nowMs;
         }
       }
-      if (!chatOpen && game.keys['KeyS'] && game.player) {
+      if (!chatBlocksGameplay() && game.keys['KeyS'] && game.player) {
         if (nowMs - game.lastSpitWaterMs >= SPIT_WATER_COOLDOWN_MS) {
           game.lastSpitWaterMs = nowMs;
           tryPlayerSpitWater(game.player);
         }
       }
+      updateAbilityInputDelay(nowMs);
       updateChargeAbilityState(nowMs);
       updateInflateAbilityState(nowMs);
       updateShellAbilityState(nowMs);
@@ -7425,6 +8372,11 @@ function gameLoop(timestamp) {
       const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
       const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player);
+      if (game.map && typeof game.map.updateFires === 'function') {
+        game.map.updateFires(nowMs, foodViewBounds);
+      }
+      updateHowls(dt, nowMs);
+      updateHowlAnimalHits(nowMs);
       if (game.causeWaves.length && typeof FoodSystem.applyCauseWaveDrift === 'function') {
         FoodSystem.applyCauseWaveDrift(
           game.map,
@@ -7492,9 +8444,9 @@ function gameLoop(timestamp) {
       drawFoodBeforePlayer:
         !hidePlayer && !divingUnder && !climbMode ? drawTreeFruitMouthBelowPlayer : null,
       drawPlayerBelowHills: !drawOnTop && !climbMode && !divingUnder ? drawPlayer : null,
-      drawCauseWavesBeforePlayer: (c) => drawCauseWaves(c, renderCamera, performance.now()),
       terrainClimbMode: climbMode,
-      playerTier
+      playerTier,
+      hideFireId: playerBurnFxHidesFireId(game.player)
     });
     if (climbMode) {
       if (typeof FoodSystem !== 'undefined') {
@@ -7508,7 +8460,6 @@ function gameLoop(timestamp) {
           { belowPlayerOnly: true }
         );
       }
-      drawCauseWaves(ctx, renderCamera, performance.now());
       drawPlayerSafe(ctx, drawPlayer);
       if (typeof climberOverlayFinish === 'function') {
         climberOverlayFinish(ctx);
@@ -7534,6 +8485,25 @@ function gameLoop(timestamp) {
     }
     if (drawOnTop) {
       drawPlayerSafe(ctx, drawPlayer);
+    }
+    if (!hidePlayer && game.player) {
+      const abilityNow = performance.now();
+      drawPlayerAbilityOverlays(ctx, game.player, renderCamera, timeSec, abilityNow);
+      drawPlayerBurnFx(ctx, game.player, renderCamera, timeSec, abilityNow);
+      if (typeof FoodSystem !== 'undefined' && FoodSystem.drawGorillaThrows && game.map) {
+        const vb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
+        FoodSystem.drawGorillaThrows(
+          ctx,
+          game.map,
+          renderCamera,
+          timeSec,
+          vb.left,
+          vb.top,
+          vb.right,
+          vb.bottom,
+          game.player.getTier()
+        );
+      }
     }
     if (typeof FoodSystem !== 'undefined' && FoodSystem.drawTreeFruitMouthPullOverlays) {
       FoodSystem.drawTreeFruitMouthPullOverlays(
@@ -7570,6 +8540,7 @@ function gameLoop(timestamp) {
       game.floatingMessage = null;
     }
     drawPlayerChatBubble(ctx, game.player, renderCamera, timeSec);
+    drawWorldEntityChatBubbles(ctx, renderCamera);
     updateChatInputPosition();
     drawUpgradeUI(ctx, timestamp);
     if (!TEMP_DISABLE_MINIMAP) {
