@@ -275,21 +275,36 @@ function seededRandom(seed) {
   };
 }
 
-const FIRE_SIZE_TILES = 1;
-const FIRE_COLLIDER_RADIUS_TILES = 0.5;
+const FIRE_WIDTH_TILES = 0.9;
+const FIRE_HEIGHT_TILES = 0.75;
+/** @deprecated use FIRE_HEIGHT_TILES */
+const FIRE_SIZE_TILES = FIRE_HEIGHT_TILES;
+const FIRE_COLLIDER_RADIUS_TILES = FIRE_WIDTH_TILES * 0.5;
+const BLACK_DRAGON_FIRE_DRAW_MULT = 1.68;
+const BLACK_DRAGON_FIRE_COLLIDER_MULT = 1.52;
 const FIRE_FLIP_INTERVAL_SEC = 0.25;
 const FIRE_MIN_SEP_TILES = 1.5;
 const FIRE_LAUNCH_FLIGHT_MS = 520;
-const FIRE_LAUNCH_DECEL_START = 0.62;
-const FIRE_LAUNCH_STOP_SPEED = 7;
-const FIRE_LAND_IDLE_MS = 5000;
-const FIRE_DIE_MS = 5000;
+const FIRE_LAUNCH_DECEL_START = 0.52;
+const FIRE_LAUNCH_STOP_SPEED = 14;
+const FIRE_LAUNCH_DECEL_TAU_SEC = 0.24;
+const FIRE_LAND_IDLE_MS = 2000;
+const FIRE_DIE_MS = 480;
 const FIRE_MAX_PER_LAKE_MIN = 2;
 const FIRE_MAX_PER_LAKE_MAX = 3;
 const FIRE_SPAWN_INTERVAL_MIN_MS = 2200;
 const FIRE_SPAWN_INTERVAL_MAX_MS = 4000;
 const FIRE_LAUNCH_SCALE_START = 0.08;
-const FIRE_DIE_SCALE_END = 0.12;
+const FIRE_DIE_SCALE_END = 0.06;
+const FIRE_PULSE_RAD_PER_SEC = 6.5;
+const FIRE_PULSE_AMP = 0.08;
+const FIRE_BASE_CIRCLE_COLOR = '#b9de68';
+const FIRE_BASE_CIRCLE_DIAM_FRAC = 0.8;
+const FIRE_BASE_CIRCLE_ALPHA_MIN = 0.34;
+const FIRE_BASE_CIRCLE_ALPHA_MAX = 0.82;
+/** Lift circle center upward vs fire foot (fraction of pulsed fire height). */
+const FIRE_BASE_CIRCLE_Y_LIFT_FRAC = 0.17;
+const DRAGON_FIRE_TRAVEL_TILES = 5;
 const FIRE_LAND_EXTRA_MIN_TILES = 0.35;
 const FIRE_LAND_EXTRA_MAX_TILES = 2.15;
 
@@ -325,22 +340,65 @@ function fireCurrentSizeScale(f, nowMs) {
   return 1;
 }
 
+function fireDrawSizeMult(f) {
+  return f && f._drawSizeMult != null && f._drawSizeMult > 0 ? f._drawSizeMult : 1;
+}
+
+function fireAspectWidthOverHeight() {
+  return FIRE_WIDTH_TILES / FIRE_HEIGHT_TILES;
+}
+
 function fireCurrentRadiusPx(f, nowMs) {
   const base = f && f.r > 0 ? f.r : fireWorldRadiusPx(TILE_SIZE);
-  return base * fireCurrentSizeScale(f, nowMs);
+  return base * fireCurrentSizeScale(f, nowMs) * fireDrawSizeMult(f);
 }
 
 function fireSpriteFlipped(timeSec) {
   return Math.floor((timeSec || 0) / FIRE_FLIP_INTERVAL_SEC) % 2 === 1;
 }
 
-function drawFireSprite(ctx, img, sx, sy, w, h, timeSec, alpha) {
+function firePulseScale(timeSec, phaseRad) {
+  return 1 + FIRE_PULSE_AMP * Math.sin((timeSec || 0) * FIRE_PULSE_RAD_PER_SEC + (phaseRad || 0));
+}
+
+function firePulseBlend(timeSec, phaseRad) {
+  const s = Math.sin((timeSec || 0) * FIRE_PULSE_RAD_PER_SEC + (phaseRad || 0));
+  return (s + 1) * 0.5;
+}
+
+function drawFireBaseCircle(ctx, sx, sy, pw, ph, pulseBlend, alphaMult) {
+  if (!ctx || !(pw > 0) || !(ph > 0)) return;
+  const blend = pulseBlend != null ? pulseBlend : 0.5;
+  const fillA =
+    (FIRE_BASE_CIRCLE_ALPHA_MIN +
+      (FIRE_BASE_CIRCLE_ALPHA_MAX - FIRE_BASE_CIRCLE_ALPHA_MIN) * blend) *
+    (alphaMult != null ? alphaMult : 1);
+  if (fillA <= 0.001) return;
+  const r = (pw * FIRE_BASE_CIRCLE_DIAM_FRAC) / 2;
+  const cx = sx;
+  const cy = sy + ph / 2 - ph * FIRE_BASE_CIRCLE_Y_LIFT_FRAC;
+  ctx.save();
+  ctx.globalAlpha *= fillA;
+  ctx.fillStyle = FIRE_BASE_CIRCLE_COLOR;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawFireSprite(ctx, img, sx, sy, w, h, timeSec, alpha, pulsePhaseRad, drawBaseCircle) {
   if (!ctx || !img || !(w > 0) || !(h > 0) || !(alpha > 0.001)) return;
+  const pulse = firePulseScale(timeSec, pulsePhaseRad);
+  const pw = w * pulse;
+  const ph = h * pulse;
+  if (drawBaseCircle !== false) {
+    drawFireBaseCircle(ctx, sx, sy, pw, ph, firePulseBlend(timeSec, pulsePhaseRad), alpha);
+  }
   ctx.save();
   ctx.globalAlpha *= alpha;
   ctx.translate(sx, sy);
   if (fireSpriteFlipped(timeSec)) ctx.scale(-1, 1);
-  ctx.drawImage(img, -w / 2, -h / 2, w, h);
+  ctx.drawImage(img, -pw / 2, -ph / 2, pw, ph);
   ctx.restore();
 }
 
@@ -354,8 +412,7 @@ function fireOverlapsLava(map, x, y, r) {
   return false;
 }
 
-function firePointBlocked(map, x, y, r, fires) {
-  if (!map.isInVolcanoTile1(x, y)) return true;
+function firePointBlockedOnLand(map, x, y, r, fires) {
   if (x - r < 0 || x + r > map.width || y - r < 0 || y + r > map.height) return true;
   if (fireOverlapsLava(map, x, y, r)) return true;
   if (typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(x, y)) return true;
@@ -372,6 +429,11 @@ function firePointBlocked(map, x, y, r, fires) {
     }
   }
   return false;
+}
+
+function firePointBlocked(map, x, y, r, fires) {
+  if (!map.isInVolcanoTile1(x, y)) return true;
+  return firePointBlockedOnLand(map, x, y, r, fires);
 }
 
 function lavaLakeFireLaunchOrigin(lake) {
@@ -407,10 +469,12 @@ function pickFireLaunchTarget(map, lake, fires) {
 
 function countFiresForLake(fires, lakeIndex) {
   let n = 0;
-  if (!fires) return 0;
+  if (!fires || lakeIndex == null || lakeIndex < 0) return 0;
   for (let i = 0; i < fires.length; i++) {
     const f = fires[i];
-    if (f && f.active && f.lakeIndex === lakeIndex) n++;
+    if (!f || !f.active || f.lakeIndex !== lakeIndex) continue;
+    if (f.phase === 'flight') continue;
+    n++;
   }
   return n;
 }
@@ -426,27 +490,23 @@ function lavaLakeVisibleForFire(map, lake, vb) {
   );
 }
 
-function createLaunchedFire(map, lakeIndex, nowMs) {
-  const lake = map.lavaLakes[lakeIndex];
-  if (!lake) return null;
-  const target = pickFireLaunchTarget(map, lake, map.fires);
-  if (!target) return null;
-  const from = lavaLakeFireLaunchOrigin(lake);
+function buildLaunchedFire(map, fromX, fromY, targetX, targetY, nowMs, lakeIndex) {
   const ts = map.tileSize;
-  const dx = target.x - from.x;
-  const dy = target.y - from.y;
+  const dx = targetX - fromX;
+  const dy = targetY - fromY;
   const travelPx = Math.hypot(dx, dy) || ts;
   const cruiseSpeed = travelPx / Math.max(0.08, FIRE_LAUNCH_FLIGHT_MS / 1000);
   if (map._nextFireId == null) map._nextFireId = 1;
+  const mag = travelPx || 1;
   return {
     id: map._nextFireId++,
-    lakeIndex,
-    x: from.x,
-    y: from.y,
-    fromX: from.x,
-    fromY: from.y,
-    targetX: target.x,
-    targetY: target.y,
+    lakeIndex: lakeIndex != null ? lakeIndex : -1,
+    x: fromX,
+    y: fromY,
+    fromX,
+    fromY,
+    targetX,
+    targetY,
     spawnStartMs: nowMs,
     landedAtMs: null,
     dieStartMs: null,
@@ -455,8 +515,8 @@ function createLaunchedFire(map, lakeIndex, nowMs) {
     phase: 'flight',
     r: fireWorldRadiusPx(ts),
     sizeScale: FIRE_LAUNCH_SCALE_START,
-    _dirX: dx / travelPx,
-    _dirY: dy / travelPx,
+    _dirX: dx / mag,
+    _dirY: dy / mag,
     _travelPx: travelPx,
     _dist: 0,
     _speed: cruiseSpeed * 0.55,
@@ -465,19 +525,176 @@ function createLaunchedFire(map, lakeIndex, nowMs) {
   };
 }
 
-function initFireLaunchState(map) {
+function createLaunchedFire(map, lakeIndex, nowMs) {
+  const lake = map.lavaLakes[lakeIndex];
+  if (!lake) return null;
+  const target = pickFireLaunchTarget(map, lake, map.fires);
+  if (!target) return null;
+  const from = lavaLakeFireLaunchOrigin(lake);
+  return buildLaunchedFire(map, from.x, from.y, target.x, target.y, nowMs, lakeIndex);
+}
+
+function pickDragonFireLaunchTarget(map, fromX, fromY, dirX, dirY, travelTiles) {
+  const ts = map.tileSize;
+  const tiles = travelTiles > 0 ? travelTiles : DRAGON_FIRE_TRAVEL_TILES;
+  const travelPx = tiles * ts;
+  const dMag = Math.hypot(dirX, dirY) || 1;
+  const ux = dirX / dMag;
+  const uy = dirY / dMag;
+  return { x: fromX + ux * travelPx, y: fromY + uy * travelPx };
+}
+
+function fireVolleyDirOffsets(count, spreadRad) {
+  if (count <= 1) return [0];
+  if (count === 2) return [-spreadRad * 0.5, spreadRad * 0.5];
+  if (count >= 3) return [-spreadRad, 0, spreadRad];
+  return [0];
+}
+
+function fireRotateDir(dirX, dirY, angleRad) {
+  const mag = Math.hypot(dirX, dirY) || 1;
+  const nx = dirX / mag;
+  const ny = dirY / mag;
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  return { x: nx * c - ny * s, y: nx * s + ny * c };
+}
+
+function spawnDragonFireProjectile(map, player, nowMs) {
+  if (!map || !player) return false;
+  if (typeof playerMouthWorldPos !== 'function') return false;
+  const mouth = playerMouthWorldPos(player);
+  if (!mouth) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  const travelTiles =
+    typeof playerDragonFireTravelTiles === 'function'
+      ? playerDragonFireTravelTiles(player)
+      : DRAGON_FIRE_TRAVEL_TILES;
+  let count = 1;
+  let spreadRad = 0;
+  if (player.animal === 'black_dragon') {
+    const xp = player.xp != null ? player.xp : 0;
+    if (xp >= 20000000) {
+      count = 3;
+      spreadRad = (30 * Math.PI) / 180;
+    } else {
+      count = 2;
+      spreadRad = (45 * Math.PI) / 180;
+    }
+  }
+  const offsets = fireVolleyDirOffsets(count, spreadRad);
+  if (!map.fires) map.fires = [];
+  for (let i = 0; i < offsets.length; i++) {
+    const dir = fireRotateDir(mouth.dirX, mouth.dirY, offsets[i]);
+    const target = pickDragonFireLaunchTarget(
+      map,
+      mouth.x,
+      mouth.y,
+      dir.x,
+      dir.y,
+      travelTiles
+    );
+    const fire = buildLaunchedFire(map, mouth.x, mouth.y, target.x, target.y, now, -1);
+    fire._shooterRef = player;
+    if (player.animal === 'black_dragon') {
+      fire._drawSizeMult = BLACK_DRAGON_FIRE_DRAW_MULT;
+      fire.r = fireWorldRadiusPx(map.tileSize) * BLACK_DRAGON_FIRE_COLLIDER_MULT;
+    }
+    map.fires.push(fire);
+  }
+  return true;
+}
+
+function fireWasShotByEntity(f, entity) {
+  return !!(f && entity && f._shooterRef != null && f._shooterRef === entity);
+}
+
+function fireIsDragonPlayerShot(f) {
+  const shooter = f && f._shooterRef;
+  if (!shooter) return false;
+  const animal = shooter.animal;
+  return animal === 'dragon' || animal === 'black_dragon';
+}
+
+function fireEntityBodyRadiusWorld(entity, map) {
+  const ts = map && map.tileSize ? map.tileSize : TILE_SIZE;
+  if (typeof foodPlayerBodyRadiusWorld === 'function') {
+    return foodPlayerBodyRadiusWorld(entity, ts);
+  }
+  return ts * 0.45;
+}
+
+function flyingFireOverlapsEntity(f, entity, map, nowMs) {
+  if (!f || !entity || entity._died) return false;
+  if (!f.active || f.phase !== 'flight' || f.landed) return false;
+  if (fireWasShotByEntity(f, entity)) return false;
+  const entityR = fireEntityBodyRadiusWorld(entity, map);
+  const fireR = fireCurrentRadiusPx(f, nowMs);
+  return Math.hypot(entity.x - f.x, entity.y - f.y) <= fireR + entityR * 0.94;
+}
+
+function tryConsumeFlyingFireOnEntity(map, f, entity, nowMs) {
+  if (!flyingFireOverlapsEntity(f, entity, map, nowMs)) return false;
+  const sizeScale = f.sizeScale != null ? f.sizeScale : fireCurrentSizeScale(f, nowMs);
+  const size = map.tileSize * FIRE_HEIGHT_TILES * sizeScale * fireDrawSizeMult(f);
+  if (
+    typeof playerCanBurnFromFire === 'function'
+      ? playerCanBurnFromFire(entity, f)
+      : typeof playerCanCatchFire === 'function' && playerCanCatchFire(entity)
+  ) {
+    if (typeof playerIgnite === 'function') {
+      playerIgnite(entity, nowMs, { x: f.x, y: f.y, size, hideFireId: null });
+    }
+  }
+  return true;
+}
+
+function processFlyingFireEntityCollisions(map, nowMs, entities) {
+  const fires = map && map.fires;
+  if (!fires || !fires.length || !entities || !entities.length) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let i = fires.length - 1; i >= 0; i--) {
+    const f = fires[i];
+    if (!f || !f.active || f.phase !== 'flight') continue;
+    for (let e = 0; e < entities.length; e++) {
+      const entity = entities[e];
+      if (!entity || entity._died) continue;
+      if (tryConsumeFlyingFireOnEntity(map, f, entity, now)) {
+        f.active = false;
+        fires.splice(i, 1);
+        break;
+      }
+    }
+  }
+}
+
+function ensureFireSpawnSchedulers(map, resetAll) {
   const lakes = map.lavaLakes || [];
-  map.fires = [];
-  map._nextFireId = 1;
-  map._fireLakeMax = new Array(lakes.length);
-  map._fireNextSpawnMs = new Array(lakes.length);
+  if (!map.fires) map.fires = [];
+  if (resetAll) {
+    map.fires = [];
+    map._nextFireId = 1;
+    map._fireLakeMax = new Array(lakes.length);
+    map._fireNextSpawnMs = new Array(lakes.length);
+  } else {
+    if (!map._fireLakeMax) map._fireLakeMax = [];
+    if (!map._fireNextSpawnMs) map._fireNextSpawnMs = [];
+  }
   const now = typeof performance !== 'undefined' ? performance.now() : 0;
   for (let i = 0; i < lakes.length; i++) {
-    map._fireLakeMax[i] =
-      FIRE_MAX_PER_LAKE_MIN +
-      Math.floor(Math.random() * (FIRE_MAX_PER_LAKE_MAX - FIRE_MAX_PER_LAKE_MIN + 1));
-    map._fireNextSpawnMs[i] = now + 200 + Math.random() * 3200;
+    if (resetAll || map._fireNextSpawnMs[i] == null) {
+      map._fireLakeMax[i] =
+        FIRE_MAX_PER_LAKE_MIN +
+        Math.floor(Math.random() * (FIRE_MAX_PER_LAKE_MAX - FIRE_MAX_PER_LAKE_MIN + 1));
+      map._fireNextSpawnMs[i] = now + 200 + Math.random() * 3200;
+    }
   }
+  if (map._fireLakeMax.length > lakes.length) map._fireLakeMax.length = lakes.length;
+  if (map._fireNextSpawnMs.length > lakes.length) map._fireNextSpawnMs.length = lakes.length;
+}
+
+function initFireLaunchState(map) {
+  ensureFireSpawnSchedulers(map, true);
 }
 
 /** Max world radius from lake center for draw culling (boundary pulse, inners, edge blobs). */
@@ -1697,8 +1914,12 @@ const HILL_SMALL_SOLO_BUMP_CHANCE = 0.62;
 const HILL_COLOR = '#08992f';
 const HILL_ROCK_COLOR = '#8d9687';
 const HILL_ROCK_CONTOUR_COLOR = '#089a2d';
+/** Hiding holes: fixed screen-pixel outline (same pattern as WATER_SPOT_CONTOUR_LINE_WIDTH). */
+const HOLE_CONTOUR_WIDTH_PX = 5;
+const HOLE_CONTOUR_COLOR = HILL_ROCK_CONTOUR_COLOR;
 const HILL_OCEAN_FILL = '#c1b142';
 const HILL_OCEAN_ROCK_CONTOUR_COLOR = '#007ec0';
+/** Hill/rock/spawner strokes: fixed screen px after world→screen arc (see water spots). */
 const HILL_CONTOUR_WIDTH_PX = 7;
 const USE_HILL_SPRITES = false;
 const HILL_ARCTIC_FILL = '#21883c';
@@ -1708,6 +1929,26 @@ const HILL_MINIMAP_RADIUS_SCALE = 1.25;
 const HILL_ROCK_DIAMETER_BOOST_TILES = 0.5;
 /** Minimap mud patch fill (solid; matches requested brown). */
 const MINIMAP_MUD_COLOR = '#97803e';
+/** Land tint: ability-slot darkness with a slight green shade. */
+const MINIMAP_LAND_OVERLAY_RGBA = 'rgba(12, 48, 28, 0.14)';
+/** Ocean, river bands, lakes — same pattern α (less than land 0.14 overlay; spots stay 1). */
+const MINIMAP_OCEAN_RIVER_LAKE_ALPHA = 0.76;
+const MINIMAP_ARCTIC_OVERLAY_RGBA = 'rgba(188, 196, 193, 0.28)';
+const MINIMAP_LAKE_ISLAND_FALLBACK = '#ADA439';
+const MINIMAP_ICE_PATCH_COLOR = '#7fb8b6';
+
+function minimapOceanFillStyle(ctx) {
+  const img = TileTextures.oceanMinimap || TileTextures.ocean;
+  if (TileTextures.loaded && img) {
+    return MapPerf.getCachedPattern(ctx, img);
+  }
+  return Textures.oceanPattern(ctx, 64);
+}
+
+function applyMinimapOceanFill(ctx, alpha) {
+  ctx.globalAlpha = alpha != null ? alpha : 1;
+  ctx.fillStyle = minimapOceanFillStyle(ctx);
+}
 /** Cluster center: mild pull toward interior (not dominant — see edge mode + rng jitter). */
 const HILL_CLUSTER_CHUNK_INTERIOR_WEIGHT = 7;
 /** ~30% of chunks: favor cluster centers closer to chunk edges (still valid terrain). */
@@ -2560,10 +2801,21 @@ function computeUnionOceanContourSegments(map, circles) {
   return computeUnionContourSegments(map, circles, true);
 }
 
-function strokeUnionOceanContourSegments(ctx, segList, camX, camY, scale, screenW, screenH, color) {
+function strokeUnionOceanContourSegments(
+  ctx,
+  segList,
+  camX,
+  camY,
+  scale,
+  screenW,
+  screenH,
+  color,
+  lineWidthPx
+) {
   if (!segList || !segList.length) return;
   ctx.strokeStyle = color || HILL_OCEAN_ROCK_CONTOUR_COLOR;
-  ctx.lineWidth = HILL_CONTOUR_WIDTH_PX;
+  ctx.lineWidth =
+    lineWidthPx != null && lineWidthPx > 0 ? lineWidthPx : HILL_CONTOUR_WIDTH_PX;
   ctx.lineCap = 'round';
   // Each arc is its own subpath+stroke so Canvas does not draw straight connectors between
   // disjoint outer-boundary pieces (figure-8 / merged hill shapes).
@@ -5008,6 +5260,256 @@ function queryBerryBushIndices(map, left, top, right, bottom) {
   return _berryBushQueryOut;
 }
 
+/**
+ * Hiding holes. Per chunk: 75% include a big hole, 52% have both sizes, 14% have only a small hole
+ * (23% big only, 52% both, 14% small only, 11% none).
+ * Outer disk may cover up to 25% forbidden terrain. Centers stay on open ground, clear of hills and other holes.
+ */
+const HOLE_BIG_ONLY_CHANCE = 0.23;
+const HOLE_BOTH_CHANCE = 0.52;
+const HOLE_SMALL_ONLY_CHANCE = 0.14;
+const HOLE_FORBIDDEN_OVERLAP_MAX = 0.25;
+const HOLE_PLACE_ATTEMPTS = 80;
+const HOLE_PAIR_GAP_PX = 6;
+const HOLE_LAYER_COLORS = ['#a3844a', '#7f6939', '#5c4e2a', '#40371f'];
+const HOLE_BIG_DIAMETERS = [2.2, 1.84, 1.5, 1.2];
+const HOLE_SMALL_DIAMETERS = [1.3, 0.95, 0.7];
+const HOLE_DISK_SAMPLES = [];
+(function buildHoleDiskSamples() {
+  const n = 7;
+  for (let ia = 0; ia < n; ia++) {
+    for (let ib = 0; ib < n; ib++) {
+      const u = ((ia + 0.5) / n) * 2 - 1;
+      const v = ((ib + 0.5) / n) * 2 - 1;
+      if (u * u + v * v > 1) continue;
+      HOLE_DISK_SAMPLES.push(u, v);
+    }
+  }
+})();
+
+function holePointOnBeach(x, y) {
+  const rects = iceExcludeBeachRectsInternal();
+  for (let i = 0; i < rects.length; i++) {
+    const rect = rects[i];
+    if (x >= rect[0] && x <= rect[0] + rect[2] && y >= rect[1] && y <= rect[1] + rect[3]) return true;
+  }
+  return false;
+}
+
+function holePointOnCoastLakeStrip(map, x, y) {
+  const ts = map.tileSize;
+  const lakeL = MAP_CONFIG.lakeTileLeftTile * ts;
+  const lakeR = MAP_CONFIG.lakeTileRightTile * ts;
+  const hzTop = horizontalLakeStripTopInternalPx(ts);
+  if (y >= map.arcticHeight && x >= lakeL && x <= lakeL + ts * 2) return true;
+  if (y >= map.arcticHeight && x >= lakeR - ts && x <= lakeR + ts) return true;
+  if (y >= hzTop - ts && y <= hzTop + ts && (x <= lakeL + ts || x >= lakeR)) return true;
+  return false;
+}
+
+function holePointOnLakeIsland(map, x, y) {
+  const r = 3 * map.tileSize + 10;
+  const rr = r * r;
+  const lakes = map.lakes || [];
+  for (let i = 0; i < lakes.length; i++) {
+    const lake = lakes[i];
+    const islands = lake.islands || (lake.island ? [lake.island] : []);
+    for (let j = 0; j < islands.length; j++) {
+      const island = islands[j];
+      const dx = x - island.x;
+      const dy = y - island.y;
+      if (dx * dx + dy * dy < rr) return true;
+    }
+  }
+  return false;
+}
+
+function holePointOnVolcanoCrater(map, x, y) {
+  const r = (VOLCANO_CENTER_STACK_LAYERS[0].dTiles * map.tileSize) / 2;
+  const dx = x - map.volcanoCenterX;
+  const dy = y - map.volcanoCenterY;
+  return dx * dx + dy * dy < r * r;
+}
+
+function holePointOnVolcanoDecor(map, x, y) {
+  const circles = map.volcanoCircles || [];
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i];
+    const dx = x - c.x;
+    const dy = y - c.y;
+    const rad = c.w / 2;
+    if (dx * dx + dy * dy < rad * rad) return true;
+  }
+  const small = map.volcanoSmallCircles || [];
+  for (let i = 0; i < small.length; i++) {
+    const c = small[i];
+    const dx = x - c.x;
+    const dy = y - c.y;
+    const rad = c.w / 2;
+    if (dx * dx + dy * dy < rad * rad) return true;
+  }
+  return false;
+}
+
+/** Lakes, rivers, lava, ice, beaches, lake islands, ocean, volcano crater and lava discs. */
+function holePointForbidden(map, x, y) {
+  if (x < 0 || y < 0 || x >= map.width || y >= map.height) return true;
+  const base = map.getBaseBiome(x, y);
+  if (base !== BIOMES.LAND && base !== BIOMES.ARCTIC) return true;
+  if (holePointOnBeach(x, y)) return true;
+  if (holePointOnCoastLakeStrip(map, x, y)) return true;
+  if (map.mudPointInRiverWaterZone(x, y)) return true;
+  if (chunkTileHasIce(map, x, y)) return true;
+  if (pointInWaterLakeForHills(map, x, y)) return true;
+  if (pointInLavaLakeAreaForHills(map, x, y)) return true;
+  if (holePointOnLakeIsland(map, x, y)) return true;
+  if (holePointOnVolcanoCrater(map, x, y)) return true;
+  if (holePointOnVolcanoDecor(map, x, y)) return true;
+  return false;
+}
+
+function holeForbiddenAreaFrac(map, x, y, r) {
+  const samples = HOLE_DISK_SAMPLES;
+  let bad = 0;
+  const n = samples.length / 2;
+  for (let i = 0; i < samples.length; i += 2) {
+    if (holePointForbidden(map, x + samples[i] * r, y + samples[i + 1] * r)) bad++;
+  }
+  return n > 0 ? bad / n : 1;
+}
+
+function holeOverlapsHill(map, x, y, r) {
+  const near =
+    typeof map._getHillsNearPoint === 'function' ? map._getHillsNearPoint(x, y, r + 700) : map.hills || [];
+  for (let i = 0; i < near.length; i++) {
+    const hill = near[i];
+    const dx = x - hill.x;
+    const dy = y - hill.y;
+    if (dx * dx + dy * dy < (r + hill.radius) * (r + hill.radius)) return true;
+    const bumps = getHillBumps(hill);
+    for (let bi = 0; bi < bumps.length; bi++) {
+      const b = bumps[bi];
+      const bx = x - b.x;
+      const by = y - b.y;
+      if (bx * bx + by * by < (r + b.radius) * (r + b.radius)) return true;
+    }
+  }
+  return false;
+}
+
+function holeOverlapsExisting(holes, x, y, r) {
+  for (let i = 0; i < holes.length; i++) {
+    const h = holes[i];
+    const dx = x - h.x;
+    const dy = y - h.y;
+    const minSep = r + h.r + HOLE_PAIR_GAP_PX;
+    if (dx * dx + dy * dy < minSep * minSep) return true;
+  }
+  return false;
+}
+
+/** Min px of the outer ring left visible around the next circle. They must not touch. */
+const HOLE_RING_INSET_PX = 4;
+/** Offset from the first circle, in px. Later rings stay inside the previous one. */
+const HOLE_BIG_OFFSET_RANGES = [
+  [0, 0],
+  [2, 2],
+  [2.5, 4],
+  [3, 5]
+];
+const HOLE_SMALL_OFFSET_RANGES = [
+  [0, 0],
+  [2, 3],
+  [3, 4]
+];
+
+function holeRingOffsets(rng, radii, ranges) {
+  const dirs = [0, 1, -1, 1];
+  const offs = [0];
+  for (let i = 1; i < radii.length; i++) {
+    const span = ranges[i][1] - ranges[i][0];
+    const want = ranges[i][0] + (span > 0 ? rng() * span : 0);
+    const prevPos = dirs[i - 1] * offs[i - 1];
+    const sign = dirs[i];
+    const maxDist = Math.max(0, radii[i - 1] - radii[i] - HOLE_RING_INSET_PX);
+    const hi = sign > 0 ? prevPos + maxDist : -(prevPos - maxDist);
+    offs.push(Math.max(0, Math.min(want, hi)));
+  }
+  return { offs: offs, dirs: dirs };
+}
+
+function buildHole(rng, x, y, r, big, ts) {
+  const diams = big ? HOLE_BIG_DIAMETERS : HOLE_SMALL_DIAMETERS;
+  const angle = rng() * Math.PI * 2;
+  const cos = Math.cos(angle);
+  const sin = Math.sin(angle);
+  const radii = diams.map((d) => (d * ts) / 2);
+  const ranges = big ? HOLE_BIG_OFFSET_RANGES : HOLE_SMALL_OFFSET_RANGES;
+  const placed = holeRingOffsets(rng, radii, ranges);
+  const circles = [];
+  for (let i = 0; i < diams.length; i++) {
+    const dist = placed.offs[i] * placed.dirs[i];
+    circles.push({
+      x: x + cos * dist,
+      y: y + sin * dist,
+      r: radii[i],
+      color: HOLE_LAYER_COLORS[i]
+    });
+  }
+  return { x: x, y: y, r: r, big: !!big, circles: circles };
+}
+
+function tryPlaceHole(map, rng, bounds, big, holes) {
+  const ts = map.tileSize;
+  const outerTiles = big ? HOLE_BIG_DIAMETERS[0] : HOLE_SMALL_DIAMETERS[0];
+  const r = (outerTiles * ts) / 2;
+  const minX = bounds.minX + r;
+  const maxX = bounds.maxX - r;
+  const minY = bounds.minY + r;
+  const maxY = bounds.maxY - r;
+  if (maxX <= minX || maxY <= minY) return null;
+  for (let attempt = 0; attempt < HOLE_PLACE_ATTEMPTS; attempt++) {
+    const x = minX + rng() * (maxX - minX);
+    const y = minY + rng() * (maxY - minY);
+    if (holePointForbidden(map, x, y)) continue;
+    if (holeOverlapsHill(map, x, y, r)) continue;
+    if (holeOverlapsExisting(holes, x, y, r)) continue;
+    if (holeForbiddenAreaFrac(map, x, y, r) > HOLE_FORBIDDEN_OVERLAP_MAX) continue;
+    return buildHole(rng, x, y, r, big, ts);
+  }
+  return null;
+}
+
+function generateMapHoles(map) {
+  const chunks = map.worldChunks && map.worldChunks.length ? map.worldChunks : buildWorldChunks(map);
+  const holes = [];
+  const baseSeed = 44117;
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    const rng = seededRandom(baseSeed + ch.ci * 10007 + ch.cj * 17011);
+    const roll = rng();
+    let wantBig = false;
+    let wantSmall = false;
+    if (roll < HOLE_BIG_ONLY_CHANCE) wantBig = true;
+    else if (roll < HOLE_BIG_ONLY_CHANCE + HOLE_BOTH_CHANCE) {
+      wantBig = true;
+      wantSmall = true;
+    } else if (roll < HOLE_BIG_ONLY_CHANCE + HOLE_BOTH_CHANCE + HOLE_SMALL_ONLY_CHANCE) {
+      wantSmall = true;
+    }
+    if (!wantBig && !wantSmall) continue;
+    if (wantBig) {
+      const bigHole = tryPlaceHole(map, rng, ch.bounds, true, holes);
+      if (bigHole) holes.push(bigHole);
+    }
+    if (wantSmall) {
+      const smallHole = tryPlaceHole(map, rng, ch.bounds, false, holes);
+      if (smallHole) holes.push(smallHole);
+    }
+  }
+  return holes;
+}
+
 const TERRAIN_TILE_ATLAS_MAX_SCALE = 0.4;
 const TERRAIN_SKIP_TILE_GRID_BELOW_SCALE = 0.35;
 
@@ -5027,6 +5529,7 @@ class GameMap {
     this.rivers = [];
     this.icePatches = [];
     this.hills = [];
+    this.holes = [];
     this.waterSpots = [];
     this.waterSpotPellets = [];
     /** @type {number[]} max pellets per water spot index */
@@ -5248,6 +5751,7 @@ class GameMap {
     }
     this.planktonSpawnerPellets = [];
     this._buildBerryPlanktonSpawnerSpatialIndex();
+    this.holes = generateMapHoles(this);
     if (typeof FoodSystem !== 'undefined') FoodSystem.init(this);
   }
 
@@ -5735,8 +6239,8 @@ class GameMap {
   }
 
   updateFires(nowMs, viewBounds) {
+    if (!this.fires) this.fires = [];
     const fires = this.fires;
-    if (!fires) return;
     const now = nowMs != null ? nowMs : performance.now();
     for (let i = fires.length - 1; i >= 0; i--) {
       const f = fires[i];
@@ -5760,7 +6264,7 @@ class GameMap {
           const accel = cruise / 0.08;
           f._speed = Math.min(cruise, f._speed + accel * dt);
         } else {
-          f._speed *= Math.exp(-dt / 0.38);
+          f._speed *= Math.exp(-dt / FIRE_LAUNCH_DECEL_TAU_SEC);
         }
         const step = f._speed * dt;
         if (step > 0) {
@@ -5769,8 +6273,8 @@ class GameMap {
           f.y += f._dirY * step;
         }
         f.sizeScale = fireCurrentSizeScale(f, now);
-        const nearlyStopped = f._speed <= FIRE_LAUNCH_STOP_SPEED && f._dist >= travelPx * 0.55;
-        const coastedFar = f._dist >= travelPx * 1.35 && f._speed <= cruise * 0.12;
+        const nearlyStopped = f._speed <= FIRE_LAUNCH_STOP_SPEED && f._dist >= travelPx * 0.5;
+        const coastedFar = f._dist >= travelPx * 1.18 && f._speed <= cruise * 0.2;
         if (nearlyStopped || coastedFar) {
           f.landed = true;
           f.landedAtMs = now;
@@ -5789,8 +6293,8 @@ class GameMap {
         continue;
       }
       if (f.phase === 'dying') {
+        f.sizeScale = fireCurrentSizeScale(f, now);
         const t = Math.min(1, (now - f.dieStartMs) / FIRE_DIE_MS);
-        f.sizeScale = 1 - (1 - FIRE_DIE_SCALE_END) * t;
         if (t >= 1) {
           f.active = false;
           fires.splice(i, 1);
@@ -5799,8 +6303,13 @@ class GameMap {
     }
 
     const lakes = this.lavaLakes || [];
-    if (!this._fireNextSpawnMs || this._fireNextSpawnMs.length !== lakes.length) {
-      initFireLaunchState(this);
+    if (
+      !this._fireNextSpawnMs ||
+      this._fireNextSpawnMs.length !== lakes.length ||
+      !this._fireLakeMax ||
+      this._fireLakeMax.length !== lakes.length
+    ) {
+      ensureFireSpawnSchedulers(this, false);
     }
     for (let li = 0; li < lakes.length; li++) {
       const nextAt = this._fireNextSpawnMs[li];
@@ -5826,21 +6335,58 @@ class GameMap {
     const fires = this.fires;
     if (!img || !fires || !fires.length) return;
     const scale = camera.scale;
-    const fullSize = this.tileSize * FIRE_SIZE_TILES * scale;
     const nowMs = performance.now();
     for (let i = 0; i < fires.length; i++) {
       const f = fires[i];
       if (!f || !f.active) continue;
       if (hideFireId != null && f.id === hideFireId) continue;
       const sizeScale = f.sizeScale != null ? f.sizeScale : fireCurrentSizeScale(f, nowMs);
-      const size = fullSize * sizeScale;
-      const pad = size / scale + this.tileSize * 0.2;
+      const drawMult = fireDrawSizeMult(f);
+      const fireH = this.tileSize * FIRE_HEIGHT_TILES * sizeScale * drawMult * scale;
+      const fireW = this.tileSize * FIRE_WIDTH_TILES * sizeScale * drawMult * scale;
+      const pad = Math.max(fireW, fireH) / scale + this.tileSize * 0.2;
       if (f.x + pad < left || f.x - pad > right || f.y + pad < top || f.y - pad > bottom) {
         continue;
       }
       const sx = (f.x - camera.x) * scale + ctx.canvas.width / 2;
       const sy = (f.y - camera.y) * scale + ctx.canvas.height / 2;
-      drawFireSprite(ctx, img, sx, sy, size, size, time, 1);
+      drawFireSprite(ctx, img, sx, sy, fireW, fireH, time, 1);
+    }
+  }
+
+  drawHoles(ctx, camera, left, top, right, bottom) {
+    const holes = this.holes;
+    if (!holes || !holes.length) return;
+    const scale = camera.scale;
+    const camX = camera.x;
+    const camY = camera.y;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    for (let i = 0; i < holes.length; i++) {
+      const hole = holes[i];
+      const cull = hole.r + 2;
+      if (hole.x + cull < left || hole.x - cull > right || hole.y + cull < top || hole.y - cull > bottom) continue;
+      const circles = hole.circles;
+      for (let ci = 0; ci < circles.length; ci++) {
+        const c = circles[ci];
+        const sx = (c.x - camX) * scale + screenW / 2;
+        const sy = (c.y - camY) * scale + screenH / 2;
+        ctx.beginPath();
+        ctx.arc(sx, sy, Math.max(0.5, c.r * scale), 0, Math.PI * 2);
+        ctx.fillStyle = c.color;
+        ctx.fill();
+      }
+      const outer = circles[0];
+      const osx = (outer.x - camX) * scale + screenW / 2;
+      const osy = (outer.y - camY) * scale + screenH / 2;
+      ctx.beginPath();
+      ctx.arc(osx, osy, Math.max(0.5, outer.r * scale), 0, Math.PI * 2);
+      ctx.strokeStyle = HOLE_CONTOUR_COLOR;
+      ctx.lineWidth =
+        typeof mapFeatureContourLineWidthScreenPx === 'function'
+          ? mapFeatureContourLineWidthScreenPx(scale, HOLE_CONTOUR_WIDTH_PX, screenW)
+          : HOLE_CONTOUR_WIDTH_PX;
+      ctx.stroke();
     }
   }
 
@@ -5851,6 +6397,19 @@ class GameMap {
   /** True if (x, y) is on an arctic ice patch (base, top, or décor circles). */
   isOnIce(x, y) {
     return chunkTileHasIce(this, x, y);
+  }
+
+  /** Outer hiding-hole disk that contains (x, y), or null. */
+  holeAt(x, y) {
+    const holes = this.holes;
+    if (!holes || !holes.length) return null;
+    for (let i = 0; i < holes.length; i++) {
+      const h = holes[i];
+      const dx = x - h.x;
+      const dy = y - h.y;
+      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    }
+    return null;
   }
 
   /** Lake island land (same radii as draw): walkable / island_tile circle */
@@ -6622,6 +7181,10 @@ class GameMap {
     const camY = Math.round(camera.y * 1e4) / 1e4;
     const screenW = ctx.canvas.width;
     const screenH = ctx.canvas.height;
+    const hillContourLw =
+      typeof mapFeatureContourLineWidthScreenPx === 'function'
+        ? mapFeatureContourLineWidthScreenPx(scale, HILL_CONTOUR_WIDTH_PX, screenW)
+        : HILL_CONTOUR_WIDTH_PX;
     const left = camX - screenW / 2 / scale;
     const top = camY - screenH / 2 / scale;
     const right = camX + screenW / 2 / scale;
@@ -7451,7 +8014,10 @@ class GameMap {
         ctx.beginPath();
         ctx.arc(circleScreenX, circleScreenY, circleScreenR, 0, Math.PI * 2);
         ctx.strokeStyle = WATER_SPOT_CONTOUR_COLOR;
-        ctx.lineWidth = WATER_SPOT_CONTOUR_LINE_WIDTH;
+        ctx.lineWidth =
+          typeof mapFeatureContourLineWidthScreenPx === 'function'
+            ? mapFeatureContourLineWidthScreenPx(scale, WATER_SPOT_CONTOUR_LINE_WIDTH, screenW)
+            : WATER_SPOT_CONTOUR_LINE_WIDTH;
         ctx.stroke();
       }
     }
@@ -7625,10 +8191,14 @@ class GameMap {
       FoodSystem.draw(ctx, this, camera, pelletT, left, top, right, bottom, null, playerTier);
     }
 
-    if (drawDynamicWorld) {
+    // Hiding holes: above mud, rivers, lakes, lava, and food; below hills, spawners, and bushes.
+    this.drawHoles(ctx, camera, left, top, right, bottom);
+
+    const drawFiresAboveTerrain = (targetCtx) => {
+      if (!drawDynamicWorld) return;
       const hideFireId = drawHooks && drawHooks.hideFireId != null ? drawHooks.hideFireId : null;
-      this.drawFires(ctx, camera, time, left, top, right, bottom, hideFireId);
-    }
+      this.drawFires(targetCtx, camera, time, left, top, right, bottom, hideFireId);
+    };
 
     // Player + hills + spawners (order depends on terrain-climbing animals).
     const climbMode = drawHooks && drawHooks.terrainClimbMode;
@@ -7732,7 +8302,8 @@ class GameMap {
           scale,
           screenW,
           screenH,
-          HILL_ROCK_CONTOUR_COLOR
+          HILL_ROCK_CONTOUR_COLOR,
+          hillContourLw
         );
       }
 
@@ -7749,7 +8320,8 @@ class GameMap {
           scale,
           screenW,
           screenH,
-          HILL_OCEAN_ROCK_CONTOUR_COLOR
+          HILL_OCEAN_ROCK_CONTOUR_COLOR,
+          hillContourLw
         );
       }
 
@@ -7773,7 +8345,7 @@ class GameMap {
           BERRY_SPAWNER_FILL,
           BERRY_SPAWNER_SATELLITE_RGBA,
           WATER_SPOT_CONTOUR_COLOR,
-          HILL_CONTOUR_WIDTH_PX
+          hillContourLw
         );
         drawResourceSpawnerList(
           overlayCtx,
@@ -7781,9 +8353,10 @@ class GameMap {
           PLANKTON_SPAWNER_FILL,
           PLANKTON_SPAWNER_SATELLITE_RGBA,
           HILL_OCEAN_ROCK_CONTOUR_COLOR,
-          HILL_CONTOUR_WIDTH_PX
+          hillContourLw
         );
         if (climbMode === 'hills-only') drawRockHills(overlayCtx);
+        drawFiresAboveTerrain(overlayCtx);
       };
     } else {
       drawResourceSpawnerList(
@@ -7792,7 +8365,7 @@ class GameMap {
         BERRY_SPAWNER_FILL,
         BERRY_SPAWNER_SATELLITE_RGBA,
         WATER_SPOT_CONTOUR_COLOR,
-        HILL_CONTOUR_WIDTH_PX
+        hillContourLw
       );
       drawResourceSpawnerList(
         ctx,
@@ -7800,11 +8373,12 @@ class GameMap {
         PLANKTON_SPAWNER_FILL,
         PLANKTON_SPAWNER_SATELLITE_RGBA,
         HILL_OCEAN_ROCK_CONTOUR_COLOR,
-        HILL_CONTOUR_WIDTH_PX
+        hillContourLw
       );
       drawNonRockHills();
       drawRockHills();
       drawClimberContoursAndFood(ctx);
+      drawFiresAboveTerrain(ctx);
     }
 
     // Berry bushes: drawn in drawBerryBushesLayer (game.js) after map.draw.
@@ -7820,7 +8394,7 @@ class GameMap {
     const tiersOn = !!showChunkTiers;
     if (!buildStaticOnly) {
       this._minimapStaticCache = this._minimapStaticCache || {};
-      const cacheKey = `${showChunkBorders ? 'borders-on' : 'borders-off'}-${tiersOn ? 'tiers-on' : 'tiers-off'}`;
+      const cacheKey = `${tiersOn ? 'tiers-on' : 'tiers-off'}-mm18`;
       let cache = this._minimapStaticCache[cacheKey];
       if (!cache || cache.width !== w || cache.height !== h) {
         cache = document.createElement('canvas');
@@ -7835,6 +8409,7 @@ class GameMap {
         }
       }
       if (cache) {
+        ctx.clearRect(0, 0, w, h);
         ctx.drawImage(cache, 0, 0, w, h);
         if (showFruitTrees) this._drawMinimapFruitTrees(ctx, scaleX, scaleY);
         if (showBushLabels && typeof FoodSystem !== 'undefined') {
@@ -7848,38 +8423,46 @@ class GameMap {
       }
     }
 
-    // Use same tile images/patterns as main map for matching colors
-    const drawTile = (c, tx, ty, dx, dy, dW, dH) => {
-      const biome = this.getTileBiome(tx, ty);
-      if (TileTextures.loaded && biome === BIOMES.LAND && TileTextures.land) {
-        c.drawImage(TileTextures.land, dx, dy, dW, dH);
-      } else if (TileTextures.loaded && (biome === BIOMES.OCEAN || biome === BIOMES.RIVER) && (TileTextures.oceanMinimap || TileTextures.ocean)) {
-        const oceanImg = TileTextures.oceanMinimap || TileTextures.ocean;
-        c.drawImage(oceanImg, dx, dy, dW, dH);
-      } else if (TileTextures.loaded && biome === BIOMES.ARCTIC && TileTextures.arctic) {
-        c.drawImage(TileTextures.arctic, dx, dy, dW, dH);
-      } else {
-        if (biome === BIOMES.LAND) c.fillStyle = Textures.landPattern(c, 64);
-        else if (biome === BIOMES.OCEAN) c.fillStyle = Textures.oceanPattern(c, 64);
-        else if (biome === BIOMES.ARCTIC) c.fillStyle = Textures.arcticPattern(c, 64);
-        else if (biome === BIOMES.RIVER) c.fillStyle = TileTextures.loaded && (TileTextures.oceanMinimap || TileTextures.ocean)
-          ? MapPerf.getCachedPattern(c, TileTextures.oceanMinimap || TileTextures.ocean)
-          : Textures.oceanPattern(c, 64);
-        else c.fillStyle = BIOME_COLORS[biome];
-        c.fillRect(dx, dy, dW + 1, dH + 1);
-      }
-    };
+    if (buildStaticOnly) {
+      ctx.clearRect(0, 0, w, h);
+    }
 
-    const step = 4;
-    for (let ty = 0; ty < this.tilesH; ty += step) {
-      for (let tx = 0; tx < this.tilesW; tx += step) {
+    const pxW = Math.max(1, Math.ceil(ts * scaleX));
+    const pxH = Math.max(1, Math.ceil(ts * scaleY));
+    for (let ty = 0; ty < this.tilesH; ty++) {
+      for (let tx = 0; tx < this.tilesW; tx++) {
+        const biome = this.getTileBiome(tx, ty);
         const dx = (tx * ts) * scaleX;
         const dy = (ty * ts) * scaleY;
-        const dW = Math.ceil(ts * step * scaleX);
-        const dH = Math.ceil(ts * step * scaleY);
-        drawTile(ctx, tx, ty, dx, dy, dW, dH);
+        if (biome === BIOMES.LAVA) continue;
+        if (biome === BIOMES.OCEAN || biome === BIOMES.RIVER) continue;
+        ctx.globalAlpha = 1;
+        if (biome === BIOMES.LAND) ctx.fillStyle = MINIMAP_LAND_OVERLAY_RGBA;
+        else if (biome === BIOMES.ARCTIC) ctx.fillStyle = MINIMAP_ARCTIC_OVERLAY_RGBA;
+        else ctx.fillStyle = MINIMAP_LAND_OVERLAY_RGBA;
+        ctx.fillRect(dx, dy, pxW + 1, pxH + 1);
       }
     }
+
+    const vciMm = volcanoCenterInternalPx(ts);
+    const volcanoCenterX = vciMm.x;
+    const volcanoCenterY = vciMm.y;
+    const VOLCANO_RADIUS_PX = (VOLCANO_TILE1_DIAMETER_TILES / 2) * ts;
+    ctx.save();
+    ctx.globalAlpha = 1;
+    ctx.beginPath();
+    ctx.arc(volcanoCenterX * scaleX, volcanoCenterY * scaleY, VOLCANO_RADIUS_PX * scaleX, 0, Math.PI * 2);
+    if (TileTextures.lavaTile) {
+      ctx.clip();
+      ctx.translate((volcanoCenterX - VOLCANO_RADIUS_PX) * scaleX, (volcanoCenterY - VOLCANO_RADIUS_PX) * scaleY);
+      ctx.scale(scaleX, scaleY);
+      ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
+      ctx.fillRect(0, 0, VOLCANO_RADIUS_PX * 2, VOLCANO_RADIUS_PX * 2);
+    } else {
+      ctx.fillStyle = BIOME_COLORS[BIOMES.LAVA];
+      ctx.fill();
+    }
+    ctx.restore();
 
     // River stripes on minimap: full canvas width (left ocean → right ocean) so land never shows between oceans
     const RIVER_IMG_H = MAP_CONFIG.riverImgH;
@@ -7894,51 +8477,44 @@ class GameMap {
     const bandH = Math.max(MIN_RIVER_PX, riverBandHeight * scaleY);
     const riverBandY1 = (riverYUpper + RIVER_IMG_H / 2) * scaleY - bandH / 2;
     const riverBandY2 = (riverYLower + RIVER_IMG_H / 2) * scaleY - bandH / 2;
-
-    const vciMm = volcanoCenterInternalPx(ts);
-    const volcanoCenterX = vciMm.x;
-    const volcanoCenterY = vciMm.y;
-    const VOLCANO_RADIUS_PX = (VOLCANO_TILE1_DIAMETER_TILES / 2) * ts;
     ctx.save();
-    ctx.beginPath();
-    ctx.arc(volcanoCenterX * scaleX, volcanoCenterY * scaleY, VOLCANO_RADIUS_PX * scaleX, 0, Math.PI * 2);
-    if (TileTextures.lavaTile) {
-      ctx.clip();
-      ctx.translate((volcanoCenterX - VOLCANO_RADIUS_PX) * scaleX, (volcanoCenterY - VOLCANO_RADIUS_PX) * scaleY);
-      ctx.scale(scaleX, scaleY);
-      ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
-      ctx.fillRect(0, 0, VOLCANO_RADIUS_PX * 2, VOLCANO_RADIUS_PX * 2);
-    } else {
-      ctx.fillStyle = BIOME_COLORS[BIOMES.LAVA];
-      ctx.fill();
-    }
-    ctx.restore();
-    // River layer: draw after volcano so river stays ocean-colored where they overlap
-    const oceanForMinimap = TileTextures.oceanMinimap || TileTextures.ocean;
-    ctx.fillStyle = TileTextures.loaded && oceanForMinimap
-      ? MapPerf.getCachedPattern(ctx, oceanForMinimap)
-      : Textures.oceanPattern(ctx, 64);
+    ctx.globalAlpha = 1;
+    ctx.clearRect(0, riverBandY1, w, bandH);
+    ctx.clearRect(0, riverBandY2, w, bandH);
+    applyMinimapOceanFill(ctx, MINIMAP_OCEAN_RIVER_LAKE_ALPHA);
     ctx.fillRect(0, riverBandY1, w, bandH);
     ctx.fillRect(0, riverBandY2, w, bandH);
-    // Lake layer: circles with same fill as ocean on minimap
+    ctx.restore();
     for (const lake of this.lakes) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(lake.x * scaleX, lake.y * scaleY, lake.radius * scaleX, 0, Math.PI * 2);
-      ctx.clip();
-      ctx.fillStyle = TileTextures.loaded && oceanForMinimap
-        ? MapPerf.getCachedPattern(ctx, oceanForMinimap)
-        : Textures.oceanPattern(ctx, 64);
       const lx = (lake.x - lake.radius) * scaleX;
       const ly = (lake.y - lake.radius) * scaleY;
       const lw = lake.radius * 2 * scaleX;
       const lh = lake.radius * 2 * scaleY;
+      ctx.save();
+      ctx.globalAlpha = 1;
+      ctx.beginPath();
+      ctx.arc(lake.x * scaleX, lake.y * scaleY, lake.radius * scaleX, 0, Math.PI * 2);
+      ctx.clip();
+      ctx.clearRect(lx, ly, lw, lh);
+      applyMinimapOceanFill(ctx, MINIMAP_OCEAN_RIVER_LAKE_ALPHA);
       ctx.fillRect(lx, ly, lw, lh);
       ctx.restore();
     }
-    // Lake islands on minimap: main-map base circle (3 tiles + 10 px), enlarged like hills for readability
+    // Ocean tiles: clear then fill (same translucent treatment as river bands / lakes).
+    ctx.save();
+    applyMinimapOceanFill(ctx, MINIMAP_OCEAN_RIVER_LAKE_ALPHA);
+    for (let ty = 0; ty < this.tilesH; ty++) {
+      for (let tx = 0; tx < this.tilesW; tx++) {
+        if (this.getTileBiome(tx, ty) !== BIOMES.OCEAN) continue;
+        const dx = (tx * ts) * scaleX;
+        const dy = (ty * ts) * scaleY;
+        ctx.clearRect(dx, dy, pxW + 1, pxH + 1);
+        ctx.fillRect(dx, dy, pxW + 1, pxH + 1);
+      }
+    }
+    ctx.restore();
+    ctx.globalAlpha = 1;
     const MINIMAP_ISLAND_RADIUS = (3 * ts + 10) * ISLAND_MINIMAP_RADIUS_SCALE;
-    const lakeFloorColor = '#ADA439';  // fallback from lake_floor_tile.png
     for (const lake of this.lakes) {
       const lakeIslands = lake.islands || (lake.island ? [lake.island] : []);
       for (const island of lakeIslands) {
@@ -7952,47 +8528,19 @@ class GameMap {
         if (TileTextures.lakeFloorTile) {
           ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lakeFloorTile);
         } else {
-          ctx.fillStyle = lakeFloorColor;
+          ctx.fillStyle = MINIMAP_LAKE_ISLAND_FALLBACK;
         }
         ctx.fillRect(ix - ir, iy - ir, ir * 2, ir * 2);
         ctx.restore();
       }
     }
-    // Lava lakes on volcano: lava_tile.png with circle clipping
-    if (TileTextures.lavaTile) {
-      for (const lake of this.lavaLakes) {
-        const lx = (lake.x - lake.w / 2) * scaleX;
-        const ly = (lake.y - lake.h / 2) * scaleY;
-        ctx.save();
-        ctx.beginPath();
-        ctx.arc(lake.x * scaleX, lake.y * scaleY, (lake.w / 2) * scaleX, 0, Math.PI * 2);
-        ctx.clip();
-        ctx.translate(lx, ly);
-        ctx.scale(scaleX, scaleY);
-        ctx.fillStyle = MapPerf.getCachedPattern(ctx, TileTextures.lavaTile);
-        ctx.fillRect(0, 0, lake.w, lake.h);
-        ctx.restore();
-      }
-    } else {
-      ctx.fillStyle = BIOME_COLORS[BIOMES.LAVA];
-      for (const lake of this.lavaLakes) {
-        const lx = (lake.x - lake.w / 2) * scaleX;
-        const ly = (lake.y - lake.h / 2) * scaleY;
-        const lw = lake.w * scaleX;
-        const lh = lake.h * scaleY;
-        ctx.fillRect(lx, ly, lw, lh);
-      }
-    }
-    // Ice patches: one circle on minimap, filled with ice_top_tile (color/pattern) to label it
-    const iceMiniTop = '#B8E4F5';
+    // Ice patches on minimap (opaque marker color)
     for (const ice of this.icePatches) {
       ctx.save();
       ctx.beginPath();
       ctx.arc(ice.x * scaleX, ice.y * scaleY, ice.radius * scaleX, 0, Math.PI * 2);
       ctx.clip();
-      ctx.fillStyle = TileTextures.iceTopTile
-        ? MapPerf.getCachedPattern(ctx, TileTextures.iceTopTile)
-        : iceMiniTop;
+      ctx.fillStyle = MINIMAP_ICE_PATCH_COLOR;
       const bx = (ice.x - ice.radius) * scaleX;
       const by = (ice.y - ice.radius) * scaleY;
       const bw = ice.radius * 2 * scaleX;
@@ -8013,23 +8561,24 @@ class GameMap {
       ctx.fillRect(bx, by, bw, bh);
       ctx.restore();
     }
-    // Water spots: ocean/lake blue on minimap; radius scaled like hills for visibility
-    const oceanForWaterSpots = TileTextures.oceanMinimap || TileTextures.ocean;
+    // Water spots: same pattern + α as oceans / rivers / lakes.
     for (let wi = 0; wi < this.waterSpots.length; wi++) {
       const ws = this.waterSpots[wi];
       const wx = ws.x * scaleX;
       const wy = ws.y * scaleY;
       const wr = Math.max(1, ws.radius * scaleX * HILL_MINIMAP_RADIUS_SCALE);
+      const bx = wx - wr;
+      const by = wy - wr;
+      const bw = wr * 2;
+      const bh = wr * 2;
       ctx.save();
+      ctx.globalAlpha = 1;
       ctx.beginPath();
       ctx.arc(wx, wy, wr, 0, Math.PI * 2);
       ctx.clip();
-      ctx.fillStyle = TileTextures.loaded && oceanForWaterSpots
-        ? MapPerf.getCachedPattern(ctx, oceanForWaterSpots)
-        : Textures.oceanPattern(ctx, 64);
-      const bx = wx - wr;
-      const by = wy - wr;
-      ctx.fillRect(bx, by, wr * 2, wr * 2);
+      ctx.clearRect(bx, by, bw, bh);
+      applyMinimapOceanFill(ctx, MINIMAP_OCEAN_RIVER_LAKE_ALPHA);
+      ctx.fillRect(bx, by, bw, bh);
       ctx.restore();
     }
     // Hills: reference green (#08992f) for grass and rocks (same dot color as classic minimap hills).
@@ -8080,27 +8629,6 @@ class GameMap {
         ctx.arc(s.cx * scaleX, s.cy * scaleY, RESOURCE_SPAWNER_MINIMAP_DOT_RADIUS, 0, Math.PI * 2);
         ctx.fill();
       }
-    }
-    if (showChunkBorders) {
-      const tsMm = this.tileSize;
-      ctx.save();
-      ctx.strokeStyle = 'rgba(255,255,255,0.45)';
-      ctx.lineWidth = 1;
-      for (let tx = CHUNK_TILE_SIZE; tx < this.tilesW; tx += CHUNK_TILE_SIZE) {
-        const x = tx * tsMm * scaleX;
-        ctx.beginPath();
-        ctx.moveTo(x, 0);
-        ctx.lineTo(x, h);
-        ctx.stroke();
-      }
-      for (let ty = CHUNK_TILE_SIZE; ty < this.tilesH; ty += CHUNK_TILE_SIZE) {
-        const y = ty * tsMm * scaleY;
-        ctx.beginPath();
-        ctx.moveTo(0, y);
-        ctx.lineTo(w, y);
-        ctx.stroke();
-      }
-      ctx.restore();
     }
     if (tiersOn) {
       const chunksTier = this.worldChunks;

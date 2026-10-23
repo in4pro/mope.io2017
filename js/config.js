@@ -517,7 +517,7 @@ const ANIMAL_VISUAL_TILES = {
   spider: { min: 2.08, max: 3.8 },
   elephant: { min: 4.84, max: 6.65 },
   dragon: { min: 3.96, max: 5.77 },
-  black_dragon: { min: 4.0, max: 5.81 },
+  black_dragon: { min: 8, max: 10 },
   shrimp: { min: 0.96, max: 1.6 },
   trout: { min: 0.96, max: 1.84 },
   crab: { min: 1.44, max: 3.06 },
@@ -617,6 +617,7 @@ function getPlayerFeatureTier(player) {
 
 /** Cap XP used for size/POV growth until the player picks the next tier upgrade. */
 function getEffectiveXpForAnimalTier(animal, xp) {
+  if (animal === 'black_dragon') return xp;
   const animalTier = getAnimalConfigTier(animal);
   if (animalTier >= TIERS.length) return xp;
   return Math.min(xp, TIERS[animalTier].min - 1);
@@ -676,10 +677,13 @@ const POV_TILES_W_TIER6 = 25.5;
 const POV_TILES_H_TIER6 = 15.75;
 const POV_TILES_W_MAX = 30;
 const POV_TILES_H_MAX = 18;
+const POV_TILES_H_TIER16 = 24;
+const POV_TILES_W_TIER16 = POV_TILES_H_TIER16 * (POV_TILES_W_MAX / POV_TILES_H_MAX);
 const POV_TIER_MIN = 1;
 const POV_TIER_FAST_GROWTH_MAX = 5;
 const POV_TIER_FOX = 6;
 const POV_TIER_MAX = 15;
+const POV_TIER_BLACK_DRAGON = 16;
 const POV_LERP_MS = 650;
 /** Camera pan duration when teleporting across biomes on upgrade. */
 const CAMERA_POS_LERP_MS = 480;
@@ -690,6 +694,9 @@ function povTierEase(t) {
 }
 
 function getTierPovTiles(tier) {
+  if (tier >= POV_TIER_BLACK_DRAGON) {
+    return { w: POV_TILES_W_TIER16, h: POV_TILES_H_TIER16 };
+  }
   const clampedTier = Math.max(POV_TIER_MIN, Math.min(tier, POV_TIER_MAX));
   if (clampedTier <= POV_TIER_FAST_GROWTH_MAX) {
     const span = POV_TIER_FAST_GROWTH_MAX - POV_TIER_MIN;
@@ -720,4 +727,23 @@ function getTierPovTiles(tier) {
 
 function getTierDefaultPovTiles(tier) {
   return getTierPovTiles(tier);
+}
+
+/**
+ * Contour stroke in screen px: scales with camera so thickness stays proportional to
+ * the feature on screen (same approach as tile grid line width in world units × scale).
+ * `nominalScreenPx` is the thickness at tier-1 default POV on this canvas width.
+ */
+function mapFeatureContourLineWidthScreenPx(cameraScale, nominalScreenPx, canvasWidthPx) {
+  const scale = cameraScale > 0 ? cameraScale : 1;
+  const w =
+    canvasWidthPx > 0
+      ? canvasWidthPx
+      : typeof canvas !== 'undefined' && canvas && canvas.width
+        ? canvas.width
+        : 1024;
+  const pov = getTierDefaultPovTiles(POV_TIER_MIN);
+  const refScale = w / (pov.w * TILE_SIZE);
+  if (!(refScale > 0)) return nominalScreenPx;
+  return nominalScreenPx * (scale / refScale);
 }

@@ -498,6 +498,7 @@ const AbilityImages = {
   _imgs: {},
   _loading: {},
   path(name) {
+    if (name === DRAGON_FIRE_ABILITY_IMAGE) return 'map_features/fire.png';
     return 'animals/abilities/' + name + '.png';
   },
   get(name) {
@@ -520,6 +521,12 @@ const AbilityImages = {
 };
 
 const MIN_SCALE = 0.25;  // capped zoom-out to avoid excessive tile draw cost
+/** While hidden in a hole: half speed, and this fraction of the normal visible width. */
+const HOLE_MOVE_SPEED_MULT = 0.5;
+const HOLE_POV_TILE_SCALE = 0.68;
+const HOLE_ANIM_MS = 200;
+const HOLE_POV_LERP_MS = 240;
+const HOLE_SINK_PX = 18;
 const MAX_SCALE = typeof CAMERA_MAX_SCALE !== 'undefined' ? CAMERA_MAX_SCALE : 3;
 const ZOOM_FACTOR = 1.12;
 
@@ -551,10 +558,19 @@ function getDefaultScale(player) {
   const p = player || game.player;
   const tier = p ? getAnimalTier(p.animal) : 1;
   const pov = getTierDefaultPovTiles(tier);
-  return canvas.width / (pov.w * TILE_SIZE);
+  const holeScale = p && p._holeIn ? HOLE_POV_TILE_SCALE : 1;
+  const scaleW = canvas.width / (pov.w * holeScale * TILE_SIZE);
+  if (
+    tier >= (typeof POV_TIER_BLACK_DRAGON !== 'undefined' ? POV_TIER_BLACK_DRAGON : 16) &&
+    pov.h > 0
+  ) {
+    const scaleH = canvas.height / (pov.h * holeScale * TILE_SIZE);
+    return Math.max(scaleW, scaleH);
+  }
+  return scaleW;
 }
 
-function startCameraPovLerp(player) {
+function startCameraPovLerp(player, durationMs) {
   const target = getDefaultScale(player);
   if (Math.abs(game.camera.scale - target) < 1e-6) {
     game.camera.scale = target;
@@ -564,14 +580,16 @@ function startCameraPovLerp(player) {
   game.camera.povLerp = {
     from: game.camera.scale,
     to: target,
-    startMs: performance.now()
+    startMs: performance.now(),
+    durationMs: durationMs
   };
 }
 
 function updateCameraPovLerp(nowMs) {
   const lerp = game.camera.povLerp;
   if (!lerp) return;
-  const duration = typeof POV_LERP_MS !== 'undefined' ? POV_LERP_MS : 650;
+  const duration =
+    lerp.durationMs != null ? lerp.durationMs : typeof POV_LERP_MS !== 'undefined' ? POV_LERP_MS : 650;
   const t = Math.min(1, (nowMs - lerp.startMs) / duration);
   const eased = 1 - Math.pow(1 - t, 3);
   game.camera.scale = lerp.from + (lerp.to - lerp.from) * eased;
@@ -644,6 +662,62 @@ function setPlayerHillPinchHold(player, x, y) {
   player._riverHillPinched = true;
   player._pinchHoldX = x;
   player._pinchHoldY = y;
+}
+
+function holeAcceptsAnimal(hole, animal) {
+  if (!hole || animal === 'black_dragon') return false;
+  const tier = typeof getAnimalTier === 'function' ? getAnimalTier(animal) : 1;
+  if (tier >= 16) return false;
+  if (tier >= 7) return hole.big === true;
+  return tier >= 1;
+}
+
+function playerUsableHole(player) {
+  if (!player || player._died || !game.map || typeof game.map.holeAt !== 'function') return null;
+  const c = player.getCenter();
+  const hole = game.map.holeAt(c.x, c.y);
+  return holeAcceptsAnimal(hole, player.animal) ? hole : null;
+}
+
+function playerHoleShown(player, nowMs) {
+  if (!player || player._died) return 1;
+  const h = player._holeHide;
+  if (!h || h.phase === 'out') return 1;
+  if (h.phase === 'hidden') return 0;
+  const dur = h.dur > 0 ? h.dur : HOLE_ANIM_MS;
+  const t = Math.min(1, ((nowMs != null ? nowMs : performance.now()) - h.startMs) / dur);
+  const e = t * t * (3 - 2 * t);
+  const from = h.from != null ? h.from : 1;
+  const to = h.phase === 'drop' ? 0 : 1;
+  return from + (to - from) * e;
+}
+
+function updatePlayerHoleHide(player, nowMs) {
+  if (!player) return;
+  const tNow = nowMs != null ? nowMs : performance.now();
+  if (player._died) {
+    const was = !!player._holeIn;
+    player._holeIn = false;
+    player._holeHide = null;
+    if (was && player === game.player) startCameraPovLerp(player, HOLE_POV_LERP_MS);
+    return;
+  }
+  if (!player._holeHide) {
+    player._holeHide = { phase: 'out', startMs: tNow, dur: HOLE_ANIM_MS, from: 1 };
+  }
+  const h = player._holeHide;
+  const elapsed = (tNow - h.startMs) / (h.dur > 0 ? h.dur : HOLE_ANIM_MS);
+  if (h.phase === 'drop' && elapsed >= 1) h.phase = 'hidden';
+  if (h.phase === 'climb' && elapsed >= 1) h.phase = 'out';
+  const wantIn = !!playerUsableHole(player);
+  if (wantIn === !!player._holeIn) return;
+  const shown = playerHoleShown(player, tNow);
+  player._holeIn = wantIn;
+  h.phase = wantIn ? 'drop' : 'climb';
+  h.from = shown;
+  h.startMs = tNow;
+  h.dur = HOLE_ANIM_MS;
+  if (player === game.player) startCameraPovLerp(player, HOLE_POV_LERP_MS);
 }
 
 function syncGameplayCameraToPlayer() {
@@ -824,9 +898,11 @@ function getDevXpBoostAmount(xp) {
   return getCurrentTierXpSpan(xp) * 0.2;
 }
 
-function formatHudXp(xp) {
+function formatHudXp(xp, opts) {
+  const megaDecimals = !!(opts && opts.megaDecimals);
   if (xp >= 1000000) {
     const v = xp / 1000000;
+    if (megaDecimals) return v.toFixed(2) + 'M';
     return (v >= 10 ? v.toFixed(0) : v.toFixed(2).replace(/\.?0+$/, '')) + 'M';
   }
   if (xp >= 1000) {
@@ -1139,48 +1215,123 @@ const MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE = 9;
 /** World health bar (above player). Empty track matches HUD water/XP bars. */
 const HEALTH_BAR_TRACK_RGBA = 'rgba(0, 0, 0, 0.38)';
 const HEALTH_BAR_FILL_RGBA = 'rgb(22, 215, 41)';
-/** Bar length = fraction of inner body diameter; longer on tiny tiers, shorter on mammoth-scale. */
-const HEALTH_BAR_INNER_DIAM_FRAC_SMALL = 0.68;
-const HEALTH_BAR_INNER_DIAM_FRAC_LARGE = 0.46;
-/** Thickness / length: thicker for tiny animals, thinner for huge ones. */
-const HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL = 0.46;
-const HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE = 0.11;
-const HEALTH_BAR_THICKNESS_SIZE_MIN_TILES = 0.96;
-const HEALTH_BAR_THICKNESS_SIZE_MAX_TILES = 6.65;
+/** Bar height / width at tier-1 POV. */
+const HEALTH_BAR_HEIGHT_TO_LENGTH = 0.28;
+/** Target bar length on screen at tier 15 (world tiles × camera scale). */
+const HEALTH_BAR_LENGTH_TILES_TIER15 = 1.5;
+/** Extra length from min→max visual size (slow growth within tier). */
+const HEALTH_BAR_VISUAL_LENGTH_GROWTH_FRAC = 0.2;
+const HEALTH_BAR_VISUAL_TILES_MIN = 0.96;
+const HEALTH_BAR_VISUAL_TILES_MAX = 6.65;
+/** How much of POV zoom-out beyond tier 1 applies to bar thickness only. */
+const HEALTH_BAR_POV_GROWTH_FRAC = 0.72;
+/** Thickness picks up POV growth at this rate vs eased POV (0.5 = half). */
+const HEALTH_BAR_THICKNESS_POV_GROWTH_FRAC = 0.5;
+/** Tier 15 (dragon) bar height vs tier-1 baseline thickness (1/3 thinner). */
+const HEALTH_BAR_TIER15_THICKNESS_FRAC = 2 / 3;
+/** Black dragon overhead health bar vs tier-15 dragon baseline. */
+const BLACK_DRAGON_HEALTH_BAR_LENGTH_MULT = 1.28;
+const BLACK_DRAGON_HEALTH_BAR_THICKNESS_MULT = 1.08;
+/** Legacy stack: gap from contour top to where the health bar used to sit (screen px). */
 const HEALTH_BAR_ABOVE_GAP_SCREEN_PX = 20;
 
-function getHealthBarVisualSizeU(player) {
-  const tiles = Math.max(
-    HEALTH_BAR_THICKNESS_SIZE_MIN_TILES,
-    Math.min(
-      HEALTH_BAR_THICKNESS_SIZE_MAX_TILES,
-      player
-        ? typeof getPlayerEffectiveVisualTileScale === 'function'
-          ? getPlayerEffectiveVisualTileScale(player)
-          : player.visualTileScale || HEALTH_BAR_THICKNESS_SIZE_MIN_TILES
-        : HEALTH_BAR_THICKNESS_SIZE_MIN_TILES
-    )
-  );
-  return (
-    (tiles - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES) /
-    (HEALTH_BAR_THICKNESS_SIZE_MAX_TILES - HEALTH_BAR_THICKNESS_SIZE_MIN_TILES)
-  );
+/** Visible width in tiles from current camera scale (tracks POV lerp and tier zoom). */
+function getHealthBarPovWidthTiles(camera, canvasW) {
+  const scale = camera && camera.scale > 0 ? camera.scale : 1;
+  return canvasW / (scale * TILE_SIZE);
 }
 
-function getHealthBarInnerDiamFrac(player) {
-  const u = getHealthBarVisualSizeU(player);
-  return (
-    HEALTH_BAR_INNER_DIAM_FRAC_SMALL +
-    (HEALTH_BAR_INNER_DIAM_FRAC_LARGE - HEALTH_BAR_INNER_DIAM_FRAC_SMALL) * u
-  );
+function getHealthBarPovSizeMult(camera, canvasW) {
+  return getHealthBarPovWidthTiles(camera, canvasW) / POV_TILES_W_MIN;
 }
 
-function getHealthBarHeightToLength(player) {
-  const u = getHealthBarVisualSizeU(player);
-  return (
-    HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL +
-    (HEALTH_BAR_HEIGHT_TO_LENGTH_LARGE - HEALTH_BAR_HEIGHT_TO_LENGTH_SMALL) * u
-  );
+/** Tier-1 mouse contour diameter at min POV — baseline screen bar length. */
+function getHealthBarTier1ReferenceWidthPx(canvasW) {
+  const tier1Scale = canvasW / (POV_TILES_W_MIN * TILE_SIZE);
+  const visualTiles =
+    typeof MOUSE_VISUAL_TILES_MIN !== 'undefined' ? MOUSE_VISUAL_TILES_MIN : 0.96;
+  const imgH =
+    typeof MOUSE_SPRITE_REF_HEIGHT !== 'undefined' ? MOUSE_SPRITE_REF_HEIGHT : 500;
+  if (typeof computePlayerContourRadiusScreenPx === 'function') {
+    return (
+      computePlayerContourRadiusScreenPx('mouse', visualTiles, imgH, tier1Scale, 0) * 2
+    );
+  }
+  return 48;
+}
+
+function getHealthBarPovEasedMult(camera, canvasW) {
+  const mult = getHealthBarPovSizeMult(camera, canvasW);
+  return 1 + HEALTH_BAR_POV_GROWTH_FRAC * (mult - 1);
+}
+
+/** Tier-1 bar length in on-screen tile units (matches prior mouse full-contour width). */
+function getHealthBarTier1LengthTiles(canvasW) {
+  const tier1Scale = canvasW / (POV_TILES_W_MIN * TILE_SIZE);
+  return getHealthBarTier1ReferenceWidthPx(canvasW) / (TILE_SIZE * tier1Scale);
+}
+
+function getHealthBarLengthTiles(player, canvasW) {
+  const tierMin = typeof POV_TIER_MIN !== 'undefined' ? POV_TIER_MIN : 1;
+  const tierMax = typeof POV_TIER_MAX !== 'undefined' ? POV_TIER_MAX : 15;
+  const tier = Math.max(tierMin, Math.min(tierMax, getAnimalTier(player.animal)));
+  const tier1Len = getHealthBarTier1LengthTiles(canvasW);
+  const span = tierMax - tierMin;
+  const tierT = span > 0 ? (tier - tierMin) / span : 0;
+  const tierE = typeof povTierEase === 'function' ? povTierEase(tierT) : tierT;
+  let len =
+    tier1Len + (HEALTH_BAR_LENGTH_TILES_TIER15 - tier1Len) * tierE;
+  const vis =
+    typeof getPlayerEffectiveVisualTileScale === 'function'
+      ? getPlayerEffectiveVisualTileScale(player)
+      : player.visualTileScale || HEALTH_BAR_VISUAL_TILES_MIN;
+  const visSpan = HEALTH_BAR_VISUAL_TILES_MAX - HEALTH_BAR_VISUAL_TILES_MIN;
+  const visU =
+    visSpan > 0
+      ? Math.max(
+          0,
+          Math.min(
+            1,
+            (vis - HEALTH_BAR_VISUAL_TILES_MIN) / visSpan
+          )
+        )
+      : 0;
+  len *= 1 + HEALTH_BAR_VISUAL_LENGTH_GROWTH_FRAC * visU;
+  if (player && player.animal === 'black_dragon') {
+    len *= BLACK_DRAGON_HEALTH_BAR_LENGTH_MULT;
+  }
+  return len;
+}
+
+function getHealthBarTierThicknessScale(player) {
+  const tierMin = typeof POV_TIER_MIN !== 'undefined' ? POV_TIER_MIN : 1;
+  const tierMax = typeof POV_TIER_MAX !== 'undefined' ? POV_TIER_MAX : 15;
+  const tier = player
+    ? Math.max(tierMin, Math.min(tierMax, getAnimalTier(player.animal)))
+    : tierMin;
+  if (tier <= tierMin) return 1;
+  const span = tierMax - tierMin;
+  const t = span > 0 ? (tier - tierMin) / span : 0;
+  const e = typeof povTierEase === 'function' ? povTierEase(t) : t;
+  return 1 + (HEALTH_BAR_TIER15_THICKNESS_FRAC - 1) * e;
+}
+
+function getHealthBarScreenSize(camera, canvasW, player) {
+  const scale = camera && camera.scale > 0 ? camera.scale : 1;
+  const lengthTiles = player
+    ? getHealthBarLengthTiles(player, canvasW)
+    : getHealthBarTier1LengthTiles(canvasW);
+  const barW = Math.max(8, lengthTiles * TILE_SIZE * scale);
+  const easedMult = getHealthBarPovEasedMult(camera, canvasW);
+  const thicknessMult =
+    1 + HEALTH_BAR_THICKNESS_POV_GROWTH_FRAC * (easedMult - 1);
+  let barH = barW * HEALTH_BAR_HEIGHT_TO_LENGTH * thicknessMult;
+  barH *= getHealthBarTierThicknessScale(player);
+  if (player && player.animal === 'black_dragon') {
+    barH *= BLACK_DRAGON_HEALTH_BAR_THICKNESS_MULT;
+  }
+  barH = Math.max(4, barH);
+  return { barW, barH };
 }
 const HEALTH_BAR_FADE_OUT_MS = 420;
 /** Fill + first-reveal fade share this duration so they play together. */
@@ -1201,6 +1352,76 @@ const BURN_WATER_DROPS_TO_EXTINGUISH = 3;
 const FIRE_ATTACH_MS = 260;
 const FIRE_FADE_MS = 680;
 const FIRE_OVERLAY_ALPHA = 0.62;
+/** Inner-ring fraction: at max pulse, paired fires cover the contour interior. */
+const FIRE_BURN_COVER_INNER_DIAM_FRAC = 0.72;
+/** Diagonal center offset as fraction of inner body radius (closer = more overlap). */
+const FIRE_BURN_DIAG_INNER_R_FRAC = 0.165;
+const DRAGON_FIRE_ABILITY_IMAGE = 'fire';
+const DRAGON_FIRE_ABILITY_COOLDOWN_MS = 2000;
+/** Fireball travel at minimum visual size for that species (scales up with growth). */
+const DRAGON_FIRE_TRAVEL_TILES_AT_MIN_SIZE = 5;
+const BLACK_DRAGON_TRIPLE_FIRE_XP = 20000000;
+const BLACK_DRAGON_FIRE_TRAVEL_MULT = 1.45;
+
+function fireSpriteWidthFromHeight(heightPx) {
+  const wTiles = typeof FIRE_WIDTH_TILES !== 'undefined' ? FIRE_WIDTH_TILES : 0.9;
+  const hTiles = typeof FIRE_HEIGHT_TILES !== 'undefined' ? FIRE_HEIGHT_TILES : 0.75;
+  return heightPx * (wTiles / hTiles);
+}
+
+function playerDragonFireTravelTiles(player) {
+  if (!player) return DRAGON_FIRE_TRAVEL_TILES_AT_MIN_SIZE;
+  const visual =
+    typeof getPlayerEffectiveVisualTileScale === 'function'
+      ? getPlayerEffectiveVisualTileScale(player)
+      : player.visualTileScale || 1;
+  let minVisual = 3.96;
+  if (player.animal === 'black_dragon') {
+    minVisual = 8;
+  } else if (typeof getAnimalVisualTileBounds === 'function') {
+    minVisual = getAnimalVisualTileBounds('dragon').min;
+  }
+  if (!(minVisual > 0)) minVisual = 3.96;
+  let travel = DRAGON_FIRE_TRAVEL_TILES_AT_MIN_SIZE * Math.max(0.35, visual / minVisual);
+  if (player.animal === 'black_dragon') travel *= BLACK_DRAGON_FIRE_TRAVEL_MULT;
+  return travel;
+}
+
+function playerFireOverlayWorldSizePx(player) {
+  if (!player) {
+    const tiles = typeof FIRE_SIZE_TILES !== 'undefined' ? FIRE_SIZE_TILES : 0.75;
+    return TILE_SIZE * tiles;
+  }
+  const innerD = playerInnerRingDiameterWorld(player);
+  const amp = typeof FIRE_PULSE_AMP !== 'undefined' ? FIRE_PULSE_AMP : 0.08;
+  const pulseMax = 1 + amp;
+  return Math.max(TILE_SIZE * 0.35, (innerD * FIRE_BURN_COVER_INNER_DIAM_FRAC) / pulseMax);
+}
+
+function playerBurnFireDiagOffsetWorld(player) {
+  const innerR = playerInnerRingDiameterWorld(player) * 0.5;
+  return Math.max(TILE_SIZE * 0.08, innerR * FIRE_BURN_DIAG_INNER_R_FRAC);
+}
+
+function fireCollisionEntitiesForGame() {
+  const out = [];
+  if (game.player && !game.player._died) out.push(game.player);
+  const players = game.players;
+  if (players && players.length) {
+    for (let i = 0; i < players.length; i++) {
+      const p = players[i];
+      if (p && !p._died && p !== game.player) out.push(p);
+    }
+  }
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let j = 0; j < world.length; j++) {
+      const a = world[j];
+      if (a && !a._died) out.push(a);
+    }
+  }
+  return out;
+}
 
 const DEATH_XP_KEEP_FRAC = 0.3;
 const DEATH_UPGRADE_DELAY_MS = 2000;
@@ -1270,11 +1491,25 @@ function playerTakesLavaDamage(player, map) {
   return typeof map.isLava === 'function' ? map.isLava(player.x, player.y) : false;
 }
 
+/** Fire projectiles / stationary fire (dragons can burn; lava uses playerCanBurnFromLava). */
 function playerCanCatchFire(player) {
   if (!player || player._died) return false;
   if (player.invulnerable > 0) return false;
+  return true;
+}
+
+function playerCanBurnFromLava(player) {
+  if (!playerCanCatchFire(player)) return false;
   if (typeof playerIsDragonTier === 'function' && playerIsDragonTier(player.animal)) return false;
   return true;
+}
+
+/** Black dragon ignores volcano/lava-lake fires; only dragon-shot projectiles can ignite it. */
+function playerCanBurnFromFire(player, fire) {
+  if (!playerCanCatchFire(player)) return false;
+  if (!fire) return false;
+  if (player.animal !== 'black_dragon') return true;
+  return typeof fireIsDragonPlayerShot === 'function' && fireIsDragonPlayerShot(fire);
 }
 
 function playerIsBurning(player) {
@@ -1312,7 +1547,11 @@ function playerBodyRadiusWorldForFire(player, map) {
 
 function playerOverlappingStationaryFire(player, map) {
   if (!player || !map || typeof map.getOverlappingFire !== 'function') return null;
-  return map.getOverlappingFire(player.x, player.y, playerBodyRadiusWorldForFire(player, map));
+  const fire = map.getOverlappingFire(player.x, player.y, playerBodyRadiusWorldForFire(player, map));
+  if (fire && typeof fireWasShotByEntity === 'function' && fireWasShotByEntity(fire, player)) {
+    return null;
+  }
+  return fire;
 }
 
 function playerConsumeOverlappingFire(player, map) {
@@ -1323,12 +1562,16 @@ function playerConsumeOverlappingFire(player, map) {
 }
 
 function playerTouchesBurnHazard(player, map) {
-  if (!playerCanCatchFire(player) || !map) return null;
-  if (typeof map.isLava === 'function' && map.isLava(player.x, player.y)) {
+  if (!player || player._died || player.invulnerable > 0 || !map) return null;
+  const fire = playerOverlappingStationaryFire(player, map);
+  if (fire && playerCanBurnFromFire(player, fire)) return { type: 'fire', fire };
+  if (
+    playerCanBurnFromLava(player) &&
+    typeof map.isLava === 'function' &&
+    map.isLava(player.x, player.y)
+  ) {
     return { type: 'lava' };
   }
-  const fire = playerOverlappingStationaryFire(player, map);
-  if (fire) return { type: 'fire', fire };
   return null;
 }
 
@@ -1338,7 +1581,7 @@ function playerStartBurnFx(player, fromX, fromY, fromSize, hideFireId, nowMs) {
     startMs: nowMs,
     fromX: fromX,
     fromY: fromY,
-    fromSize: fromSize > 0 ? fromSize : TILE_SIZE,
+    fromSize: fromSize > 0 ? fromSize : playerFireOverlayWorldSizePx(player),
     hideFireId: hideFireId != null ? hideFireId : null
   };
 }
@@ -1367,7 +1610,7 @@ function playerIgnite(player, nowMs, source) {
       nowMs
     );
   } else {
-    playerStartBurnFx(player, player.x, player.y, TILE_SIZE, null, nowMs);
+    playerStartBurnFx(player, player.x, player.y, playerFireOverlayWorldSizePx(player), null, nowMs);
   }
 }
 
@@ -1404,7 +1647,7 @@ function playerNotifyBurnWaterDropConsumed(player) {
 function getPlayerBurnFxDrawState(player, nowMs) {
   const fx = player && player._burnFx;
   if (!fx) return null;
-  const destSize = playerInnerRingDiameterWorld(player);
+  const destSize = playerFireOverlayWorldSizePx(player);
   const destX = player.x;
   const destY = player.y;
   if (fx.phase === 'attach') {
@@ -1444,14 +1687,17 @@ function drawPlayerBurnFx(ctx, player, camera, timeSec, nowMs) {
   const st = getPlayerBurnFxDrawState(player, nowMs != null ? nowMs : performance.now());
   if (!st) return;
   const img = typeof TileTextures !== 'undefined' ? TileTextures.fire : null;
-  if (!img) return;
-  const sx = (st.x - camera.x) * camera.scale + ctx.canvas.width / 2;
-  const sy = (st.y - camera.y) * camera.scale + ctx.canvas.height / 2;
-  const size = st.size * camera.scale;
+  if (!img || typeof drawFireSprite !== 'function') return;
+  const scale = camera.scale;
+  const cx = (st.x - camera.x) * scale + ctx.canvas.width / 2;
+  const cy = (st.y - camera.y) * scale + ctx.canvas.height / 2;
+  const fireH = st.size * scale;
+  const fireW = fireSpriteWidthFromHeight(fireH);
+  const diagOff = playerBurnFireDiagOffsetWorld(player) * scale;
   const deathAlpha = player._died && player._deathDrawAlpha != null ? player._deathDrawAlpha : 1;
-  if (typeof drawFireSprite === 'function') {
-    drawFireSprite(ctx, img, sx, sy, size, size, timeSec, st.alpha * deathAlpha);
-  }
+  const alpha = st.alpha * deathAlpha;
+  drawFireSprite(ctx, img, cx - diagOff, cy - diagOff, fireW, fireH, timeSec, alpha, 0, false);
+  drawFireSprite(ctx, img, cx + diagOff, cy + diagOff, fireW, fireH, timeSec, alpha, 0, false);
 }
 
 function playerIncomingDamageMult(player, nowMs) {
@@ -1777,11 +2023,29 @@ function getPlayerHealthBarLayout(player, camera, canvasW, canvasH, timeSec) {
           timeSec
         )
       : innerR + 5;
-  const barW = Math.max(8, innerR * 2 * getHealthBarInnerDiamFrac(player));
-  const barH = Math.max(4, barW * getHealthBarHeightToLength(player));
+  const chatBoxH = chatUiBoxHeightPx(outerR);
+  const { barW, barH } = getHealthBarScreenSize(camera, canvasW, player);
+  const chatBoxY =
+    sy -
+    outerR -
+    barH -
+    HEALTH_BAR_ABOVE_GAP_SCREEN_PX -
+    CHAT_UI_ABOVE_HEALTH_BAR_PX -
+    chatBoxH;
   const barX = sx - barW / 2;
-  const barY = sy - outerR - barH - HEALTH_BAR_ABOVE_GAP_SCREEN_PX;
-  return { sx, sy, innerR, outerR, barX, barY, barW, barH };
+  const barY = chatBoxY + chatBoxH;
+  return {
+    sx,
+    sy,
+    innerR,
+    outerR,
+    chatBoxY,
+    chatBoxH,
+    barX,
+    barY,
+    barW,
+    barH
+  };
 }
 
 function drawPlayerHealthBar(ctx, player, camera, timeSec) {
@@ -1817,7 +2081,7 @@ const CHAT_BUBBLE_DURATION_MS = 5200;
 const CHAT_BUBBLE_FADE_MS = 700;
 const CHAT_BUBBLE_PAD_X = 10;
 const CHAT_BUBBLE_PAD_Y = 3;
-/** Gap between health bar top and chat bubble / chat input (screen px). */
+/** Legacy gap between health bar top and chat box bottom when anchoring chat (screen px). */
 const CHAT_UI_ABOVE_HEALTH_BAR_PX = 4;
 const CHAT_BUBBLE_FONT_PX = 24;
 const CHAT_BUBBLE_RADIUS = 0;
@@ -1828,6 +2092,8 @@ const CHAT_INPUT_MAX_W = 520;
 const CHAT_INPUT_HEIGHT_TO_ANIMAL = 0.28;
 const CHAT_INPUT_MIN_H = 32;
 const CHAT_INPUT_MAX_H = 46;
+/** Enter-to-type chat: gap from sprite center to box bottom (screen px). */
+const CHAT_INPUT_ABOVE_SPRITE_CENTER_PX = 20;
 /** Screen contour diameter at which chat height begins shrinking (px). */
 const CHAT_UI_HEIGHT_REF_DIAM = 72;
 /** Large-tier contour diameter — max height reduction (px). */
@@ -1847,6 +2113,37 @@ function chatUiBoxHeightPx(outerRadiusScreenPx) {
   );
   h *= 1 - t * CHAT_UI_HEIGHT_LARGE_SHRINK;
   return Math.max(CHAT_INPUT_MIN_H, h);
+}
+
+/** Screen position for the Enter-to-type chat input only (not the post-send bubble). */
+function getPlayerChatInputLayout(player, camera, canvasW, canvasH, timeSec) {
+  if (!player || !camera) return null;
+  const sx = (player.x - camera.x) * camera.scale + canvasW / 2;
+  const sy = (player.y - camera.y) * camera.scale + canvasH / 2;
+  const img = typeof PlayerSprite !== 'undefined' ? PlayerSprite.getImage(player.animal) : null;
+  const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const outerR =
+    typeof computePlayerContourRadiusScreenPx === 'function'
+      ? computePlayerContourRadiusScreenPx(
+          player.animal,
+          visualTiles,
+          imgH,
+          camera.scale,
+          timeSec
+        )
+      : TILE_SIZE;
+  const drawScale = imgH > 0 ? (TILE_SIZE * camera.scale * visualTiles) / imgH : camera.scale;
+  const ringOffSprite =
+    typeof getPlayerContourRingOffsetSpritePx === 'function'
+      ? getPlayerContourRingOffsetSpritePx(player.animal)
+      : { x: 0, y: 0 };
+  const contourZenithY = sy + ringOffSprite.y * drawScale - outerR;
+  const boxH = chatUiBoxHeightPx(outerR);
+  const chatBottomY = sy - CHAT_INPUT_ABOVE_SPRITE_CENTER_PX;
+  let chatBoxY = chatBottomY - boxH;
+  chatBoxY = Math.max(contourZenithY, chatBoxY);
+  return { sx, chatBoxY, outerR, boxH };
 }
 
 function chatUiBubbleFontPx(boxH) {
@@ -1908,23 +2205,39 @@ function drawEntityWorldChatBubble(ctx, camera, entity) {
     entity._chatBubble = null;
     return;
   }
+  const timeSec = now / 1000;
+  const layout =
+    entity.animal && typeof getPlayerHealthBarLayout === 'function'
+      ? getPlayerHealthBarLayout(
+          entity,
+          camera,
+          ctx.canvas.width,
+          ctx.canvas.height,
+          timeSec
+        )
+      : null;
   const center =
     typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
-  const sx = (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
-  const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
-  const offsetAbove = 72;
+  const sx = layout
+    ? layout.sx
+    : (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
   const timeLeft = bubble.until - now;
   const opacity = timeLeft < CHAT_BUBBLE_FADE_MS ? Math.max(0, timeLeft / CHAT_BUBBLE_FADE_MS) : 1;
+  const boxH = layout ? layout.chatBoxH : CHAT_BUBBLE_FONT_PX + CHAT_BUBBLE_PAD_Y * 2;
+  const fontPx = layout ? chatUiBubbleFontPx(boxH) : CHAT_BUBBLE_FONT_PX;
 
   ctx.save();
-  ctx.font = CHAT_BUBBLE_FONT_PX + 'px Arial, Helvetica, sans-serif';
+  ctx.font = fontPx + 'px Arial, Helvetica, sans-serif';
   ctx.textAlign = 'left';
   ctx.textBaseline = 'middle';
   const textW = ctx.measureText(bubble.text).width;
   const boxW = textW + CHAT_BUBBLE_PAD_X * 2;
-  const boxH = CHAT_BUBBLE_FONT_PX + CHAT_BUBBLE_PAD_Y * 2;
   const boxX = sx - boxW / 2;
-  const boxY = sy - offsetAbove - boxH;
+  let boxY = layout ? layout.chatBoxY : null;
+  if (boxY == null) {
+    const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+    boxY = sy - 72 - boxH;
+  }
   ctx.globalAlpha = opacity;
   ctx.fillStyle = CHAT_BUBBLE_BG;
   fillChatRoundRect(ctx, boxX, boxY, boxW, boxH, CHAT_BUBBLE_RADIUS);
@@ -1966,7 +2279,7 @@ function drawPlayerChatBubble(ctx, player, camera, timeSec) {
   if (!layout) return;
   const timeLeft = bubble.until - now;
   const opacity = timeLeft < CHAT_BUBBLE_FADE_MS ? Math.max(0, timeLeft / CHAT_BUBBLE_FADE_MS) : 1;
-  const boxH = chatUiBoxHeightPx(layout.outerR);
+  const boxH = layout.chatBoxH;
   const fontPx = chatUiBubbleFontPx(boxH);
 
   ctx.save();
@@ -1976,7 +2289,7 @@ function drawPlayerChatBubble(ctx, player, camera, timeSec) {
   const textW = ctx.measureText(bubble.text).width;
   const boxW = textW + CHAT_BUBBLE_PAD_X * 2;
   const boxX = layout.sx - boxW / 2;
-  const boxY = layout.barY - CHAT_UI_ABOVE_HEALTH_BAR_PX - boxH;
+  const boxY = layout.chatBoxY;
   ctx.globalAlpha = opacity;
   ctx.fillStyle = CHAT_BUBBLE_BG;
   fillChatRoundRect(ctx, boxX, boxY, boxW, boxH, CHAT_BUBBLE_RADIUS);
@@ -2470,7 +2783,12 @@ function playerUsesHoldStyleAbility(animal) {
   );
 }
 
+function playerUsesDragonFireAbility(animal) {
+  return playerIsDragonTier(animal);
+}
+
 function abilitySlotLabelForAnimal(animal) {
+  if (playerUsesDragonFireAbility(animal)) return 'Fire';
   if (playerUsesHoldDigAbility(animal)) return 'Dig';
   if (CHARGE_ABILITY_ANIMALS[animal]) return 'Charge';
   if (playerUsesHoldInflateAbility(animal)) return 'Inflate';
@@ -3530,6 +3848,13 @@ function startCauseWaveAbilityCooldown(player, nowMs) {
   player.abilityCooldown = CAUSE_WAVE_ABILITY_COOLDOWN_MS / 1000;
 }
 
+function startDragonFireAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + DRAGON_FIRE_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = DRAGON_FIRE_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = DRAGON_FIRE_ABILITY_COOLDOWN_MS / 1000;
+}
+
 function ensureCauseWaveHitMask() {
   if (causeWaveHitMask) return true;
   const img = AbilityImages.get('killer_whale_ability');
@@ -4023,6 +4348,14 @@ function tryUsePlayerAbility() {
       EXTRA_BOOST_RAMP_UP_SEC
     );
     return ok;
+  }
+  if (playerUsesDragonFireAbility(player.animal)) {
+    if (!game.map || typeof spawnDragonFireProjectile !== 'function') return false;
+    playerInterruptLeftClickDash(player);
+    if (!spawnDragonFireProjectile(game.map, player, now)) return false;
+    AbilityImages.load(DRAGON_FIRE_ABILITY_IMAGE);
+    startDragonFireAbilityCooldown(player, now);
+    return true;
   }
   return false;
 }
@@ -5067,6 +5400,8 @@ class Player {
     this.lastHitTime = 0;
     this.movedTowardCursor = false;
     this.currentMoveSpeed = 0;
+    this._holeIn = false;
+    this._holeHide = null;
     this._riverCurrentHillBlocked = false;
     this._riverHillPinched = false;
     this._pinchHoldX = null;
@@ -5128,6 +5463,7 @@ class Player {
     else if (this.animal === 'pufferfish') AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
     else if (SHELL_ABILITY_IMAGES[this.animal]) AbilityImages.load(SHELL_ABILITY_IMAGES[this.animal]);
     else if (this.animal === 'killer_whale') AbilityImages.load('killer_whale_ability');
+    else if (playerUsesDragonFireAbility(this.animal)) AbilityImages.load(DRAGON_FIRE_ABILITY_IMAGE);
     const kickFxForAnimal =
       this.animal === 'donkey'
         ? 'donkey_kick'
@@ -5298,7 +5634,11 @@ class Player {
         playerIgnite(this, nowMs, {
           x: hazard.fire.x,
           y: hazard.fire.y,
-          size: TILE_SIZE * fireScale,
+          size:
+            TILE_SIZE *
+            (typeof FIRE_HEIGHT_TILES !== 'undefined' ? FIRE_HEIGHT_TILES : 0.75) *
+            fireScale *
+            (typeof fireDrawSizeMult === 'function' ? fireDrawSizeMult(hazard.fire) : 1),
           hideFireId: hazard.fire.id
         });
         playerConsumeOverlappingFire(this, game.map);
@@ -5306,7 +5646,7 @@ class Player {
         playerIgnite(this, nowMs, {
           x: this.x,
           y: this.y,
-          size: TILE_SIZE,
+          size: playerFireOverlayWorldSizePx(this),
           hideFireId: null
         });
       }
@@ -5475,6 +5815,8 @@ class Player {
 
   move(dt) {
     if (this.invulnerable > 0) this.invulnerable = Math.max(0, this.invulnerable - dt * 60);
+    updatePlayerHoleHide(this, performance.now());
+    const holeMul = this._holeIn ? HOLE_MOVE_SPEED_MULT : 1;
 
     const moveStartX = this.x;
     const moveStartY = this.y;
@@ -5515,7 +5857,7 @@ class Player {
         const effectiveFactor = factor * foodDragKeep;
         this._dashMoveBlend = factor;
         if (iceSliding && playerExtraBoostActive(this)) {
-          const speed = this._dashPeakSpeed * effectiveFactor;
+          const speed = this._dashPeakSpeed * effectiveFactor * holeMul;
           this.iceVx = this._dashDirX * speed;
           this.iceVy = this._dashDirY * speed;
           if (speed > 0.5) {
@@ -5523,8 +5865,8 @@ class Player {
           }
           this.currentMoveSpeed = speed;
         } else if (!iceSliding && !causeWaveRecover) {
-          let vx = this._dashDirX * this._dashPeakSpeed * effectiveFactor;
-          let vy = this._dashDirY * this._dashPeakSpeed * effectiveFactor;
+          let vx = this._dashDirX * this._dashPeakSpeed * effectiveFactor * holeMul;
+          let vy = this._dashDirY * this._dashPeakSpeed * effectiveFactor * holeMul;
           if (!playerIgnoresRiverCurrent(this.animal)) {
             const current = playerDashRiverCurrent(game.map, this.x, this.y, this._dashDirX, this._dashDirY);
             if (current.vx !== 0 || current.vy !== 0) {
@@ -5660,7 +6002,8 @@ class Player {
         foodDragKeep *
         chargeMult *
         inflateSpeedMult *
-        shellSpeedMult; // px/s
+        shellSpeedMult *
+        holeMul; // px/s
       const moveCurrent = game.map.getRiverCurrent(this.x, this.y, false);
       if (!this._riverCurrentHillBlocked) {
         maxSpeed = applyRiverCurrentMoveSpeedBonus(maxSpeed, this, moveCurrent);
@@ -5698,7 +6041,8 @@ class Player {
       }
 
       const a0 = this.iceAccelMag;
-      const speedCap = (landTargetSpeed > 0 ? landTargetSpeed : ICE_REF_SPEED) * foodDragKeep;
+      const speedCap =
+        (landTargetSpeed > 0 ? landTargetSpeed : ICE_REF_SPEED * holeMul) * foodDragKeep;
       const atSpeedCap = v0 >= speedCap;
 
       const F2 =
@@ -5746,7 +6090,7 @@ class Player {
         this.iceVy *= scale;
       }
       if (extraBoostOnIce && this._dashMoveBlend > 0 && !kickLock) {
-        const dashSpeed = this._dashPeakSpeed * this._dashMoveBlend * foodDragKeep;
+        const dashSpeed = this._dashPeakSpeed * this._dashMoveBlend * foodDragKeep * holeMul;
         this.iceVx = this._dashDirX * dashSpeed;
         this.iceVy = this._dashDirY * dashSpeed;
         this.iceVelPhiPrev = Math.atan2(this.iceVy, this.iceVx);
@@ -5779,7 +6123,7 @@ class Player {
           }
           if (dashBlend > 0 && !this._hillPinchBraking) {
             const dashFloor =
-              (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep;
+              (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep * holeMul;
             this.currentMoveSpeed = Math.max(this.currentMoveSpeed, Math.min(targetSpeed, dashFloor));
           }
           const acceleration = this._hillPinchBraking ? 0 : targetSpeed * 12;
@@ -5797,7 +6141,7 @@ class Player {
         const residual = Math.hypot(this.vx, this.vy);
         if (dashBlend > 0 && !this._hillPinchBraking) {
           const dashFloor =
-            (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep;
+            (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep * holeMul;
           this.currentMoveSpeed = Math.max(this.currentMoveSpeed, dashFloor);
           const moveSpeed = this.currentMoveSpeed * dt;
           if (moveSpeed > 0) {
@@ -6021,8 +6365,15 @@ class Player {
    * Dragon tiers use drawPlayerAboveHills so they render on top while passing through.
    */
   draw(ctx, camera, timeSec) {
+    const holeVis = playerHoleShown(this, performance.now());
+    if (holeVis <= 0.012) return;
     const sx = (this.x - camera.x) * camera.scale + ctx.canvas.width / 2;
     const sy = (this.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+    const holeSink = (1 - holeVis) * HOLE_SINK_PX;
+    const poseHole = () => {
+      ctx.translate(sx, sy + holeSink);
+      if (holeVis < 0.999) ctx.scale(holeVis, holeVis);
+    };
     const imgW = PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
     const img = PlayerSprite.getImage(this.animal);
     const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
@@ -6054,7 +6405,7 @@ class Player {
       ctx.save();
       ctx.globalAlpha = animalAlpha;
       ctx.globalCompositeOperation = 'source-over';
-      ctx.translate(sx, sy);
+      poseHole();
       ctx.rotate(this.angle);
 
       const contourColor = game.map
@@ -6164,7 +6515,7 @@ class Player {
     if (bubbleAlpha > 0.001) {
       ctx.save();
       ctx.globalAlpha = bubbleAlpha;
-      ctx.translate(sx, sy);
+      poseHole();
       ctx.rotate(this.angle);
       drawPlayerDivingCircles(ctx, innerRadius, timeSec, 1, this._diveBubbleFill);
       if (this.animal === 'blue_whale') drawBlueWhaleDiveDot(ctx, scale);
@@ -6173,7 +6524,13 @@ class Player {
       ctx.restore();
     }
 
-    if (!this._died && !this.diving && playerUsesWaterSystem(this) && this.water <= WATER_LOW_THRESHOLD) {
+    if (
+      holeVis > 0.9 &&
+      !this._died &&
+      !this.diving &&
+      playerUsesWaterSystem(this) &&
+      this.water <= WATER_LOW_THRESHOLD
+    ) {
       const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
       const bodyRScreen =
         getPlayerBodyRadiusWorld(this.animal, getPlayerEffectiveVisualTileScale(this), imgH) *
@@ -6187,7 +6544,7 @@ class Player {
       ctx.fill();
     }
 
-    drawPlayerHealthBar(ctx, this, camera, timeSec);
+    if (holeVis > 0.9) drawPlayerHealthBar(ctx, this, camera, timeSec);
   }
 }
 
@@ -6637,7 +6994,7 @@ function riverCurrentBlockedByHill(player, map, current, dt) {
 }
 
 function playerIgnoresMushroomBushCollision(animal) {
-  return animal === 'black_dragon';
+  return false;
 }
 
 function playerIgnoresHealingStoneCollision(animal) {
@@ -7313,7 +7670,8 @@ function updateAbilitySlot(nowMs) {
     CAUSE_WAVE_ABILITY_COOLDOWN_MS ||
     EXTRA_BOOST_COOLDOWN_MS ||
     GORILLA_THROW_COOLDOWN_MS ||
-    BEAR_ABILITY_COOLDOWN_MS;
+    BEAR_ABILITY_COOLDOWN_MS ||
+    DRAGON_FIRE_ABILITY_COOLDOWN_MS;
   const onCd = show && remaining > 0;
   if (cd) cd.classList.toggle('ability-slot-cd-hidden', !onCd);
   if (cdFill) {
@@ -7322,7 +7680,14 @@ function updateAbilitySlot(nowMs) {
   const canvasW = canvas.clientWidth || canvas.width;
   const canvasH = canvas.clientHeight || canvas.height;
   layoutAbilityAndDiveSlots(canvasW, canvasH, player, now);
-  if (!show || !img || typeof PlayerSprite === 'undefined') return;
+  if (!show || !img) return;
+  if (playerUsesDragonFireAbility(player.animal)) {
+    AbilityImages.load(DRAGON_FIRE_ABILITY_IMAGE);
+    const firePath = AbilityImages.path(DRAGON_FIRE_ABILITY_IMAGE);
+    if (img.getAttribute('src') !== firePath) img.src = firePath;
+    return;
+  }
+  if (typeof PlayerSprite === 'undefined') return;
   const path = PlayerSprite.spritePath(player.animal);
   if (img.getAttribute('src') !== path) img.src = path;
 }
@@ -7587,6 +7952,9 @@ function die() {
   setHudBarsVisible(false);
   game.camera.posLerp = null;
   game.camera.povLerp = null;
+  player._holeIn = false;
+  player._holeHide = null;
+  startCameraPovLerp(player, HOLE_POV_LERP_MS);
 
   const now = performance.now();
   game.death = {
@@ -7902,15 +8270,15 @@ function dismissChatInputFocusForGameplay() {
 function updateChatInputPosition() {
   if (!chatOpen || !chatContainer || !game.player || !game.camera) return;
   const cam = game.camera;
-  const layout = getPlayerHealthBarLayout(
+  const inputLayout = getPlayerChatInputLayout(
     game.player,
     cam,
     canvas.width,
     canvas.height,
     performance.now() / 1000
   );
-  if (!layout) return;
-  const h = chatUiBoxHeightPx(layout.outerR);
+  if (!inputLayout) return;
+  const h = inputLayout.boxH;
   const w = chatInput
     ? chatInputWidthPx(h, chatInput.value, chatInput.placeholder || CHAT_INPUT_PLACEHOLDER)
     : chatInputWidthPx(h, '', CHAT_INPUT_PLACEHOLDER);
@@ -7921,8 +8289,8 @@ function updateChatInputPosition() {
     chatInput.style.paddingRight = CHAT_INPUT_TRAILING_AFTER_TEXT_PX + 'px';
     chatInput.style.paddingLeft = CHAT_INPUT_PAD_LEFT_PX + 'px';
   }
-  const centerY = layout.barY - CHAT_UI_ABOVE_HEALTH_BAR_PX - h / 2;
-  chatContainer.style.left = layout.sx + 'px';
+  const centerY = inputLayout.chatBoxY + h / 2;
+  chatContainer.style.left = inputLayout.sx + 'px';
   chatContainer.style.top = centerY + 'px';
 }
 
@@ -8212,7 +8580,7 @@ function updateUI(nowMs) {
   }
   if (waterLabelEl) {
     if (divingHud) waterLabelEl.textContent = 'AIR';
-    else if (lavaHud) waterLabelEl.textContent = 'LAVA';
+    else if (lavaHud) waterLabelEl.textContent = 'Lava';
     else if (lowWater) waterLabelEl.textContent = 'Low Water';
       else waterLabelEl.textContent = 'Water';
   }
@@ -8246,16 +8614,17 @@ function updateUI(nowMs) {
   xpFillEl.style.width = xpPct * 100 + '%';
 
   const xp = game.player.xp;
+  const hudXpFmt = (value) => formatHudXp(value, lavaHud ? { megaDecimals: true } : null);
   if (lavaHud) {
     xpLabelEl.textContent =
-      formatHudXp(xp) + ' xp (' + formatHudXp(BLACK_DRAGON_NEXT_XP) + ' xp Next Animal)';
+      hudXpFmt(xp) + ' xp (' + hudXpFmt(BLACK_DRAGON_NEXT_XP) + ' xp Next Animal)';
   } else {
     const nextXp = getNextTierXpThresholdForPlayer(game.player);
     if (nextXp == null) {
-      xpLabelEl.textContent = formatHudXp(xp) + ' xp';
+      xpLabelEl.textContent = hudXpFmt(xp) + ' xp';
     } else {
       xpLabelEl.textContent =
-        formatHudXp(xp) + ' xp (' + formatHudXp(nextXp) + ' xp Next Animal)';
+        hudXpFmt(xp) + ' xp (' + hudXpFmt(nextXp) + ' xp Next Animal)';
     }
   }
 }
@@ -8319,6 +8688,9 @@ function gameLoop(timestamp) {
       if (game.map && typeof game.map.updateFires === 'function') {
         game.map.updateFires(nowMs, foodViewBounds);
       }
+      if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
+        processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
     } else {
       if (!chatBlocksGameplay() && game.keys['KeyU']) {
         if (nowMs - game.lastDevXpBoostMs >= DEV_XP_BOOST_COOLDOWN_MS) {
@@ -8374,6 +8746,9 @@ function gameLoop(timestamp) {
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player);
       if (game.map && typeof game.map.updateFires === 'function') {
         game.map.updateFires(nowMs, foodViewBounds);
+      }
+      if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
+        processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
       }
       updateHowls(dt, nowMs);
       updateHowlAnimalHits(nowMs);
@@ -8486,7 +8861,7 @@ function gameLoop(timestamp) {
     if (drawOnTop) {
       drawPlayerSafe(ctx, drawPlayer);
     }
-    if (!hidePlayer && game.player) {
+    if (!hidePlayer && game.player && playerHoleShown(game.player, performance.now()) > 0.9) {
       const abilityNow = performance.now();
       drawPlayerAbilityOverlays(ctx, game.player, renderCamera, timeSec, abilityNow);
       drawPlayerBurnFx(ctx, game.player, renderCamera, timeSec, abilityNow);

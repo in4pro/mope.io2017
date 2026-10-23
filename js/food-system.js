@@ -1620,8 +1620,55 @@ function foodUpdateDestructibleHealthBarDisplay(entity, dt) {
   foodEnsureDestructibleHealth(entity);
   const target = entity.maxHealth > 0 ? entity.health / entity.maxHealth : 0;
   if (entity._healthBarDisplay == null) entity._healthBarDisplay = target;
-  const blend = Math.min(1, dt / Math.max(0.03, MUSHROOM_BUSH_HEALTH_BAR_DISPLAY_SEC));
+  const drainSec =
+    entity._healthBarDrainSec != null ? entity._healthBarDrainSec : MUSHROOM_BUSH_HEALTH_BAR_DISPLAY_SEC;
+  const blend = Math.min(1, dt / Math.max(0.03, drainSec));
   entity._healthBarDisplay += (target - entity._healthBarDisplay) * blend;
+}
+
+function foodPlayerIsBlackDragon(player) {
+  return !!(player && player.animal === 'black_dragon');
+}
+
+const BLACK_DRAGON_MUSHROOM_BUSH_DRAIN_SEC = 0.035;
+const BLACK_DRAGON_MUSHROOM_EAT_PULL_MS = 90;
+const BLACK_DRAGON_MUSHROOM_PLAYER_SEP_MULT = 0.08;
+
+function blackDragonInstantDestructibleConsume(entity, player, nowMs, opts) {
+  if (!entity || !player) return false;
+  if (entity._eatPull || entity.mouthPull || entity._blackDragonConsumePending) return false;
+  foodEnsureDestructibleHealth(entity);
+  if (!(entity.health > 0)) return false;
+  const t = nowMs != null ? nowMs : performance.now();
+  const skipCooldown = opts && opts.skipCooldown;
+  if (!skipCooldown && destructibleObstacleHitOnCooldown(entity, t)) return false;
+  entity._blackDragonConsumePending = true;
+  entity._healthBarShown = true;
+  entity._healthBarDrainSec =
+    opts && opts.drainSec != null ? opts.drainSec : 0.14;
+  const ratio = entity.maxHealth > 0 ? entity.health / entity.maxHealth : 1;
+  entity._healthBarDisplay =
+    entity._healthBarDisplay != null ? Math.max(entity._healthBarDisplay, ratio) : ratio;
+  entity.health = 0;
+  entity._lastHitPlayer = player;
+  if (typeof startEntityDamageFlash === 'function') startEntityDamageFlash(entity, t);
+  destructibleObstacleMarkHitCooldown(entity, t);
+  return true;
+}
+
+function foodFinishBlackDragonInstantConsume(entity, map, idx, dt, isMushroomBush) {
+  if (!entity || !entity._blackDragonConsumePending) return false;
+  if (entity._eatPull || entity.mouthPull) return false;
+  foodUpdateDestructibleHealthBarDisplay(entity, dt > 0 ? dt : 1 / 60);
+  const finishThresh = isMushroomBush ? 0.018 : 0.045;
+  if (entity._healthBarDisplay > finishThresh) return true;
+  entity._blackDragonConsumePending = false;
+  const player = entity._lastHitPlayer;
+  if (!player) return true;
+  const nowMs = performance.now();
+  if (isMushroomBush) mushroomBushBeginEatPull(map, idx, entity, player, nowMs);
+  else foodBeginDestructibleEatPull(map, idx, player, nowMs);
+  return true;
 }
 
 function destructibleObstacleHitOnCooldown(ob, nowMs) {
@@ -1667,16 +1714,24 @@ function mushroomBushBeginEatPull(map, bushIdx, mb, player, nowMs) {
   mb._eatPullFromY = mb.y;
   mb._eatPullPlayer = player;
   mb._eatPullBushIdx = bushIdx;
+  if (foodPlayerIsBlackDragon(player)) {
+    mb._eatPullDurationMs = BLACK_DRAGON_MUSHROOM_EAT_PULL_MS;
+  } else {
+    mb._eatPullDurationMs = null;
+  }
   return true;
 }
 
 function mushroomBushUpdateEatPulls(map, nowMs) {
   const list = map.mushroomBushes;
   if (!list || !list.length) return;
-  const duration = Math.max(1, foodMouthPullFlightMs());
-  for (let i = list.length - 1; i >= 0; i--) {
-    const mb = list[i];
-    if (!mb || !mb._eatPull) continue;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const mb = list[i];
+      if (!mb || !mb._eatPull) continue;
+      const duration = Math.max(
+        1,
+        mb._eatPullDurationMs != null ? mb._eatPullDurationMs : foodMouthPullFlightMs()
+      );
     const player = mb._eatPullPlayer;
     if (!player) continue;
     const elapsed = nowMs - (mb._eatPullStartMs || nowMs);
@@ -1698,8 +1753,10 @@ function mushroomBushUpdateEatPulls(map, nowMs) {
 
 function mushroomBushUpdateHealth(map, mb, idx, dt) {
   mushroomBushEnsureHealth(mb);
-  foodUpdateDestructibleHealthBarDisplay(mb, dt > 0 ? dt : 1 / 60);
-  if (mb.health <= 0 && !mb._eatPull) {
+  const step = dt > 0 ? dt : 1 / 60;
+  if (foodFinishBlackDragonInstantConsume(mb, map, idx, step, true)) return true;
+  foodUpdateDestructibleHealthBarDisplay(mb, step);
+  if (mb.health <= 0 && !mb._eatPull && !mb._blackDragonConsumePending) {
     mushroomBushBeginEatPull(map, idx, mb, mb._lastHitPlayer, performance.now());
     return true;
   }
@@ -1751,6 +1808,7 @@ function foodUpdateDestructibleFoodItems(map, dt) {
     const f = items[i];
     if (!f || !f.active || !foodIsDestructibleFoodKind(f.kind)) continue;
     foodEnsureDestructibleHealth(f);
+    if (foodFinishBlackDragonInstantConsume(f, map, i, step, false)) continue;
     foodUpdateDestructibleHealthBarDisplay(f, step);
   }
 }
@@ -3935,11 +3993,11 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
     f._spitDirY = dy / mag;
   }
 
-  if (f._spitDist < travelPx * 0.64) {
+  if (f._spitDist < travelPx * 0.52) {
     f._spitSpeed = Math.min(cruiseSpeed, f._spitSpeed + accel * dt);
   } else {
     f._spitPhase = 'decel';
-    f._spitSpeed *= Math.exp(-dt / 0.32);
+    f._spitSpeed *= Math.exp(-dt / 0.22);
   }
 
   const step = f._spitSpeed * dt;
@@ -3951,8 +4009,8 @@ function foodUpdateSpitWaterFlight(map, f, idx, dt, nowMs, timeSec) {
 
   const shouldLand =
     f._spitPhase === 'decel' &&
-    f._spitSpeed <= 6 &&
-    f._spitDist >= travelPx * 0.55;
+    f._spitSpeed <= 11 &&
+    f._spitDist >= travelPx * 0.5;
   if (shouldLand) {
     f._spitSpeed = 0;
     f._spitStopped = true;
@@ -8077,6 +8135,7 @@ const FoodSystem = {
     const frameDx = prevX != null ? px - prevX : 0;
     const frameDy = prevY != null ? py - prevY : 0;
     const isDashing = player._dashPeakSpeed > 0;
+    const isBlackDragon = foodPlayerIsBlackDragon(player);
     if (!isDashing) destructibleEdibleClearDashBounceSnap(player);
     const contactByIdx = new Map();
 
@@ -8111,6 +8170,15 @@ const FoodSystem = {
     let edibleHitTriggered = false;
     const collisionNowMs = performance.now();
     contactByIdx.forEach(function (hit, bushIdx) {
+      if (isBlackDragon) {
+        if (hit.push.dx !== 0 || hit.push.dy !== 0) {
+          blackDragonInstantDestructibleConsume(hit.mb, player, collisionNowMs, {
+            drainSec: BLACK_DRAGON_MUSHROOM_BUSH_DRAIN_SEC,
+            skipCooldown: true
+          });
+        }
+        return;
+      }
       if (canConsume) {
         const pen = Math.hypot(hit.push.dx, hit.push.dy);
         const onCooldown = destructibleObstacleHitOnCooldown(hit.mb, collisionNowMs);
@@ -8186,11 +8254,12 @@ const FoodSystem = {
 
     if (!contactByIdx.size) return { x, y };
 
-    const sepSmooth = isDashing
+    let sepSmooth = isDashing
       ? FOOD_PLAYER_COLLISION_SMOOTH
       : dragged
         ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH
         : FOOD_PLAYER_COLLISION_SMOOTH;
+    if (isBlackDragon) sepSmooth *= BLACK_DRAGON_MUSHROOM_PLAYER_SEP_MULT;
     for (let pass = 0; pass < FOOD_PLAYER_COLLISION_MAX_PASSES; pass++) {
       const cwx = px;
       const cwy = py;
@@ -8205,7 +8274,7 @@ const FoodSystem = {
       );
       for (let ni = 0; ni < indices.length; ni++) {
         const mb = list[indices[ni]];
-        if (mb._eatPull) continue;
+        if (mb._eatPull || (isBlackDragon && mb._blackDragonConsumePending)) continue;
         const pushed = mushroomBushPushFromCircle(
           cwx,
           cwy,
@@ -8229,7 +8298,7 @@ const FoodSystem = {
       py += totalDy * sepSmooth;
     }
 
-    if (maxSlowRate > 0) {
+    if (maxSlowRate > 0 && !foodPlayerIsBlackDragon(player)) {
       foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
       const keep = 1 - maxSlowRate;
       player._foodDragMult =
@@ -8295,6 +8364,10 @@ const FoodSystem = {
     contactByIdx.forEach(function (hit, foodIdx) {
       if (hit.f.mouthPull) return;
       const pen = Math.hypot(hit.push.dx, hit.push.dy);
+      if (foodPlayerIsBlackDragon(player)) {
+        if (pen > 0.02) blackDragonInstantDestructibleConsume(hit.f, player, collisionNowMs);
+        return;
+      }
       const onCooldown = destructibleObstacleHitOnCooldown(hit.f, collisionNowMs);
       if (isDashing && !onCooldown) {
         const bounced = destructibleFoodApplyEdibleBounce(

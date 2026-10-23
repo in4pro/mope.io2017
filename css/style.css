@@ -171,10 +171,17 @@ body {
 
 .hud-bar-water .hud-bar-label {
   color: #e6c34a;
+  font-size: clamp(17px, 2.45vh, 24px);
+  text-shadow: 1px 2px 1px rgba(0, 0, 0, 0.18), 2px 3px 2px rgba(0, 0, 0, 0.1);
+}
+
+.hud-bar-water.hud-bar-lava .hud-bar-label {
+  color: #ff9a4d;
 }
 
 .hud-bar-xp .hud-bar-label {
-  font-size: clamp(14px, 2vh, 20px);
+  font-size: clamp(16px, 2.35vh, 23px);
+  text-shadow: 1px 2px 1px rgba(0, 0, 0, 0.18), 2px 3px 2px rgba(0, 0, 0, 0.1);
 }
 
 /* Ability slot: Mope.io reference square (16,502) 50×49 on 1024×573 */
