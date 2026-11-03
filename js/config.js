@@ -24,7 +24,7 @@ const TIERS = [
 // Land animals with tier and upgrade options
 const LAND_ANIMALS = {
   mouse: { tier: 1, xp: 0, speed: 1, color: '#8B4513', size: 12, ability: null },
-  rabbit: { tier: 2, xp: 50, speed: 1.1, color: '#DEB887', size: 14, ability: 'burrow' },
+  rabbit: { tier: 2, xp: 50, speed: 1.1, color: '#DEB887', size: 14, ability: 'dig_hole' },
   pig: { tier: 3, xp: 200, speed: 1.2, color: '#FFB6C1', size: 18, ability: 'stink' },
   mole: { tier: 4, xp: 450, speed: 1.3, color: '#696969', size: 20, ability: 'dig' },
   deer: { tier: 5, xp: 1000, speed: 1.25, color: '#D2691E', size: 24, ability: 'dig_food' },
@@ -67,7 +67,7 @@ const OCEAN_ANIMALS = {
 // Arctic animals — base size / POV match land counterpart on the same tier (see animals.md)
 const ARCTIC_ANIMALS = {
   chipmunk: { tier: 1, xp: 0, speed: 1, color: '#8B4513', size: 12, ability: 'climb' },
-  arctic_hare: { tier: 2, xp: 50, speed: 1.1, color: '#F5F5F5', size: 14, ability: 'burrow' },
+  arctic_hare: { tier: 2, xp: 50, speed: 1.1, color: '#F5F5F5', size: 14, ability: 'dig_hole' },
   penguin: { tier: 3, xp: 200, speed: 1.2, color: '#2F4F4F', size: 18, ability: 'slide' },
   seal: { tier: 4, xp: 450, speed: 1.25, color: '#A9A9A9', size: 20, ability: 'slide' },
   reindeer: { tier: 5, xp: 1000, speed: 1.3, color: '#8B4513', size: 24, ability: 'snow' },

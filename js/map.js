@@ -5530,6 +5530,7 @@ class GameMap {
     this.icePatches = [];
     this.hills = [];
     this.holes = [];
+    this.cobwebs = [];
     this.waterSpots = [];
     this.waterSpotPellets = [];
     /** @type {number[]} max pellets per water spot index */
@@ -6412,6 +6413,117 @@ class GameMap {
     return null;
   }
 
+  /** Rabbit / arctic hare Dig Hole: small hiding hole at (x, y) if placement rules allow. */
+  canPlacePlayerDugHole(x, y) {
+    const ts = this.tileSize;
+    const r = (HOLE_SMALL_DIAMETERS[0] * ts) / 2;
+    const holes = this.holes || [];
+    if (holePointForbidden(this, x, y)) return false;
+    if (holeOverlapsHill(this, x, y, r)) return false;
+    if (holeOverlapsExisting(holes, x, y, r)) return false;
+    if (holeForbiddenAreaFrac(this, x, y, r) > HOLE_FORBIDDEN_OVERLAP_MAX) return false;
+    return true;
+  }
+
+  buildPlayerDugHolePreview(x, y) {
+    if (!this.canPlacePlayerDugHole(x, y)) return null;
+    const ts = this.tileSize;
+    const r = (HOLE_SMALL_DIAMETERS[0] * ts) / 2;
+    return buildHole(Math.random, x, y, r, false, ts);
+  }
+
+  tryPlacePlayerDugHole(x, y) {
+    const hole = this.buildPlayerDugHolePreview(x, y);
+    if (!hole) return null;
+    if (!this.holes) this.holes = [];
+    this.holes.push(hole);
+    return hole;
+  }
+
+  pushPlayerDugHole(hole) {
+    if (!hole) return null;
+    if (!this.canPlacePlayerDugHole(hole.x, hole.y)) return null;
+    if (!this.holes) this.holes = [];
+    this.holes.push(hole);
+    return hole;
+  }
+
+  addCobweb(cobweb) {
+    if (!cobweb || cobweb.r <= 0) return null;
+    if (!this.cobwebs) this.cobwebs = [];
+    const nowMs = performance.now();
+    this.cobwebs.push({
+      x: cobweb.x,
+      y: cobweb.y,
+      r: cobweb.r,
+      alpha: cobweb.alpha != null ? cobweb.alpha : 1,
+      createdAtMs: cobweb.createdAtMs != null ? cobweb.createdAtMs : nowMs
+    });
+    return cobweb;
+  }
+
+  pruneExpiredCobwebs(nowMs) {
+    const list = this.cobwebs;
+    if (!list || !list.length) return false;
+    const t = nowMs != null ? nowMs : performance.now();
+    let changed = false;
+    for (let i = list.length - 1; i >= 0; i--) {
+      const cw = list[i];
+      const born = cw.createdAtMs != null ? cw.createdAtMs : t;
+      if (t - born >= 7 * 60 * 1000) {
+        list.splice(i, 1);
+        changed = true;
+      }
+    }
+    if (!list.length) this.cobwebs = [];
+    return changed;
+  }
+
+  cobwebAt(x, y) {
+    const list = this.cobwebs;
+    if (!list || !list.length) return null;
+    for (let i = 0; i < list.length; i++) {
+      const cw = list[i];
+      const dx = x - cw.x;
+      const dy = y - cw.y;
+      if (dx * dx + dy * dy <= cw.r * cw.r) return cw;
+    }
+    return null;
+  }
+
+  drawCobwebs(ctx, camera, left, top, right, bottom) {
+    const list = this.cobwebs;
+    if (!list || !list.length) return;
+    if (typeof AbilityImages === 'undefined') return;
+    AbilityImages.load('cobweb');
+    const img = AbilityImages.get('cobweb');
+    if (!img) return;
+    const scale = camera.scale;
+    const camX = camera.x;
+    const camY = camera.y;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    for (let i = 0; i < list.length; i++) {
+      const cw = list[i];
+      const cull = cw.r + 2;
+      if (cw.x + cull < left || cw.x - cull > right || cw.y + cull < top || cw.y - cull > bottom) {
+        continue;
+      }
+      const alpha = cw.alpha != null ? cw.alpha : 1;
+      if (typeof drawCobwebSpriteWorld === 'function') {
+        drawCobwebSpriteWorld(ctx, camera, cw.x, cw.y, cw.r * 2, alpha, img);
+      } else {
+        const sx = (cw.x - camX) * scale + screenW / 2;
+        const sy = (cw.y - camY) * scale + screenH / 2;
+        const drawSize = Math.max(1, cw.r * 2 * scale);
+        ctx.save();
+        ctx.globalAlpha = alpha;
+        ctx.drawImage(img, sx - drawSize / 2, sy - drawSize / 2, drawSize, drawSize);
+        ctx.restore();
+      }
+    }
+  }
+
   /** Lake island land (same radii as draw): walkable / island_tile circle */
   isOnLakeIsland(x, y) {
     const ISLAND_TOP_RADIUS = 258;
@@ -6537,6 +6649,31 @@ class GameMap {
           totalDy += bestDy;
         }
       }
+      const cobList = this.cobwebs;
+      if (cobList && cobList.length) {
+        for (let ci = 0; ci < cobList.length; ci++) {
+          const cw = cobList[ci];
+          const body = { x: cw.x, y: cw.y, r: cw.r };
+          const dx = cwx - body.x;
+          const dy = cwy - body.y;
+          const d = Math.hypot(dx, dy);
+          const minSep = body.r + pointR + eps;
+          if (d >= minSep - 1e-9) continue;
+          const pen = minSep - d;
+          let bestDx;
+          let bestDy;
+          if (d < 1e-6) {
+            bestDx = pen;
+            bestDy = 0;
+          } else {
+            const inv = pen / d;
+            bestDx = dx * inv;
+            bestDy = dy * inv;
+          }
+          totalDx += bestDx;
+          totalDy += bestDy;
+        }
+      }
     }
     return { totalDx, totalDy };
   }
@@ -6599,7 +6736,16 @@ class GameMap {
         const sp = list[si];
         const r = sp.mainRadiusPx || 0;
         if (Math.hypot(x - sp.cx, y - sp.cy) > reach + r) continue;
-        bodies.push({ x: sp.cx, y: sp.cy, r });
+        bodies.push({ x: sp.cx, y: sp.cy, r, spawner: true });
+      }
+    }
+    const cobList = this.cobwebs;
+    if (cobList && cobList.length) {
+      for (let ci = 0; ci < cobList.length; ci++) {
+        const cw = cobList[ci];
+        const r = cw.r || 0;
+        if (Math.hypot(x - cw.x, y - cw.y) > reach + r) continue;
+        bodies.push({ x: cw.x, y: cw.y, r, cobweb: true });
       }
     }
     return bodies;
@@ -7170,6 +7316,7 @@ class GameMap {
   }
 
   draw(ctx, camera, time = 0, pelletTimeSec, drawHooks) {
+    let climberOverlayBeforePlayer = null;
     let climberOverlayFinish = null;
     const pelletT = pelletTimeSec !== undefined ? pelletTimeSec : time;
     const playerTier = drawHooks && drawHooks.playerTier != null ? drawHooks.playerTier : null;
@@ -7409,12 +7556,12 @@ class GameMap {
     drawBeachWithJaggedEdge(lakeRpx - 100, beachTopInternal, this.width - (lakeRpx - 100), 400, 'top', 3, true);
 
     if (drawHooks && drawHooks.layerPhase === 'terrain') {
-      return climberOverlayFinish;
+      return { beforePlayer: climberOverlayBeforePlayer, afterPlayer: climberOverlayFinish };
     }
     }
 
     if (!drawDynamicWorld) {
-      return climberOverlayFinish;
+      return { beforePlayer: climberOverlayBeforePlayer, afterPlayer: climberOverlayFinish };
     }
 
     // Ocean inner circles: 1/8 in land/arctic (kept), 7/8 in ocean (removed); 1-tile lake_tile rect along boundary
@@ -8336,9 +8483,9 @@ class GameMap {
 
     if (climbMode) {
       drawNonRockHills();
-      if (climbMode === 'hills-and-rocks') drawRockHills();
+      drawRockHills(ctx);
       drawClimberContoursAndFood(ctx);
-      climberOverlayFinish = (overlayCtx) => {
+      climberOverlayBeforePlayer = (overlayCtx) => {
         drawResourceSpawnerList(
           overlayCtx,
           this.berrySpawners,
@@ -8355,10 +8502,15 @@ class GameMap {
           HILL_OCEAN_ROCK_CONTOUR_COLOR,
           hillContourLw
         );
-        if (climbMode === 'hills-only') drawRockHills(overlayCtx);
+        if (drawDynamicWorld) this.drawCobwebs(overlayCtx, camera, left, top, right, bottom);
+      };
+      climberOverlayFinish = (overlayCtx) => {
         drawFiresAboveTerrain(overlayCtx);
       };
     } else {
+      drawNonRockHills();
+      drawRockHills();
+      drawClimberContoursAndFood(ctx);
       drawResourceSpawnerList(
         ctx,
         this.berrySpawners,
@@ -8375,14 +8527,12 @@ class GameMap {
         HILL_OCEAN_ROCK_CONTOUR_COLOR,
         hillContourLw
       );
-      drawNonRockHills();
-      drawRockHills();
-      drawClimberContoursAndFood(ctx);
+      if (drawDynamicWorld) this.drawCobwebs(ctx, camera, left, top, right, bottom);
       drawFiresAboveTerrain(ctx);
     }
 
     // Berry bushes: drawn in drawBerryBushesLayer (game.js) after map.draw.
-    return climberOverlayFinish;
+    return { beforePlayer: climberOverlayBeforePlayer, afterPlayer: climberOverlayFinish };
   }
 
   drawMinimap(ctx, playerX, playerY, showChunkBorders, showChunkTiers, buildStaticOnly, showFruitTrees, showBushLabels) {

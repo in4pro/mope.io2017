@@ -662,6 +662,29 @@ function foodCollectObstaclesNear(map, obs, grid, x, y, radiusPx, out) {
 }
 
 /** One obstacle list per view cell — reused for all food / bushes in that view. */
+function mapObstacleUnderCobweb(map, ox, oy, or) {
+  const list = map && map.cobwebs;
+  if (!list || !list.length) return false;
+  for (let i = 0; i < list.length; i++) {
+    const cw = list[i];
+    const cr = cw.r || 0;
+    if (Math.hypot(ox - cw.x, oy - cw.y) + (or || 0) <= cr + 2) return true;
+  }
+  return false;
+}
+
+function foodObstaclesForHealingStoneSlide(map, obstacles) {
+  if (!obstacles || !obstacles.length) return obstacles;
+  const out = [];
+  for (let i = 0; i < obstacles.length; i++) {
+    const o = obstacles[i];
+    if (o.cobweb) continue;
+    if (o.spawner && mapObstacleUnderCobweb(map, o.x, o.y, o.r)) continue;
+    out.push(o);
+  }
+  return out;
+}
+
 function foodGetHillObstaclesForView(map, vb) {
   if (!vb || typeof map._getHillsNearPoint !== 'function') return null;
   const cx = (vb.left + vb.right) * 0.5;
@@ -702,6 +725,17 @@ function foodGetHillObstaclesForView(map, vb) {
     for (let si = 0; si < inView.length; si++) {
       const sp = inView[si];
       obs.push({ x: sp.cx, y: sp.cy, r: sp.mainRadiusPx, spawner: true });
+    }
+  }
+  const cobList = map.cobwebs;
+  if (cobList && cobList.length) {
+    for (let ci = 0; ci < cobList.length; ci++) {
+      const cw = cobList[ci];
+      const cr = cw.r || 0;
+      if (cw.x + cr < vb.left || cw.x - cr > vb.right || cw.y + cr < vb.top || cw.y - cr > vb.bottom) {
+        continue;
+      }
+      obs.push({ x: cw.x, y: cw.y, r: cr, cobweb: true });
     }
   }
   map._foodHillObstacles = obs;
@@ -2470,6 +2504,8 @@ function foodUpdateHealingStoneSlide(map, dt) {
 function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
   const list = map.healingStones;
   if (!list || !list.length || !obstacles || !obstacles.length) return false;
+  const stoneObstacles = foodObstaclesForHealingStoneSlide(map, obstacles);
+  if (!stoneObstacles.length) return false;
   const ts = map.tileSize;
   const hvb = foodExpandHillViewBounds(viewBounds);
   let moved = false;
@@ -2478,7 +2514,7 @@ function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
     for (let ni = 0; ni < nearIdx.length; ni++) {
       const hs = list[nearIdx[ni]];
       const body = healingStoneCollisionCircle(hs, ts);
-      const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, obstacles);
+      const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, stoneObstacles);
       if (resolved.x !== hs.x || resolved.y !== hs.y) {
         moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
         moved = true;
@@ -2489,7 +2525,7 @@ function foodResolveHealingStoneHillCollision(map, viewBounds, obstacles) {
   for (let i = 0; i < list.length; i++) {
     const hs = list[i];
     const body = healingStoneCollisionCircle(hs, ts);
-    const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, obstacles);
+    const resolved = foodResolveBodyWithViewObstacles(map, body.x, body.y, body.r, stoneObstacles);
     if (resolved.x !== hs.x || resolved.y !== hs.y) {
       moveHealingStoneBy(hs, resolved.x - hs.x, resolved.y - hs.y, map);
       moved = true;
