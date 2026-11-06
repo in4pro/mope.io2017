@@ -652,6 +652,7 @@ function foodCollectObstaclesNear(map, obs, grid, x, y, radiusPx, out) {
         if (seen.has(oi)) continue;
         seen.add(oi);
         const b = obs[oi];
+        if (!b) continue;
         const maxSep = b.r + reach;
         if (Math.abs(x - b.x) > maxSep || Math.abs(y - b.y) > maxSep) continue;
         out.push(b);
@@ -698,7 +699,9 @@ function foodGetHillObstaclesForView(map, vb) {
     ',' +
     Math.floor(cy / ck) +
     ',' +
-    Math.floor(nearR / ck);
+    Math.floor(nearR / ck) +
+    ',' +
+    (map._foodHillObstacleEpoch | 0);
   if (map._foodHillObstaclesKey === key && map._foodHillObstacles) {
     return map._foodHillObstacles;
   }
@@ -725,17 +728,6 @@ function foodGetHillObstaclesForView(map, vb) {
     for (let si = 0; si < inView.length; si++) {
       const sp = inView[si];
       obs.push({ x: sp.cx, y: sp.cy, r: sp.mainRadiusPx, spawner: true });
-    }
-  }
-  const cobList = map.cobwebs;
-  if (cobList && cobList.length) {
-    for (let ci = 0; ci < cobList.length; ci++) {
-      const cw = cobList[ci];
-      const cr = cw.r || 0;
-      if (cw.x + cr < vb.left || cw.x - cr > vb.right || cw.y + cr < vb.top || cw.y - cr > vb.bottom) {
-        continue;
-      }
-      obs.push({ x: cw.x, y: cw.y, r: cr, cobweb: true });
     }
   }
   map._foodHillObstacles = obs;
@@ -798,7 +790,7 @@ function foodSlideItemOnHills(map, f, oldX, oldY, foodR) {
 
 function foodItemAgainstHill(map, f, foodR) {
   if (!map || !f || typeof map.collectHillBodiesNear !== 'function') return false;
-  const bodies = map.collectHillBodiesNear(f.x, f.y, foodR + 40, null);
+  const bodies = map.collectHillBodiesNear(f.x, f.y, foodR + 40, { skipCobwebs: true });
   for (let i = 0; i < bodies.length; i++) {
     const b = bodies[i];
     if (Math.hypot(f.x - b.x, f.y - b.y) < b.r + foodR + 2.5) return true;
@@ -943,7 +935,9 @@ function foodResolveBodyWithViewObstacles(map, x, y, radiusPx, obstacles) {
   const grid = map._foodHillObstacleGrid;
   const scratch =
     map._foodHillObstacleNearScratch || (map._foodHillObstacleNearScratch = []);
-  if (grid) {
+  // The spatial grid indexes map._foodHillObstacles. A filtered copy (healing stones
+  // drop cobwebs) must not be looked up with those indexes — that throws and freezes the sim.
+  if (grid && obstacles === map._foodHillObstacles) {
     foodCollectObstaclesNear(map, obstacles, grid, x, y, radiusPx, scratch);
     if (!scratch.length) return { x, y };
     return foodResolveCircleWithObstacles(x, y, radiusPx, scratch);

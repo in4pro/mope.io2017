@@ -6457,9 +6457,37 @@ class GameMap {
       y: cobweb.y,
       r: cobweb.r,
       alpha: cobweb.alpha != null ? cobweb.alpha : 1,
-      createdAtMs: cobweb.createdAtMs != null ? cobweb.createdAtMs : nowMs
+      createdAtMs: cobweb.createdAtMs != null ? cobweb.createdAtMs : nowMs,
+      craftMs: cobweb.craftMs != null ? cobweb.craftMs : 0
     });
+    this._foodHillObstacleEpoch = (this._foodHillObstacleEpoch | 0) + 1;
+    this._foodHillObstaclesKey = null;
+    this._foodHillObstacles = null;
+    this._foodHillObstacleGrid = null;
     return cobweb;
+  }
+
+  removeCobweb(cobweb) {
+    const list = this.cobwebs;
+    if (!list || !list.length || !cobweb) return false;
+    let idx = list.indexOf(cobweb);
+    if (idx < 0) {
+      for (let i = 0; i < list.length; i++) {
+        const cw = list[i];
+        if (cw.x === cobweb.x && cw.y === cobweb.y && cw.r === cobweb.r) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    if (idx < 0) return false;
+    list.splice(idx, 1);
+    if (!list.length) this.cobwebs = [];
+    this._foodHillObstacleEpoch = (this._foodHillObstacleEpoch | 0) + 1;
+    this._foodHillObstaclesKey = null;
+    this._foodHillObstacles = null;
+    this._foodHillObstacleGrid = null;
+    return true;
   }
 
   pruneExpiredCobwebs(nowMs) {
@@ -6476,6 +6504,12 @@ class GameMap {
       }
     }
     if (!list.length) this.cobwebs = [];
+    if (changed) {
+      this._foodHillObstacleEpoch = (this._foodHillObstacleEpoch | 0) + 1;
+      this._foodHillObstaclesKey = null;
+      this._foodHillObstacles = null;
+      this._foodHillObstacleGrid = null;
+    }
     return changed;
   }
 
@@ -6511,7 +6545,7 @@ class GameMap {
       }
       const alpha = cw.alpha != null ? cw.alpha : 1;
       if (typeof drawCobwebSpriteWorld === 'function') {
-        drawCobwebSpriteWorld(ctx, camera, cw.x, cw.y, cw.r * 2, alpha, img);
+        drawCobwebSpriteWorld(ctx, camera, cw.x, cw.y, cw.r * 2, alpha, img, true);
       } else {
         const sx = (cw.x - camX) * scale + screenW / 2;
         const sy = (cw.y - camY) * scale + screenH / 2;
@@ -6649,7 +6683,7 @@ class GameMap {
           totalDy += bestDy;
         }
       }
-      const cobList = this.cobwebs;
+      const cobList = !(hillOpts && hillOpts.skipCobwebs) && this.cobwebs;
       if (cobList && cobList.length) {
         for (let ci = 0; ci < cobList.length; ci++) {
           const cw = cobList[ci];
@@ -6739,7 +6773,7 @@ class GameMap {
         bodies.push({ x: sp.cx, y: sp.cy, r, spawner: true });
       }
     }
-    const cobList = this.cobwebs;
+    const cobList = !(hillOpts && hillOpts.skipCobwebs) && this.cobwebs;
     if (cobList && cobList.length) {
       for (let ci = 0; ci < cobList.length; ci++) {
         const cw = cobList[ci];
@@ -8343,6 +8377,7 @@ class GameMap {
 
     const drawFiresAboveTerrain = (targetCtx) => {
       if (!drawDynamicWorld) return;
+      if (drawHooks && drawHooks.skipFires) return;
       const hideFireId = drawHooks && drawHooks.hideFireId != null ? drawHooks.hideFireId : null;
       this.drawFires(targetCtx, camera, time, left, top, right, bottom, hideFireId);
     };
@@ -8527,7 +8562,6 @@ class GameMap {
         HILL_OCEAN_ROCK_CONTOUR_COLOR,
         hillContourLw
       );
-      if (drawDynamicWorld) this.drawCobwebs(ctx, camera, left, top, right, bottom);
       drawFiresAboveTerrain(ctx);
     }
 

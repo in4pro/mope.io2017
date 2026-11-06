@@ -969,6 +969,18 @@ const LOW_WATER_INDICATOR_RADIUS_PX = 10;
 const HEALING_STONE_AURA_RING_COLOR = '#80046d';
 const HEALING_STONE_AURA_MASK_RGBA = 'rgba(128, 4, 109, 0.14)';
 const HEALING_STONE_AURA_FADE_SEC = 0.5;
+const POISON_AURA_RING_COLOR = '#75ee08';
+const POISON_AURA_MASK_RGBA = 'rgba(117, 238, 8, 0.28)';
+const POISON_DURATION_MS = 5000;
+/** Continuous drain: fraction of max HP lost if poison runs full duration. */
+const POISON_DRAIN_MAX_HP_FRAC = 0.14;
+const POISON_PULSE_RAD_PER_SEC = 3.4;
+const POISON_AURA_BLINK_ALPHA_MIN = 0.34;
+const POISON_AURA_BLINK_ALPHA_MAX = 0.88;
+const POISON_IMMUNE_ANIMALS = { cobra: true, boa: true, spider: true };
+/** Cobweb trap: poison after this long in caught phase; then 3s tail after release. */
+const COBWEB_PREY_POISON_AFTER_CAUGHT_MS = 5000;
+const COBWEB_PREY_POISON_TAIL_AFTER_RELEASE_MS = 3000;
 /** Dive bubbles: same fade as the healing-stone mask. Unlisted animals keep the 6s (2× ocean-on-land) air bar. */
 const DIVING_COOLDOWN_SEC = 2;
 /** Mole Dig: same underground state as a water dive, on dry ground. */
@@ -1094,6 +1106,21 @@ const SPIDER_WEB_TAIL_PULSE_HZ = 1.15;
 const SPIDER_WEB_TAIL_PULSE_MAX_R = 5.5;
 const SPIDER_WEB_CONTOUR_ON_COBWEB = '#ffffff';
 const COBWEB_LIFETIME_MS = 7 * 60 * 1000;
+/** Subtle breathe on placed map cobwebs only (not cobweb_with_prey or ability webs). */
+const COBWEB_PLACED_PULSE_HZ = 0.42;
+const COBWEB_PLACED_PULSE_SIZE = 0.048;
+const COBWEB_PREY_ABILITY_IMAGE = 'cobweb_with_prey';
+/** Land/ocean/arctic animals above tier 5 (tier 6+) can be caught; spider is excluded. */
+const COBWEB_PREY_MIN_ANIMAL_TIER = 6;
+/** Trapped until overlay fades: 5s + time spent growing the web (up to full craft). */
+const COBWEB_PREY_TRAP_BASE_MS = 5000;
+const COBWEB_PREY_APPROACH_MS = 320;
+const COBWEB_PREY_SWAP_FADE_MS = 220;
+const COBWEB_PREY_RELEASE_FADE_MS = 1000;
+const COBWEB_PREY_MOVE_SPEED_MULT = 0.28;
+const COBWEB_PREY_SLOW_RAMP_RATE = 4.8;
+/** Prey overlay diameter vs green contour outer diameter. */
+const COBWEB_PREY_SIZE_VS_RING = 1.14;
 const SHELL_INPUT_GRACE_MS = 120;
 /** Extra tuck past measured ability limbs so the composite meets turtle_ability.png. */
 const TURTLE_SHELL_EXTRA_TUCK_FRAC = 0.22;
@@ -1242,6 +1269,8 @@ const HEALTH_BAR_FILL_RGBA = 'rgb(22, 215, 41)';
 const HEALTH_BAR_HEIGHT_TO_LENGTH = 0.28;
 /** Shorter than full tier-1 contour diameter (screen px length). */
 const HEALTH_BAR_LENGTH_SCREEN_FRAC = 0.88;
+/** In-tier size gain vs animal visual scale (0.5 = half the animal’s growth rate). */
+const HEALTH_BAR_WITHIN_TIER_GROWTH_FRAC = 0.5;
 /** Legacy stack: gap from contour top to where the health bar used to sit (screen px). */
 const HEALTH_BAR_ABOVE_GAP_SCREEN_PX = 20;
 
@@ -1293,7 +1322,8 @@ function getHealthBarWithinTierGrowthMult(player) {
         ? player.visualTileScale
         : minTiles;
   if (!(minTiles > 0)) return 1;
-  return visual / minTiles;
+  const animalMult = visual / minTiles;
+  return 1 + (animalMult - 1) * HEALTH_BAR_WITHIN_TIER_GROWTH_FRAC;
 }
 
 function getHealthBarScreenSize(camera, canvasW, player) {
@@ -1311,7 +1341,7 @@ const HEALTH_BAR_FADE_IN_MS = HEALTH_BAR_FILL_ANIM_MS;
 const HEALTH_MAX_LERP_RATE = 2.4;
 const HEALTH_SIZE_LERP_RATE = 7;
 /** Full-bar regen time. Ocean-on-land water empties in 12s; health fills slower. */
-const HEALTH_REGEN_FULL_SEC = 24;
+const HEALTH_REGEN_FULL_SEC = 38;
 /** At ~0 HP, image is 3/4 of full-health size for current XP/tier progress. */
 const HEALTH_SIZE_MIN_MULT = 0.75;
 /** Lava / no-water: fixed HP per second-tick pulse. */
@@ -1970,6 +2000,146 @@ function drawHealingStoneContactAuraMask(
   ctx.rect(imgOffsetX, imgOffsetY, drawW, drawH);
   ctx.clip();
   ctx.fillStyle = HEALING_STONE_AURA_MASK_RGBA;
+  ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.restore();
+}
+
+function poisonPulseBlend(timeSec, phaseRad) {
+  const s = Math.sin(timeSec * POISON_PULSE_RAD_PER_SEC + (phaseRad || 0));
+  return (s + 1) * 0.5;
+}
+
+function entityPoisonImmune(entity) {
+  const animal = entity && entity.animal;
+  return !!(animal && POISON_IMMUNE_ANIMALS[animal]);
+}
+
+function playerIsPoisoned(player, nowMs) {
+  if (!player || entityPoisonImmune(player)) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return player._poisonUntilMs != null && now < player._poisonUntilMs;
+}
+
+function entityIsPoisoned(entity, nowMs) {
+  if (!entity || entity._died || entityPoisonImmune(entity)) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return entity._poisonUntilMs != null && now < entity._poisonUntilMs;
+}
+
+function entityPoisonAuraAlpha(entity, timeSec, nowMs) {
+  if (!entityIsPoisoned(entity, nowMs)) return 0;
+  const phase = (entity.x || 0) * 0.012 + (entity.y || 0) * 0.009;
+  const blend = poisonPulseBlend(timeSec, phase);
+  return (
+    POISON_AURA_BLINK_ALPHA_MIN +
+    (POISON_AURA_BLINK_ALPHA_MAX - POISON_AURA_BLINK_ALPHA_MIN) * blend
+  );
+}
+
+function poisonHealthDrainPerSec(maxHealth) {
+  const maxH = maxHealth > 0 ? maxHealth : 5;
+  return (maxH * POISON_DRAIN_MAX_HP_FRAC) / (POISON_DURATION_MS / 1000);
+}
+
+function playerInterruptAbilitiesForPoison(player, nowMs) {
+  if (!player || !playerIsPoisoned(player, nowMs)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (playerSpiderWebAbilityActive(player)) stopSpiderWebAbility(player, now, false);
+  if (playerChargeAbilityActive(player)) stopChargeAbility(player, now, false);
+  if (playerInflateAbilityActive(player)) stopInflateAbility(player, now, false);
+  if (playerShellAbilityActive(player)) beginShellTuckOut(player, now, true);
+}
+
+function entityApplyPoison(entity, nowMs) {
+  if (!entity || entity._died || entityPoisonImmune(entity)) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  entity._poisonUntilMs = now + POISON_DURATION_MS;
+  entity.poisoned = 1;
+  if (entity === game.player) playerInterruptAbilitiesForPoison(entity, now);
+  return true;
+}
+
+function updateEntityPoisonTimers(entity, nowMs) {
+  if (!entity) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (entity._poisonUntilMs != null && now >= entity._poisonUntilMs) {
+    entity._poisonUntilMs = null;
+    entity.poisoned = 0;
+  }
+}
+
+function entityBeginCobwebTrapPoison(entity, nowMs) {
+  if (!entity || entity._died || entityPoisonImmune(entity)) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  entity._poisonUntilMs = now + 60000;
+  entity.poisoned = 1;
+  if (entity === game.player) playerInterruptAbilitiesForPoison(entity, now);
+  return true;
+}
+
+function entityRefreshCobwebTrapPoison(entity, nowMs) {
+  if (!entity || entity._died || entityPoisonImmune(entity)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (entity._poisonUntilMs == null || now >= entity._poisonUntilMs - 400) {
+    entity._poisonUntilMs = now + 600;
+    entity.poisoned = 1;
+  }
+}
+
+function schedulePoisonAfterCobwebRelease(entity, prey, nowMs) {
+  if (!entity || !prey || !prey._cobwebPoisonStarted || entityPoisonImmune(entity)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  entity._poisonUntilMs = now + COBWEB_PREY_POISON_TAIL_AFTER_RELEASE_MS;
+  entity.poisoned = 1;
+}
+
+function updateCobwebPreyPoison(entity, prey, nowMs) {
+  if (!entity || !prey || prey.phase !== 'caught' || prey.startMs == null || prey.fadeStartMs != null) {
+    return;
+  }
+  const elapsed = nowMs - prey.startMs;
+  if (elapsed < COBWEB_PREY_POISON_AFTER_CAUGHT_MS) return;
+  if (!prey._cobwebPoisonStarted) {
+    if (entityBeginCobwebTrapPoison(entity, nowMs)) prey._cobwebPoisonStarted = true;
+  } else {
+    entityRefreshCobwebTrapPoison(entity, nowMs);
+  }
+}
+
+function drawPoisonContactAuraRing(ctx, greenOuterRadius, ringThickness, alpha) {
+  if (alpha <= 0.001) return;
+  const auraOuterRadius = greenOuterRadius + ringThickness;
+  ctx.save();
+  ctx.globalAlpha *= alpha;
+  ctx.fillStyle = POISON_AURA_RING_COLOR;
+  ctx.beginPath();
+  ctx.arc(0, 0, auraOuterRadius, 0, Math.PI * 2);
+  ctx.arc(0, 0, greenOuterRadius, 0, Math.PI * 2, true);
+  ctx.fill('evenodd');
+  ctx.restore();
+}
+
+function drawPoisonContactAuraMask(
+  ctx,
+  greenOuterRadius,
+  ringThickness,
+  imgOffsetX,
+  imgOffsetY,
+  drawW,
+  drawH,
+  alpha
+) {
+  if (alpha <= 0.001) return;
+  const auraOuterRadius = greenOuterRadius + ringThickness;
+  ctx.save();
+  ctx.globalAlpha *= Math.min(1, alpha * 1.22);
+  ctx.beginPath();
+  ctx.arc(0, 0, auraOuterRadius, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.rect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.clip();
+  ctx.fillStyle = POISON_AURA_MASK_RGBA;
   ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
   ctx.restore();
 }
@@ -2830,29 +3000,30 @@ function playerDiveUnstuckActive(player) {
   return !!(player && player._diveUnstuck && !player.diving);
 }
 
+function playerCombinedObstaclePushAt(player, map, x, y) {
+  if (!player || !map) return { dx: 0, dy: 0 };
+  const hillPush = playerHillOverlapPushAt(player, map, x, y);
+  let dx = hillPush.dx || 0;
+  let dy = hillPush.dy || 0;
+  if (
+    x === player.x &&
+    y === player.y &&
+    typeof FoodSystem !== 'undefined' &&
+    FoodSystem.getSolidObstaclePush
+  ) {
+    const foodPush = FoodSystem.getSolidObstaclePush(map, player);
+    dx += foodPush.dx || 0;
+    dy += foodPush.dy || 0;
+  }
+  return { dx, dy };
+}
+
 function playerApplyDiveUnstuck(player, dt) {
   if (!playerDiveUnstuckActive(player) || !game.map) return;
   const map = game.map;
-  const imgH =
-    typeof PlayerSprite !== 'undefined' && PlayerSprite.imgHeight
-      ? PlayerSprite.imgHeight
-      : MOUSE_SPRITE_REF_HEIGHT;
-  const radius = getPlayerContourOuterRadiusWorld(
-    player.animal,
-    getPlayerEffectiveVisualTileScale(player),
-    imgH,
-    0
-  );
-  const hillPush =
-    typeof map.getHillOverlapPush === 'function'
-      ? map.getHillOverlapPush(player.x, player.y, radius, getPlayerHillCollisionOpts(player.animal))
-      : { dx: 0, dy: 0 };
-  const foodPush =
-    typeof FoodSystem !== 'undefined' && FoodSystem.getSolidObstaclePush
-      ? FoodSystem.getSolidObstaclePush(map, player)
-      : { dx: 0, dy: 0 };
-  const dx = (hillPush.dx || 0) + (foodPush.dx || 0);
-  const dy = (hillPush.dy || 0) + (foodPush.dy || 0);
+  const push = playerCombinedObstaclePushAt(player, map, player.x, player.y);
+  const dx = push.dx || 0;
+  const dy = push.dy || 0;
   const mag = Math.hypot(dx, dy);
   if (mag < 0.45) {
     player._diveUnstuck = false;
@@ -2929,13 +3100,298 @@ function playerSpiderOverlapsCobwebCollider(player, map) {
 }
 
 function playerSpiderOnCobweb(player, map) {
-  if (!player || player.animal !== 'spider' || !map || typeof map.cobwebAt !== 'function') return false;
-  const center = typeof player.getCenter === 'function' ? player.getCenter() : { x: player.x, y: player.y };
-  return !!map.cobwebAt(center.x, center.y);
+  return playerSpiderOverlapsCobwebCollider(player, map);
 }
 
 function playerSpiderCobwebTerrainBypass(player, map) {
   return playerSpiderOnCobweb(player, map);
+}
+
+function entityCanBeCaughtByCobweb(entity) {
+  if (!entity || entity._died) return false;
+  if (entity.animal === 'spider') return false;
+  const tier =
+    typeof getAnimalConfigTier === 'function' ? getAnimalConfigTier(entity.animal) : 1;
+  return tier >= COBWEB_PREY_MIN_ANIMAL_TIER;
+}
+
+function entityCobwebTrapBodyRadiusWorld(entity, map) {
+  const ts = (map && map.tileSize) || TILE_SIZE;
+  if (typeof foodPlayerContourRadiusWorld === 'function') {
+    return foodPlayerContourRadiusWorld(entity, ts);
+  }
+  const imgH =
+    typeof PlayerSprite !== 'undefined' && PlayerSprite.imgHeight
+      ? PlayerSprite.imgHeight
+      : MOUSE_SPRITE_REF_HEIGHT;
+  return getPlayerContourOuterRadiusWorld(
+    entity.animal,
+    getPlayerEffectiveVisualTileScale(entity),
+    imgH,
+    0
+  );
+}
+
+function findCobwebTrapContact(map, entity) {
+  const list = map && map.cobwebs;
+  if (!list || !list.length || !entity) return null;
+  const center =
+    typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
+  const radius = entityCobwebTrapBodyRadiusWorld(entity, map);
+  if (radius <= 0) return null;
+  let hit = null;
+  let bestDist = Infinity;
+  for (let i = 0; i < list.length; i++) {
+    const cw = list[i];
+    const cr = cw.r || 0;
+    const dx = center.x - cw.x;
+    const dy = center.y - cw.y;
+    const dist = Math.hypot(dx, dy);
+    if (dist >= radius + cr) continue;
+    if (dist < bestDist) {
+      bestDist = dist;
+      hit = cw;
+    }
+  }
+  return hit;
+}
+
+function entityCobwebPreyActive(entity) {
+  return !!entity && !!entity._cobwebPrey;
+}
+
+function entityCobwebPreyOverlayAlpha(entity, nowMs) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey) return 0;
+  if (prey.phase === 'approach') return 1;
+  if (prey.fadeStartMs == null) return 1;
+  const t = Math.min(1, (nowMs - prey.fadeStartMs) / (prey.fadeMs || COBWEB_PREY_RELEASE_FADE_MS));
+  return Math.max(0, 1 - t);
+}
+
+function entityCobwebPreySpeedMult(entity, nowMs) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey) return 1;
+  if (prey._speedMult != null) return prey._speedMult;
+  return 1;
+}
+
+function updateCobwebPreySpeedMult(entity, dt) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey) return;
+  const step = dt != null && dt > 0 ? dt : 1 / 60;
+  const blend = 1 - Math.exp(-COBWEB_PREY_SLOW_RAMP_RATE * step);
+  let mult = prey._speedMult != null ? prey._speedMult : 1;
+  if (prey.fadeStartMs != null) {
+    mult += (1 - mult) * blend;
+    if (mult > 0.992) mult = 1;
+    prey._speedMult = mult;
+    return;
+  }
+  const targetSlow = COBWEB_PREY_MOVE_SPEED_MULT;
+  const shouldSlow =
+    prey.phase === 'caught' ||
+    prey.keepSlowThroughApproach ||
+    (prey.phase === 'approach' && !prey.approachRetainPreyOverlay);
+  const target = shouldSlow ? targetSlow : 1;
+  mult += (target - mult) * blend;
+  if (Math.abs(mult - target) < 0.01) mult = target;
+  prey._speedMult = mult;
+}
+
+function cobwebPreyTrapDurationMs(craftMs) {
+  const crafted =
+    craftMs != null && craftMs > 0 ? Math.min(craftMs, SPIDER_WEB_GROW_MS) : 0;
+  return COBWEB_PREY_TRAP_BASE_MS + crafted;
+}
+
+function cobwebPreyReleaseOnDamage(entity, nowMs) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey || prey.phase !== 'caught' || prey.fadeStartMs != null) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  schedulePoisonAfterCobwebRelease(entity, prey, now);
+  prey.fadeStartMs = now;
+}
+
+function updateEntityCobwebPrey(entity, nowMs, dt) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey) return;
+  updateCobwebPreySpeedMult(entity, dt);
+  const now = nowMs != null ? nowMs : performance.now();
+  if (prey.fadeStartMs != null) {
+    const fadeMs = prey.fadeMs || COBWEB_PREY_RELEASE_FADE_MS;
+    if (now - prey.fadeStartMs >= fadeMs) entity._cobwebPrey = null;
+    return;
+  }
+  if (prey.phase === 'approach') {
+    const moveMs = prey.approachMoveMs || COBWEB_PREY_APPROACH_MS;
+    const swapFadeMs = prey.approachSwapFadeMs || COBWEB_PREY_SWAP_FADE_MS;
+    const totalMs = prey.approachRetainPreyOverlay ? moveMs : moveMs + swapFadeMs;
+    if (now - prey.approachStartMs >= totalMs) {
+      prey.phase = 'caught';
+      prey.startMs = now;
+    }
+    return;
+  }
+  updateCobwebPreyPoison(entity, prey, now);
+  const trapMs =
+    prey.trapDurationMs != null
+      ? prey.trapDurationMs
+      : cobwebPreyTrapDurationMs(null);
+  if (prey.startMs != null && now - prey.startMs >= trapMs) {
+    schedulePoisonAfterCobwebRelease(entity, prey, now);
+    prey.fadeStartMs = now;
+    prey.fadeMs = COBWEB_PREY_RELEASE_FADE_MS;
+  }
+}
+
+function entityCanBeginCobwebPreyApproach(entity) {
+  const prey = entity && entity._cobwebPrey;
+  if (!prey) return true;
+  if (prey.fadeStartMs != null) return false;
+  if (prey.phase === 'approach') return false;
+  return prey.phase === 'caught';
+}
+
+function beginCobwebPreyApproach(entity, cw, nowMs, opts) {
+  const now = nowMs != null ? nowMs : performance.now();
+  const keepSlow = !!(opts && opts.keepSlow);
+  const speedMult =
+    opts && opts.speedMult != null
+      ? opts.speedMult
+      : keepSlow
+        ? COBWEB_PREY_MOVE_SPEED_MULT
+        : 1;
+  entity._cobwebPrey = {
+    phase: 'approach',
+    approachStartMs: now,
+    approachMoveMs: COBWEB_PREY_APPROACH_MS,
+    approachSwapFadeMs: COBWEB_PREY_SWAP_FADE_MS,
+    keepSlowThroughApproach: keepSlow,
+    approachRetainPreyOverlay: keepSlow,
+    _speedMult: speedMult,
+    fromX: cw.x,
+    fromY: cw.y,
+    fromDiamWorld: (cw.r || 0) * 2,
+    trapDurationMs: cobwebPreyTrapDurationMs(cw.craftMs),
+    startMs: null,
+    fadeStartMs: null,
+    fadeMs: COBWEB_PREY_RELEASE_FADE_MS
+  };
+}
+
+function tryTrapEntityInCobweb(entity, map) {
+  if (!entity || entity._died || !map) return false;
+  if (!entityCanBeCaughtByCobweb(entity)) return false;
+  if (!entityCanBeginCobwebPreyApproach(entity)) return false;
+  const cw = findCobwebTrapContact(map, entity);
+  if (!cw) return false;
+  if (typeof map.removeCobweb === 'function') map.removeCobweb(cw);
+  const prevPrey = entity._cobwebPrey;
+  const wasCaught = !!(prevPrey && prevPrey.phase === 'caught');
+  const speedMult =
+    wasCaught && prevPrey._speedMult != null ? prevPrey._speedMult : COBWEB_PREY_MOVE_SPEED_MULT;
+  beginCobwebPreyApproach(entity, cw, performance.now(), {
+    keepSlow: wasCaught,
+    speedMult: wasCaught ? speedMult : 1
+  });
+  return true;
+}
+
+function worldOffsetToPlayerLocal(dx, dy, angle) {
+  return {
+    x: dx * Math.cos(angle) + dy * Math.sin(angle),
+    y: -dx * Math.sin(angle) + dy * Math.cos(angle)
+  };
+}
+
+function cobwebPreyApproachMoveEase(prey, nowMs) {
+  const moveMs = prey.approachMoveMs || COBWEB_PREY_APPROACH_MS;
+  const t = Math.min(1, (nowMs - prey.approachStartMs) / moveMs);
+  return 1 - Math.pow(1 - t, 2.4);
+}
+
+function cobwebPreyOverlayDimensions(outerRadius) {
+  AbilityImages.load(COBWEB_PREY_ABILITY_IMAGE);
+  const preyImg = AbilityImages.get(COBWEB_PREY_ABILITY_IMAGE);
+  const preyW = outerRadius * 2 * COBWEB_PREY_SIZE_VS_RING;
+  let preyH = preyW;
+  if (preyImg && preyImg.naturalWidth > 0) {
+    const aspect =
+      (preyImg.naturalHeight || preyImg.height) / (preyImg.naturalWidth || preyImg.width);
+    preyH = preyW * aspect;
+  }
+  return { w: preyW, h: preyH, img: preyImg };
+}
+
+function drawCobwebPreyImageCentered(ctx, preyW, preyH, preyImg, alpha) {
+  if (alpha <= 0.001 || !preyImg || !preyImg.complete || preyImg.naturalWidth <= 0) return;
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.drawImage(preyImg, -preyW / 2, -preyH / 2, preyW, preyH);
+  ctx.restore();
+}
+
+function cobwebPreyPlainAlphaDuringMove(overlayAlpha, elapsed, moveMs, swapFadeMs) {
+  const fadeStart = Math.max(0, moveMs - swapFadeMs);
+  if (elapsed <= fadeStart) return overlayAlpha;
+  const fadeT = Math.min(1, (elapsed - fadeStart) / swapFadeMs);
+  return overlayAlpha * (1 - fadeT);
+}
+
+function drawEntityCobwebPreyOverlay(ctx, player, camera, outerRadius, animalAlpha, nowMs) {
+  const prey = player._cobwebPrey;
+  if (!prey) return;
+  const overlayAlpha = entityCobwebPreyOverlayAlpha(player, nowMs) * animalAlpha;
+  if (overlayAlpha <= 0.001) return;
+  const { w: preyW, h: preyH, img: preyImgCached } = cobwebPreyOverlayDimensions(outerRadius);
+
+  if (prey.phase === 'approach') {
+    const moveMs = prey.approachMoveMs || COBWEB_PREY_APPROACH_MS;
+    const swapFadeMs = prey.approachSwapFadeMs || COBWEB_PREY_SWAP_FADE_MS;
+    const elapsed = nowMs - prey.approachStartMs;
+    const camScale = camera && camera.scale ? camera.scale : 1;
+    const fromSize = (prey.fromDiamWorld || TILE_SIZE) * camScale;
+    const retainPrey = !!prey.approachRetainPreyOverlay;
+
+    if (retainPrey) {
+      drawCobwebPreyImageCentered(ctx, preyW, preyH, preyImgCached, overlayAlpha);
+    }
+
+    if (elapsed < moveMs) {
+      const moveEase = cobwebPreyApproachMoveEase(prey, nowMs);
+      const wx = prey.fromX + (player.x - prey.fromX) * moveEase;
+      const wy = prey.fromY + (player.y - prey.fromY) * moveEase;
+      const local = worldOffsetToPlayerLocal(wx - player.x, wy - player.y, player.angle);
+      const drawW = fromSize + (preyW - fromSize) * moveEase;
+      const drawH = fromSize + (preyH - fromSize) * moveEase;
+      const plainAlpha = cobwebPreyPlainAlphaDuringMove(
+        overlayAlpha,
+        elapsed,
+        moveMs,
+        swapFadeMs
+      );
+      if (plainAlpha <= 0.001) return;
+      AbilityImages.load(SPIDER_WEB_ABILITY_IMAGE);
+      const img = AbilityImages.get(SPIDER_WEB_ABILITY_IMAGE);
+      if (!img || !img.complete || img.naturalWidth <= 0) return;
+      ctx.save();
+      ctx.globalAlpha = plainAlpha;
+      ctx.drawImage(img, local.x - drawW / 2, local.y - drawH / 2, drawW, drawH);
+      ctx.restore();
+      return;
+    }
+
+    if (retainPrey) return;
+
+    const inT = Math.min(1, (elapsed - moveMs) / swapFadeMs);
+    const preyInEase = 1 - Math.pow(1 - inT, 2.2);
+    const preyAlpha = overlayAlpha * preyInEase;
+    drawCobwebPreyImageCentered(ctx, preyW, preyH, preyImgCached, preyAlpha);
+    return;
+  }
+
+  drawCobwebPreyImageCentered(ctx, preyW, preyH, preyImgCached, overlayAlpha);
 }
 
 function spiderWebGrowT(nowMs, startMs) {
@@ -2998,12 +3454,20 @@ function updateSpiderWebSwingPhysics(player, fx, dt) {
   fx.alpha = spiderWebAlphaForT(t);
 }
 
-function drawCobwebSpriteWorld(ctx, camera, worldX, worldY, diameterWorld, alpha, img) {
+function drawCobwebSpriteWorld(ctx, camera, worldX, worldY, diameterWorld, alpha, img, pulsePlaced) {
   if (alpha <= 0.001 || diameterWorld <= 0) return;
+  let diam = diameterWorld;
+  if (pulsePlaced) {
+    const tSec = performance.now() * 0.001;
+    const wob = Math.sin(
+      tSec * COBWEB_PLACED_PULSE_HZ * Math.PI * 2 + worldX * 0.012 + worldY * 0.009
+    );
+    diam *= 1 + COBWEB_PLACED_PULSE_SIZE * wob;
+  }
   const scale = camera.scale;
   const sx = (worldX - camera.x) * scale + ctx.canvas.width / 2;
   const sy = (worldY - camera.y) * scale + ctx.canvas.height / 2;
-  const drawSize = Math.max(1, diameterWorld * scale);
+  const drawSize = Math.max(1, diam * scale);
   ctx.save();
   ctx.globalAlpha = alpha;
   if (img && img.complete && img.naturalWidth > 0) {
@@ -3068,23 +3532,29 @@ function drawActiveSpiderWebBelowPlayer(ctx, camera) {
   drawCobwebSpriteWorld(ctx, camera, cx, cy, sizeTiles * TILE_SIZE, alpha, img);
 }
 
-function commitSpiderWebToMap(player, fx) {
+function commitSpiderWebToMap(player, fx, nowMs) {
   if (!game.map || !fx || typeof game.map.addCobweb !== 'function') return;
   const sizeTiles = fx.sizeTiles != null ? fx.sizeTiles : SPIDER_WEB_MIN_TILES;
   const r = (sizeTiles * TILE_SIZE) / 2;
   const alpha = fx.alpha != null ? fx.alpha : SPIDER_WEB_MIN_ALPHA;
+  const now = nowMs != null ? nowMs : performance.now();
+  const craftMs =
+    fx.startMs != null
+      ? Math.max(0, Math.min(SPIDER_WEB_GROW_MS, now - fx.startMs))
+      : 0;
   game.map.addCobweb({
     x: fx.webCenterX,
     y: fx.webCenterY,
     r: r,
-    alpha: alpha
+    alpha: alpha,
+    craftMs: craftMs
   });
 }
 
 function stopSpiderWebAbility(player, nowMs, startCooldown) {
   if (!player || !playerSpiderWebAbilityActive(player)) return;
   const fx = player._abilityFx;
-  if (fx && fx.sizeTiles > 0.05) commitSpiderWebToMap(player, fx);
+  if (fx && fx.sizeTiles > 0.05) commitSpiderWebToMap(player, fx, nowMs);
   player._abilityFx = null;
   player.abilityActive = false;
   if (player._skipDiveUntilRmbRelease && !playerKickAbilityLocksMove(player)) {
@@ -3627,6 +4097,7 @@ function tryStartShellAbility() {
   if (!playerUsesHoldShellAbility(player.animal)) return false;
   if (player._shellBlockedUntilRelease) return false;
   if (!playerCrabOrTurtleShellEligible(game.map, player)) return false;
+  if (playerIsPoisoned(player, performance.now())) return false;
   if (playerShellAbilityActive(player)) return true;
   if (playerChargeAbilityActive(player) || playerInflateAbilityActive(player)) return false;
   if (playerKickAbilityLocksMove(player)) return false;
@@ -3668,7 +4139,7 @@ function updateShellAbilityState(nowMs) {
     const inputHeld = playerAbilityInputHeld();
 
     if (fx.phase === 'tuck_in') {
-      if (!eligible) {
+      if (!eligible || playerIsPoisoned(player, nowMs)) {
         beginShellTuckOut(player, nowMs, false);
       } else if (!inputHeld && elapsed >= SHELL_INPUT_GRACE_MS) {
         beginShellTuckOut(player, nowMs, false);
@@ -3680,7 +4151,9 @@ function updateShellAbilityState(nowMs) {
     }
 
     if (fx.phase === 'shelled') {
-      if (!eligible || !inputHeld) beginShellTuckOut(player, nowMs, false);
+      if (!eligible || !inputHeld || playerIsPoisoned(player, nowMs)) {
+        beginShellTuckOut(player, nowMs, false);
+      }
       return;
     }
 
@@ -3694,6 +4167,7 @@ function updateShellAbilityState(nowMs) {
     playerAbilityInputHeld() &&
     !player._shellBlockedUntilRelease &&
     playerCrabOrTurtleShellEligible(game.map, player) &&
+    !playerIsPoisoned(player, nowMs) &&
     !playerChargeAbilityActive(player) &&
     !playerInflateAbilityActive(player) &&
     !playerKickAbilityLocksMove(player) &&
@@ -4269,6 +4743,7 @@ function playerCanUseAbility() {
   if (playerExtraBoostActive(game.player)) return false;
   if (playerKickAbilityLocksMove(game.player)) return false;
   const now = performance.now();
+  if (playerIsPoisoned(game.player, now)) return false;
   if (game.player._abilityCooldownUntilMs && now < game.player._abilityCooldownUntilMs) return false;
   return true;
 }
@@ -5974,6 +6449,9 @@ class Player {
     this._shellBlockedUntilRelease = false;
     this._diveUnstuck = false;
     this._diveReenterFromHill = false;
+    this._spiderOnCobwebPrev = false;
+    this._cobwebPrey = null;
+    this._poisonUntilMs = null;
     this.stunned = 0;
     this.poisoned = 0;
     this.invulnerable = 120; // 2s spawn invuln
@@ -6291,14 +6769,27 @@ class Player {
       }
     }
 
+    updateEntityPoisonTimers(this, nowMs);
+    let poisonLost = 0;
+    if (playerIsPoisoned(this, nowMs)) {
+      poisonLost = poisonHealthDrainPerSec(this.maxHealth) * dt;
+      if (poisonLost > 0) this.health -= poisonLost;
+    }
+
     this.health = Math.max(0, Math.min(this.maxHealth, this.health));
     const lost = prevHealth - this.health;
     const healMult = this._healingStoneHealMult > 1 ? this._healingStoneHealMult : 1;
     const onHealingStone = healMult > 1;
     const canNormalRegen =
-      !burning && !noWater && !(this._lavaDrainRemaining > 0) && this.health < this.maxHealth;
+      !burning &&
+      !noWater &&
+      !(this._lavaDrainRemaining > 0) &&
+      !playerIsPoisoned(this, nowMs) &&
+      this.health < this.maxHealth;
     if (lost > 1e-4) {
       playerNotifyHealthDamage(this, lost);
+      const nonPoisonLost = Math.max(0, lost - poisonLost);
+      if (nonPoisonLost > 1e-4) cobwebPreyReleaseOnDamage(this, nowMs);
     }
     if (onHealingStone && this.health < this.maxHealth) {
       this.health = Math.min(
@@ -6415,6 +6906,10 @@ class Player {
     }
     const mushroomKeep = this.updateMushroomBushSpeedEnvelope(dt);
     foodDragKeep = Math.min(foodDragKeep, mushroomKeep);
+    foodDragKeep = Math.min(
+      foodDragKeep,
+      entityCobwebPreySpeedMult(this, performance.now())
+    );
     this._applyMushroomBushEnvelopeSpeed(iceSliding);
 
     const kickLock = playerKickAbilityLocksMove(this);
@@ -6585,6 +7080,7 @@ class Player {
       const inflateSpeedMult = playerInflateAbilitySpeedMult(this);
       const shellSpeedMult = playerShellAbilitySpeedMult(this);
       const webSpeedMult = playerSpiderWebAbilitySpeedMult(this);
+      const preySpeedMult = entityCobwebPreySpeedMult(this, performance.now());
       let maxSpeed =
         TILE_SIZE *
         3 *
@@ -6595,6 +7091,7 @@ class Player {
         inflateSpeedMult *
         shellSpeedMult *
         webSpeedMult *
+        preySpeedMult *
         holeMul; // px/s
       const moveCurrent = game.map.getRiverCurrent(this.x, this.y, false);
       if (!this._riverCurrentHillBlocked) {
@@ -6755,6 +7252,13 @@ class Player {
     let px = this.x;
     let py = this.y;
     const phaseObstacles = playerPhasesObstacles(this);
+    if (this.animal === 'spider' && game.map) {
+      const onCobweb = playerSpiderCobwebTerrainBypass(this, game.map);
+      if (this._spiderOnCobwebPrev && !onCobweb) {
+        const push = playerCombinedObstaclePushAt(this, game.map, this.x, this.y);
+        if (Math.hypot(push.dx, push.dy) >= 0.45) this._diveUnstuck = true;
+      }
+    }
     if (game.map) playerTryStartHillUnstuck(this, game.map);
     const diveUnstuck = playerDiveUnstuckActive(this);
     if (diveUnstuck) {
@@ -6879,6 +7383,12 @@ class Player {
     // Bounds
     this.x = Math.max(this.size, Math.min(game.map.width - this.size, this.x));
     this.y = Math.max(this.size, Math.min(game.map.height - this.size, this.y));
+
+    if (this.animal === 'spider' && game.map) {
+      this._spiderOnCobwebPrev = playerSpiderCobwebTerrainBypass(this, game.map);
+    }
+    tryTrapEntityInCobweb(this, game.map);
+    updateEntityCobwebPrey(this, performance.now(), dt);
 
     const phiTrack = this.angle + Math.PI / 2;
     let trackVx = iceSliding ? this.iceVx || 0 : this.vx || 0;
@@ -7016,6 +7526,7 @@ class Player {
         : '#09992f';
       if (playerSpiderOnCobweb(this, game.map)) contourColor = SPIDER_WEB_CONTOUR_ON_COBWEB;
       const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
+      const poisonAuraAlpha = entityPoisonAuraAlpha(this, timeSec, performance.now());
 
       if (playerIceSlideBoostActive(this, game.map)) {
         const iceSpeed = Math.hypot(this.iceVx || 0, this.iceVy || 0);
@@ -7030,6 +7541,9 @@ class Player {
       ctx.fill('evenodd');
       if (auraAlpha > 0.001) {
         drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
+      }
+      if (poisonAuraAlpha > 0.001) {
+        drawPoisonContactAuraRing(ctx, outerRadius, ringThickness, poisonAuraAlpha);
       }
       ctx.restore();
 
@@ -7093,6 +7607,14 @@ class Player {
       if (playerSpiderWebAbilityActive(this)) {
         drawSpiderWebTailPulses(ctx, innerRadius, outerRadius, timeSec);
       }
+      drawEntityCobwebPreyOverlay(
+        ctx,
+        this,
+        camera,
+        outerRadius,
+        animalAlpha,
+        performance.now()
+      );
       const dmgFlash = getEntityDamageFlashAlpha(this, performance.now());
       if (dmgFlash > 0.001) {
         ctx.save();
@@ -7112,6 +7634,21 @@ class Player {
           spriteDrawW,
           spriteDrawH,
           auraAlpha
+        );
+        ctx.restore();
+      }
+      if (poisonAuraAlpha > 0.001) {
+        ctx.save();
+        ctx.translate(ringOffset.x, ringOffset.y);
+        drawPoisonContactAuraMask(
+          ctx,
+          outerRadius,
+          ringThickness,
+          spriteDrawX - ringOffset.x,
+          spriteDrawY - ringOffset.y,
+          spriteDrawW,
+          spriteDrawH,
+          poisonAuraAlpha
         );
         ctx.restore();
       }
@@ -7415,7 +7952,11 @@ function getPlayerHillCollisionOpts(animal) {
     return { skipNonRockHills: true, skipRocks: true };
   }
   if (CLIMB_HILL_ONLY_ANIMALS.has(animal)) {
-    return { skipNonRockHills: true, skipRocks: false };
+    return {
+      skipNonRockHills: true,
+      skipRocks: false,
+      skipCobwebs: animal === 'spider'
+    };
   }
   return null;
 }
@@ -7473,6 +8014,8 @@ function playerForbiddenHillOverlap(player, map) {
 
 function playerTryStartHillUnstuck(player, map) {
   if (!player || !map || playerDiveUnstuckActive(player)) return;
+  if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) return;
+  if (playerSpiderCobwebTerrainBypass(player, map)) return;
   if (!playerForbiddenHillOverlap(player, map)) return;
   const push = playerHillOverlapPushAt(player, map, player.x, player.y);
   if (Math.hypot(push.dx || 0, push.dy || 0) >= 0.45) player._diveUnstuck = true;
@@ -7496,7 +8039,11 @@ const HILL_PINCH_CHECK_INTERVAL_MS = 48;
 
 function hillOptsCacheKey(hillOpts) {
   if (!hillOpts) return '';
-  return (hillOpts.skipNonRockHills ? 'h' : '') + (hillOpts.skipRocks ? 'r' : '');
+  return (
+    (hillOpts.skipNonRockHills ? 'h' : '') +
+    (hillOpts.skipRocks ? 'r' : '') +
+    (hillOpts.skipCobwebs ? 'w' : '')
+  );
 }
 
 /** Per-frame cache for collectHillBodiesNear (move + pinch share one query). */
@@ -7516,7 +8063,10 @@ function getCachedPlayerHillBodies(player, map, x, y, radiusPx, hillOpts) {
   if (player._hillBodyCacheKey === cacheKey && player._hillBodyCache) {
     return player._hillBodyCache;
   }
-  const bodies = map.collectHillBodiesNear(x, y, radiusPx, hillOpts);
+  let bodies = map.collectHillBodiesNear(x, y, radiusPx, hillOpts);
+  if (player.animal === 'spider') {
+    bodies = bodies.filter((b) => !b.cobweb);
+  }
   player._hillBodyCacheKey = cacheKey;
   player._hillBodyCache = bodies;
   return bodies;
@@ -7639,7 +8189,7 @@ function playerIgnoresHealingStoneCollision(player, map) {
 function playerDrawsOnTopLayer(player, map) {
   if (!player) return false;
   if (playerIsDragonTier(player.animal)) return true;
-  return playerSpiderCobwebTerrainBypass(player, map);
+  return playerSpiderOverlapsCobwebCollider(player, map);
 }
 
 function playerDrawsAboveTerrain(animal) {
@@ -8563,6 +9113,8 @@ function syncHudBarsToPlayer(player) {
   game.hud.xpFill._animMs = null;
   player.maxHealth = getPlayerMaxHealthTarget(player);
   player.health = player.maxHealth;
+  player._poisonUntilMs = null;
+  player.poisoned = 0;
   player._healthSizeMult = 1;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
@@ -8584,6 +9136,9 @@ function die() {
   player._lavaDrainRate = 0;
   playerClearBurnState(player);
   player._burnFx = null;
+  player._cobwebPrey = null;
+  player._poisonUntilMs = null;
+  player.poisoned = 0;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
   player._deathDrawAlpha = 1;
@@ -9180,6 +9735,7 @@ function init() {
         AbilityImages.load('turtle_ability');
         AbilityImages.load('killer_whale_ability');
         AbilityImages.load(SPIDER_WEB_ABILITY_IMAGE);
+        AbilityImages.load(COBWEB_PREY_ABILITY_IMAGE);
         game.map = new GameMap(MAP_CONFIG.width, MAP_CONFIG.height);
         if (!game.map._tileAtlas && TileTextures.loaded) {
           game.map._tileAtlas = MapPerf.buildTileAtlas(game.map);
@@ -9343,6 +9899,13 @@ function gameLoop(timestamp) {
       if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
         processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
       }
+      const preyEntities = fireCollisionEntitiesForGame();
+      for (let pe = 0; pe < preyEntities.length; pe++) {
+        const ent = preyEntities[pe];
+        if (!ent || ent === game.player) continue;
+        tryTrapEntityInCobweb(ent, game.map);
+        updateEntityCobwebPrey(ent, nowMs, dt);
+      }
     } else {
       if (!chatBlocksGameplay() && game.keys['KeyU']) {
         if (nowMs - game.lastDevXpBoostMs >= DEV_XP_BOOST_COOLDOWN_MS) {
@@ -9406,6 +9969,13 @@ function gameLoop(timestamp) {
       }
       if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
         processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
+      const preyEntitiesLive = fireCollisionEntitiesForGame();
+      for (let pe = 0; pe < preyEntitiesLive.length; pe++) {
+        const ent = preyEntitiesLive[pe];
+        if (!ent || ent === game.player) continue;
+        tryTrapEntityInCobweb(ent, game.map);
+        updateEntityCobwebPrey(ent, nowMs, dt);
       }
       updateHowls(dt, nowMs);
       updateHowlAnimalHits(nowMs);
@@ -9471,15 +10041,24 @@ function gameLoop(timestamp) {
         { belowPlayerOnly: true }
       );
     };
+    const spiderDrawWebAboveSpawners =
+      !hidePlayer &&
+      !divingUnder &&
+      game.player &&
+      playerSpiderWebAbilityActive(game.player);
+    const craftingSpiderWithWeb =
+      spiderDrawWebAboveSpawners && !drawOnTop && !divingUnder;
     const mapDrawOverlays = game.map.draw(ctx, renderCamera, timeSec, timeSec, {
       layerPhase: terrainFromCache ? 'world' : 'all',
       drawPlayerBelowFood: divingUnder ? drawPlayer : null,
       drawFoodBeforePlayer:
         !hidePlayer && !divingUnder && !climbMode ? drawTreeFruitMouthBelowPlayer : null,
-      drawPlayerBelowHills: !drawOnTop && !climbMode && !divingUnder ? drawPlayer : null,
+      drawPlayerBelowHills:
+        !drawOnTop && !craftingSpiderWithWeb && !climbMode && !divingUnder ? drawPlayer : null,
       terrainClimbMode: climbMode,
       playerTier,
-      hideFireId: playerBurnFxHidesFireId(game.player)
+      hideFireId: playerBurnFxHidesFireId(game.player),
+      skipFires: craftingSpiderWithWeb
     });
     const climberOverlayBeforePlayer =
       mapDrawOverlays && typeof mapDrawOverlays.beforePlayer === 'function'
@@ -9491,11 +10070,6 @@ function gameLoop(timestamp) {
         : typeof mapDrawOverlays === 'function'
           ? mapDrawOverlays
           : null;
-    const spiderDrawWebAboveSpawners =
-      !hidePlayer &&
-      !divingUnder &&
-      game.player &&
-      playerSpiderWebAbilityActive(game.player);
     if (climbMode) {
       if (typeof FoodSystem !== 'undefined') {
         FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
@@ -9509,19 +10083,8 @@ function gameLoop(timestamp) {
         );
       }
       if (climberOverlayBeforePlayer) climberOverlayBeforePlayer(ctx);
-      if (spiderDrawWebAboveSpawners) drawActiveSpiderWebBelowPlayer(ctx, renderCamera);
       drawPlayerSafe(ctx, drawPlayer);
       if (climberOverlayFinish) climberOverlayFinish(ctx);
-    } else {
-      if (spiderDrawWebAboveSpawners) drawActiveSpiderWebBelowPlayer(ctx, renderCamera);
-      if (
-        !hidePlayer &&
-        !divingUnder &&
-        game.player &&
-        (playerSpiderOverlapsCobwebCollider(game.player, game.map) || spiderDrawWebAboveSpawners)
-      ) {
-        drawPlayerSafe(ctx, drawPlayer);
-      }
     }
     game.map.drawBerryBushesLayer(ctx, renderCamera, timeSec);
     if (typeof FoodSystem !== 'undefined') {
@@ -9537,8 +10100,32 @@ function gameLoop(timestamp) {
         stoneVb.right,
         stoneVb.bottom
       );
+      if (game.map && typeof game.map.drawCobwebs === 'function') {
+        game.map.drawCobwebs(
+          ctx,
+          renderCamera,
+          stoneVb.left,
+          stoneVb.top,
+          stoneVb.right,
+          stoneVb.bottom
+        );
+      }
+      if (spiderDrawWebAboveSpawners) drawActiveSpiderWebBelowPlayer(ctx, renderCamera);
+      if (craftingSpiderWithWeb) drawPlayerSafe(ctx, drawPlayer);
       if (!climbMode) {
         FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
+      }
+      if (craftingSpiderWithWeb && game.map && typeof game.map.drawFires === 'function') {
+        game.map.drawFires(
+          ctx,
+          renderCamera,
+          timeSec,
+          stoneVb.left,
+          stoneVb.top,
+          stoneVb.right,
+          stoneVb.bottom,
+          playerBurnFxHidesFireId(game.player)
+        );
       }
     }
     if (drawOnTop) {
