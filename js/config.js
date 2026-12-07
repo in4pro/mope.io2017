@@ -511,11 +511,11 @@ const ANIMAL_VISUAL_TILES = {
   bear: { min: 2.64, max: 3.5 },
   crocodile: { min: 2.8, max: 3.42 },
   rhino: { min: 2.84, max: 3.72 },
-  cobra: { min: 2.7, max: 3.72 },
+  cobra: { min: 2.55, max: 3.08 },
   hippo: { min: 2.88, max: 3.8 },
   boa: { min: 2.8, max: 3.8 },
   spider: { min: 2.08, max: 3.8 },
-  elephant: { min: 4.84, max: 6.65 },
+  elephant: { min: 4.84, max: 5.65 },
   dragon: { min: 3.96, max: 5.77 },
   black_dragon: { min: 8, max: 10 },
   shrimp: { min: 0.96, max: 1.6 },
@@ -546,8 +546,8 @@ const ANIMAL_VISUAL_TILES = {
   polar_bear: { min: 2.64, max: 3.5 },
   wolverine: { min: 2.6, max: 3.46 },
   sabertooth_tiger: { min: 2.72, max: 3.92 },
-  mammoth: { min: 4.84, max: 6.65 },
-  yeti: { min: 3.8, max: 5.61 }
+  mammoth: { min: 4.84, max: 5.65 },
+  yeti: { min: 3, max: 4 }
 };
 
 const VISUAL_TILES_STEP_AFTER_GORILLA = 0.04;

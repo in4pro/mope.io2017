@@ -244,8 +244,11 @@ These sprites exist under `animals/land/` but are not in the tier list above. To
 
 ---
 
+## Ability classification
+
+Per-animal ability IDs, **stun** / **freeze** CC labels, and room for damage/knockback notes: **[animal-abilities.md](animal-abilities.md)**.
+
 ## TODO (later)
 
-- Abilities per animal
-- Stats (speed, damage) — size and POV documented above
+- Stats (speed, damage) — size and POV documented above; abilities partially documented in `animal-abilities.md`
 - Volcano / biome-specific rules

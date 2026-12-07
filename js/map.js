@@ -596,6 +596,16 @@ function spawnDragonFireProjectile(map, player, nowMs) {
     );
     const fire = buildLaunchedFire(map, mouth.x, mouth.y, target.x, target.y, now, -1);
     fire._shooterRef = player;
+    if (typeof projectileApplyShooterMomentum === 'function') {
+      projectileApplyShooterMomentum(fire, player, fire._dirX, fire._dirY, {
+        flightSec: FIRE_LAUNCH_FLIGHT_MS / 1000,
+        travelPxKey: '_travelPx',
+        cruiseKey: '_cruiseSpeed',
+        speedKey: '_speed',
+        speedStartRatio: 0.55,
+        retarget: true
+      });
+    }
     if (player.animal === 'black_dragon') {
       fire._drawSizeMult = BLACK_DRAGON_FIRE_DRAW_MULT;
       fire.r = fireWorldRadiusPx(map.tileSize) * BLACK_DRAGON_FIRE_COLLIDER_MULT;
@@ -618,6 +628,9 @@ function fireIsDragonPlayerShot(f) {
 
 function fireEntityBodyRadiusWorld(entity, map) {
   const ts = map && map.tileSize ? map.tileSize : TILE_SIZE;
+  if (entity && entity._isOceanSnail && typeof snailCollisionRadiusPx === 'function') {
+    return snailCollisionRadiusPx(ts);
+  }
   if (typeof foodPlayerBodyRadiusWorld === 'function') {
     return foodPlayerBodyRadiusWorld(entity, ts);
   }
@@ -5510,6 +5523,124 @@ function generateMapHoles(map) {
   return holes;
 }
 
+/** Ocean whirlpools: big-hole footprint, nested blue rings with center oscillation. */
+const WHIRLPOOL_CHUNK_SEED = 55291;
+const WHIRLPOOL_BIG_CHUNK_CHANCE = HOLE_BIG_ONLY_CHANCE + HOLE_BOTH_CHANCE;
+const WHIRLPOOL_LAYER_COLORS = ['#2caac4', '#2d93b0', '#299fb9', '#2a8cab', '#27829e'];
+/** Diameters (px at TILE_SIZE): match big hole outer, then −30, −50, −25, −40. */
+const WHIRLPOOL_LAYER_DIAMETERS_PX = (function () {
+  const ts = typeof TILE_SIZE !== 'undefined' ? TILE_SIZE : 100;
+  const d0 = HOLE_BIG_DIAMETERS[0] * ts;
+  return [d0, d0 - 30, d0 - 30 - 50, d0 - 30 - 50 - 25, d0 - 30 - 50 - 25 - 40];
+})();
+/** Oscillation speed (Hz); inner rings faster; rings 4–5 in sync. */
+const WHIRLPOOL_OSC_HZ = [0.22, 0.32, 0.48, 0.78, 0.78];
+const WHIRLPOOL_OSC_OUTER_MAX_WORLD_PX = 1.35;
+const WHIRLPOOL_CONTOUR_COLOR = HILL_OCEAN_ROCK_CONTOUR_COLOR;
+
+function whirlpoolPointForbidden(map, x, y) {
+  if (x < 0 || y < 0 || x >= map.width || y >= map.height) return true;
+  if (map.getBaseBiome(x, y) !== BIOMES.OCEAN) return true;
+  if (resourceSpawnerOnBeachOrArcticBorder(map, x, y)) return true;
+  if (pointInVolcanoForHills(map, x, y)) return true;
+  if (map.mudPointInRiverWaterZone(x, y)) return true;
+  const b = map.getBiome(x, y);
+  if (b === BIOMES.LAKE || b === BIOMES.LAVA || b === BIOMES.MUD) return true;
+  return false;
+}
+
+function whirlpoolForbiddenAreaFrac(map, x, y, r) {
+  const samples = HOLE_DISK_SAMPLES;
+  let bad = 0;
+  const n = samples.length / 2;
+  for (let i = 0; i < samples.length; i += 2) {
+    if (whirlpoolPointForbidden(map, x + samples[i] * r, y + samples[i + 1] * r)) bad++;
+  }
+  return n > 0 ? bad / n : 1;
+}
+
+function whirlpoolOverlapsExisting(whirlpools, x, y, r) {
+  for (let i = 0; i < whirlpools.length; i++) {
+    const w = whirlpools[i];
+    const dx = x - w.x;
+    const dy = y - w.y;
+    const minSep = r + w.r + HOLE_PAIR_GAP_PX;
+    if (dx * dx + dy * dy < minSep * minSep) return true;
+  }
+  return false;
+}
+
+function buildWhirlpool(x, y) {
+  const circles = [];
+  for (let i = 0; i < WHIRLPOOL_LAYER_DIAMETERS_PX.length; i++) {
+    circles.push({
+      r: WHIRLPOOL_LAYER_DIAMETERS_PX[i] * 0.5,
+      color: WHIRLPOOL_LAYER_COLORS[i]
+    });
+  }
+  const r = circles[0].r;
+  return { x, y, r, big: true, circles };
+}
+
+function tryPlaceWhirlpool(map, rng, bounds, whirlpools) {
+  const r = (HOLE_BIG_DIAMETERS[0] * map.tileSize) / 2;
+  const minX = bounds.minX + r;
+  const maxX = bounds.maxX - r;
+  const minY = bounds.minY + r;
+  const maxY = bounds.maxY - r;
+  if (maxX <= minX || maxY <= minY) return null;
+  for (let attempt = 0; attempt < HOLE_PLACE_ATTEMPTS; attempt++) {
+    const x = minX + rng() * (maxX - minX);
+    const y = minY + rng() * (maxY - minY);
+    if (whirlpoolPointForbidden(map, x, y)) continue;
+    if (holeOverlapsHill(map, x, y, r)) continue;
+    if (whirlpoolOverlapsExisting(whirlpools, x, y, r)) continue;
+    if (whirlpoolForbiddenAreaFrac(map, x, y, r) > HOLE_FORBIDDEN_OVERLAP_MAX) continue;
+    return buildWhirlpool(x, y);
+  }
+  return null;
+}
+
+function generateMapWhirlpools(map) {
+  const chunks = map.worldChunks && map.worldChunks.length ? map.worldChunks : buildWorldChunks(map);
+  const whirlpools = [];
+  let oceanChunks = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    if (chunks[i].dominantBiome === 'ocean') oceanChunks++;
+  }
+  const allChunks = chunks.length;
+  const landArcticChunks = Math.max(1, allChunks - oceanChunks);
+  /** Match big-hole attempt rate on land, scaled by land vs ocean chunk counts. */
+  const perOceanChunkChance =
+    WHIRLPOOL_BIG_CHUNK_CHANCE * Math.min(1.12, landArcticChunks / Math.max(1, oceanChunks));
+  for (let i = 0; i < chunks.length; i++) {
+    const ch = chunks[i];
+    if (ch.dominantBiome !== 'ocean') continue;
+    const rng = seededRandom(WHIRLPOOL_CHUNK_SEED + ch.ci * 10007 + ch.cj * 17011);
+    if (rng() >= perOceanChunkChance) continue;
+    const placed = tryPlaceWhirlpool(map, rng, ch.bounds, whirlpools);
+    if (placed) whirlpools.push(placed);
+  }
+  return whirlpools;
+}
+
+function whirlpoolMaxRingOffsetWorld(circles, ringIndex) {
+  if (!circles || ringIndex < 0 || ringIndex >= circles.length) return 0;
+  if (ringIndex === 0) return WHIRLPOOL_OSC_OUTER_MAX_WORLD_PX;
+  const parentR = circles[ringIndex - 1].r;
+  const childR = circles[ringIndex].r;
+  const gap = parentR - childR - HOLE_RING_INSET_PX;
+  return Math.max(0.2, gap * 0.22);
+}
+
+function whirlpoolRingOffsetWorld(wp, circles, ringIndex, timeSec) {
+  const hz = ringIndex >= 3 ? WHIRLPOOL_OSC_HZ[3] : WHIRLPOOL_OSC_HZ[ringIndex];
+  const phase = (ringIndex >= 3 ? 0 : ringIndex * 0.85) + wp.x * 0.011 + wp.y * 0.008;
+  const theta = timeSec * Math.PI * 2 * hz + phase;
+  const amp = whirlpoolMaxRingOffsetWorld(circles, ringIndex);
+  return { ox: Math.cos(theta) * amp, oy: Math.sin(theta) * amp };
+}
+
 const TERRAIN_TILE_ATLAS_MAX_SCALE = 0.4;
 const TERRAIN_SKIP_TILE_GRID_BELOW_SCALE = 0.35;
 
@@ -5530,6 +5661,7 @@ class GameMap {
     this.icePatches = [];
     this.hills = [];
     this.holes = [];
+    this.whirlpools = [];
     this.cobwebs = [];
     this.waterSpots = [];
     this.waterSpotPellets = [];
@@ -5753,7 +5885,9 @@ class GameMap {
     this.planktonSpawnerPellets = [];
     this._buildBerryPlanktonSpawnerSpatialIndex();
     this.holes = generateMapHoles(this);
+    this.whirlpools = generateMapWhirlpools(this);
     if (typeof FoodSystem !== 'undefined') FoodSystem.init(this);
+    if (typeof SnailSystem !== 'undefined') SnailSystem.init(this);
   }
 
   /**
@@ -6268,10 +6402,15 @@ class GameMap {
           f._speed *= Math.exp(-dt / FIRE_LAUNCH_DECEL_TAU_SEC);
         }
         const step = f._speed * dt;
+        const carryVx = f._carryVx || 0;
+        const carryVy = f._carryVy || 0;
         if (step > 0) {
           f._dist += step;
-          f.x += f._dirX * step;
-          f.y += f._dirY * step;
+          f.x += f._dirX * step + carryVx * dt;
+          f.y += f._dirY * step + carryVy * dt;
+        } else if (carryVx !== 0 || carryVy !== 0) {
+          f.x += carryVx * dt;
+          f.y += carryVy * dt;
         }
         f.sizeScale = fireCurrentSizeScale(f, now);
         const nearlyStopped = f._speed <= FIRE_LAUNCH_STOP_SPEED && f._dist >= travelPx * 0.5;
@@ -6353,6 +6492,9 @@ class GameMap {
       const sy = (f.y - camera.y) * scale + ctx.canvas.height / 2;
       drawFireSprite(ctx, img, sx, sy, fireW, fireH, time, 1);
     }
+    if (typeof drawMapVenomProjectiles === 'function') {
+      drawMapVenomProjectiles(ctx, this, camera, time, left, top, right, bottom, 'elevatedGround');
+    }
   }
 
   drawHoles(ctx, camera, left, top, right, bottom) {
@@ -6391,6 +6533,66 @@ class GameMap {
     }
   }
 
+  drawWhirlpools(ctx, camera, timeSec, left, top, right, bottom) {
+    const whirlpools = this.whirlpools;
+    if (!whirlpools || !whirlpools.length) return;
+    const scale = camera.scale;
+    const camX = camera.x;
+    const camY = camera.y;
+    const screenW = ctx.canvas.width;
+    const screenH = ctx.canvas.height;
+    const t = timeSec != null ? timeSec : 0;
+    for (let i = 0; i < whirlpools.length; i++) {
+      const wp = whirlpools[i];
+      const cull = wp.r + 4;
+      if (wp.x + cull < left || wp.x - cull > right || wp.y + cull < top || wp.y - cull > bottom) {
+        continue;
+      }
+      const circles = wp.circles;
+      let outerSx = 0;
+      let outerSy = 0;
+      let outerSr = 0;
+      for (let ci = 0; ci < circles.length; ci++) {
+        const c = circles[ci];
+        const wob = whirlpoolRingOffsetWorld(wp, circles, ci, t);
+        const cx = wp.x + wob.ox;
+        const cy = wp.y + wob.oy;
+        const sx = (cx - camX) * scale + screenW / 2;
+        const sy = (cy - camY) * scale + screenH / 2;
+        const sr = Math.max(0.5, c.r * scale);
+        ctx.beginPath();
+        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+        ctx.fillStyle = c.color;
+        ctx.fill();
+        if (ci === 0) {
+          outerSx = sx;
+          outerSy = sy;
+          outerSr = sr;
+        }
+      }
+      ctx.beginPath();
+      ctx.arc(outerSx, outerSy, outerSr, 0, Math.PI * 2);
+      ctx.strokeStyle = WHIRLPOOL_CONTOUR_COLOR;
+      ctx.lineWidth =
+        typeof mapFeatureContourLineWidthScreenPx === 'function'
+          ? mapFeatureContourLineWidthScreenPx(scale, HOLE_CONTOUR_WIDTH_PX, screenW)
+          : HOLE_CONTOUR_WIDTH_PX;
+      ctx.stroke();
+    }
+  }
+
+  whirlpoolAt(x, y) {
+    const whirlpools = this.whirlpools;
+    if (!whirlpools || !whirlpools.length) return null;
+    for (let i = 0; i < whirlpools.length; i++) {
+      const w = whirlpools[i];
+      const dx = x - w.x;
+      const dy = y - w.y;
+      if (dx * dx + dy * dy <= w.r * w.r) return w;
+    }
+    return null;
+  }
+
   isArctic(x, y) {
     return this.getBiome(x, y) === BIOMES.ARCTIC;
   }
@@ -6400,15 +6602,20 @@ class GameMap {
     return chunkTileHasIce(this, x, y);
   }
 
-  /** Outer hiding-hole disk that contains (x, y), or null. */
+  /** Outer hiding-hole or whirlpool disk that contains (x, y), or null. */
   holeAt(x, y) {
     const holes = this.holes;
-    if (!holes || !holes.length) return null;
-    for (let i = 0; i < holes.length; i++) {
-      const h = holes[i];
-      const dx = x - h.x;
-      const dy = y - h.y;
-      if (dx * dx + dy * dy <= h.r * h.r) return h;
+    if (holes && holes.length) {
+      for (let i = 0; i < holes.length; i++) {
+        const h = holes[i];
+        const dx = x - h.x;
+        const dy = y - h.y;
+        if (dx * dx + dy * dy <= h.r * h.r) return h;
+      }
+    }
+    if (typeof this.whirlpoolAt === 'function') {
+      const w = this.whirlpoolAt(x, y);
+      if (w) return w;
     }
     return null;
   }
@@ -6531,7 +6738,6 @@ class GameMap {
     if (typeof AbilityImages === 'undefined') return;
     AbilityImages.load('cobweb');
     const img = AbilityImages.get('cobweb');
-    if (!img) return;
     const scale = camera.scale;
     const camX = camera.x;
     const camY = camera.y;
@@ -6596,7 +6802,7 @@ class GameMap {
   getPlayerContourColor(x, y, player) {
     const WATER = '#007ec0';
     const VOLCANO = '#bf4f0b';
-    const ARCTIC = '#ffffff';
+    const ARCTIC = '#808080';
     const LAND = '#09992f';
     if (
       player &&
@@ -8367,13 +8573,21 @@ class GameMap {
       drawHooks.drawPlayerBelowFood(ctx);
     }
 
+    if (typeof drawMapVenomProjectiles === 'function') {
+      drawMapVenomProjectiles(ctx, this, camera, time, left, top, right, bottom, 'underFood');
+    }
+
+    // Holes / whirlpools: above terrain fluids; below food and rolled snowballs.
+    this.drawHoles(ctx, camera, left, top, right, bottom);
+    this.drawWhirlpools(ctx, camera, time, left, top, right, bottom);
+
     // All food sprites — above lava lakes/pops, lava inner/edge circles, and volcano small circles; below hills.
     if (drawFoodInMap && typeof FoodSystem !== 'undefined') {
       FoodSystem.draw(ctx, this, camera, pelletT, left, top, right, bottom, null, playerTier);
     }
-
-    // Hiding holes: above mud, rivers, lakes, lava, and food; below hills, spawners, and bushes.
-    this.drawHoles(ctx, camera, left, top, right, bottom);
+    if (drawHooks && typeof drawHooks.drawWorldBelowHills === 'function') {
+      drawHooks.drawWorldBelowHills(ctx, camera, time, left, top, right, bottom);
+    }
 
     const drawFiresAboveTerrain = (targetCtx) => {
       if (!drawDynamicWorld) return;
@@ -8541,6 +8755,9 @@ class GameMap {
       };
       climberOverlayFinish = (overlayCtx) => {
         drawFiresAboveTerrain(overlayCtx);
+        if (typeof FoodSystem !== 'undefined' && FoodSystem.drawGorillaThrows) {
+          FoodSystem.drawGorillaThrows(overlayCtx, this, camera, pelletT, left, top, right, bottom, playerTier);
+        }
       };
     } else {
       drawNonRockHills();
@@ -8562,7 +8779,11 @@ class GameMap {
         HILL_OCEAN_ROCK_CONTOUR_COLOR,
         hillContourLw
       );
+      if (drawDynamicWorld) this.drawCobwebs(ctx, camera, left, top, right, bottom);
       drawFiresAboveTerrain(ctx);
+      if (typeof FoodSystem !== 'undefined' && FoodSystem.drawGorillaThrows) {
+        FoodSystem.drawGorillaThrows(ctx, this, camera, pelletT, left, top, right, bottom, playerTier);
+      }
     }
 
     // Berry bushes: drawn in drawBerryBushesLayer (game.js) after map.draw.

@@ -285,6 +285,12 @@ body {
   display: none;
 }
 
+#dive-slot.dive-slot-dimmed .hud-bar-track,
+#dive-slot.dive-slot-dimmed #dive-slot-icon,
+#dive-slot.dive-slot-dimmed #dive-slot-label {
+  opacity: 0.4;
+}
+
 #dive-slot .hud-bar-track {
   background: rgba(0, 0, 0, 0.22);
 }

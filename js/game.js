@@ -94,18 +94,28 @@ function playerUsesConditionalAbilityHud(animal) {
   return playerUsesIceSlideBoostAbility(animal);
 }
 
-function playerAbilityHudEligible(player, map) {
+function playerAbilityContextReady(player, map) {
   if (!player || !map) return true;
   if (player.animal === 'gorilla') return playerGorillaCanThrow(map, player);
   if (playerIsCrabOrTurtle(player)) return playerCrabOrTurtleShellEligible(map, player);
   if (playerUsesIceSlideBoostAbility(player.animal)) return playerIsIceSliding(player, map);
+  if (playerUsesDigHoleAbility(player.animal)) return playerCanDigHole(map, player);
+  if (playerUsesFoxPullAbility(player.animal)) return entityIsHiddenInHoleOrWhirlpool(player);
   return true;
 }
 
-function playerAbilityHudDimmed(player, map) {
+function playerAbilityHudEligible(player, map) {
+  return playerAbilityContextReady(player, map);
+}
+
+/** Dim ability HUD when poisoned, climate-blocked, or missing context (ice, trees, etc.). */
+function playerAbilityHudDimmed(player, map, nowMs) {
   if (!player || !map) return false;
-  if (!playerUsesConditionalAbilityHud(player.animal)) return false;
-  return !playerAbilityHudEligible(player, map);
+  const now = nowMs != null ? nowMs : performance.now();
+  if (playerIsPoisoned(player, now)) return true;
+  if (playerCcBlocksAbilityAndDive(player, now)) return true;
+  if (!playerAbilityContextReady(player, map)) return true;
+  return false;
 }
 
 function playerShowsAbilitySlot(player) {
@@ -302,7 +312,7 @@ const UPGRADE_BRACKET_FILL_OCEAN = 'rgba(37, 155, 158, 0.82)';
 const UPGRADE_BRACKET_FILL_ARCTIC = 'rgba(176, 216, 230, 0.88)';
 const UPGRADE_BRACKET_RING_LAND = '#09992f';
 const UPGRADE_BRACKET_RING_OCEAN = '#007ec0';
-const UPGRADE_BRACKET_RING_ARCTIC = '#ffffff';
+const UPGRADE_BRACKET_RING_ARCTIC = '#808080';
 const UPGRADE_BRACKET_HOVER_RGB_BOOST = 28;
 const UPGRADE_BRACKET_HOVER_ALPHA_BOOST = 0.12;
 
@@ -349,7 +359,10 @@ const PlayerSprite = {
   },
   getImage(animal) {
     const key = animal || this.currentAnimal;
-    return this._imgs[key] || this._imgs.mouse || null;
+    if (this._imgs[key]) return this._imgs[key];
+    if (key && !this._loading[key]) this.preloadAnimal(key);
+    if (key === 'mouse' || !key) return this._imgs.mouse || null;
+    return null;
   },
   getSpriteRadiusPx(animal) {
     const key = animal || this.currentAnimal;
@@ -400,6 +413,33 @@ const PlayerSprite = {
   },
   load(callback) {
     this.setAnimal('mouse', callback);
+  },
+  /** Load sprites into cache without switching the active player animal / collision samples. */
+  preloadAnimal(animal, callback) {
+    const key = animal || 'mouse';
+    if (this._imgs[key]) {
+      if (callback) callback();
+      return;
+    }
+    if (this._loading[key]) {
+      this._loading[key].push(callback || (() => {}));
+      return;
+    }
+    this._loading[key] = [callback || (() => {})];
+    const img = new Image();
+    img.onload = () => {
+      this._imgs[key] = img;
+      const cbs = this._loading[key];
+      delete this._loading[key];
+      for (let i = 0; i < cbs.length; i++) cbs[i]();
+    };
+    img.onerror = () => {
+      const cbs = this._loading[key];
+      delete this._loading[key];
+      console.warn('PlayerSprite failed to preload:', key);
+      for (let i = 0; i < cbs.length; i++) cbs[i]();
+    };
+    img.src = this.spritePath(key);
   },
   setAnimal(animal, callback) {
     const key = animal || 'mouse';
@@ -680,6 +720,17 @@ function playerUsableHole(player) {
   return holeAcceptsAnimal(hole, player.animal) ? hole : null;
 }
 
+/** True while hidden inside a land hole or ocean whirlpool (same footprint rules). */
+function entityIsHiddenInHoleOrWhirlpool(entity) {
+  return !!(entity && entity._holeIn);
+}
+
+/** In a hole/whirlpool: skip world collision unless ability knockback is ejecting the entity. */
+function entityHoleCollisionPassthrough(entity) {
+  if (!entityIsHiddenInHoleOrWhirlpool(entity)) return false;
+  return !entity._abilityKnockback;
+}
+
 function playerHoleShown(player, nowMs) {
   if (!player || player._died) return 1;
   const h = player._holeHide;
@@ -758,6 +809,7 @@ const game = {
   chatBubble: null,       // { text, until } - opaque chat box above health bar
   causeWaves: [],         // killer whale Cause Wave entities in world space
   howls: [],              // wolf Howl traveling circles in world space
+  rollSnowballs: [],      // mammoth Roll Snowball projectiles
   /** Other players / bots with Player-like fields (x, y, animal, draw, getCenter). */
   worldAnimals: [],
   /** When true, minimap draws chunk border grid (see /sb, /hb). */
@@ -971,6 +1023,27 @@ const HEALING_STONE_AURA_MASK_RGBA = 'rgba(128, 4, 109, 0.14)';
 const HEALING_STONE_AURA_FADE_SEC = 0.5;
 const POISON_AURA_RING_COLOR = '#75ee08';
 const POISON_AURA_MASK_RGBA = 'rgba(117, 238, 8, 0.28)';
+/** Non-arctic animals in the arctic: periodic brief freeze. */
+const ARCTIC_FREEZE_DAMAGE_MAX_HP_FRAC = 0.25;
+const ARCTIC_LAND_BURN_DAMAGE_MAX_HP_FRAC = 0.25;
+const ARCTIC_FREEZE_INTERVAL_MS = 15000;
+const ARCTIC_FREEZE_DURATION_MS = 2000;
+const ARCTIC_FREEZE_MOVE_SPEED_MULT = 0.2;
+const ARCTIC_FREEZE_MASK_RGBA = 'rgba(255, 255, 255, 0.28)';
+const ARCTIC_FREEZE_DOT_FILL = '#EAF6FF';
+/** Stun/freeze aura dots — tight cluster inside inner contour (shared layout). */
+const CC_AURA_CIRCLE_SPREAD = 0.095;
+const CC_AURA_CIRCLE_RADIUS_MULT = 0.072;
+const CC_AURA_CIRCLE_R_MAX_MULT = 0.095;
+const ARCTIC_FREEZE_CIRCLE_SPREAD = CC_AURA_CIRCLE_SPREAD;
+/** Ability stun — like arctic freeze; XP-bar-colored dots, no sprite mask. */
+const STUN_DURATION_MS = 2000;
+const STUN_DOT_FILL = 'rgb(247, 181, 77)';
+const STUN_PULSE_TSPOTS = 7.2;
+const STUN_CIRCLE_SPREAD = CC_AURA_CIRCLE_SPREAD;
+const ARCTIC_LAND_BURN_INTERVAL_MS = 15000;
+const ARCTIC_LAND_BURN_DURATION_MS = 2000;
+const ARCTIC_LAND_BURN_PARTIAL_ANIMALS = { wolverine: true, sabertooth_tiger: true, yeti: true };
 const POISON_DURATION_MS = 5000;
 /** Continuous drain: fraction of max HP lost if poison runs full duration. */
 const POISON_DRAIN_MAX_HP_FRAC = 0.14;
@@ -980,7 +1053,9 @@ const POISON_AURA_BLINK_ALPHA_MAX = 0.88;
 const POISON_IMMUNE_ANIMALS = { cobra: true, boa: true, spider: true };
 /** Cobweb trap: poison after this long in caught phase; then 3s tail after release. */
 const COBWEB_PREY_POISON_AFTER_CAUGHT_MS = 5000;
-const COBWEB_PREY_POISON_TAIL_AFTER_RELEASE_MS = 3000;
+/** Spider cobweb poison lasts 25% less than the general poison clock. */
+const COBWEB_PREY_POISON_DURATION_MS = Math.round(POISON_DURATION_MS * 0.75);
+const COBWEB_PREY_POISON_TAIL_AFTER_RELEASE_MS = Math.round(3000 * 0.75);
 /** Dive bubbles: same fade as the healing-stone mask. Unlisted animals keep the 6s (2× ocean-on-land) air bar. */
 const DIVING_COOLDOWN_SEC = 2;
 /** Mole Dig: same underground state as a water dive, on dry ground. */
@@ -1014,6 +1089,17 @@ const ROAR_STYLE_ANIMALS = {
   lion: { slotLabel: 'Roar', chatLines: ['RAWR!!'] },
   hippo: { slotLabel: 'Loud Noise', chatLines: ['GROAN!', 'GROOAAN!', 'Grrroooooan!'] },
   wolverine: { slotLabel: 'Growl', chatLines: ['GROWL!'] }
+};
+/** Foxes — pull-from-hole soundwave while hidden in hole/whirlpool (see animal-abilities.md). */
+const FOX_PULL_ANIMALS = { fox: true, arctic_fox: true };
+const FOX_PULL_RADIUS_TILES = 1.75;
+const FOX_PULL_ABILITY_COOLDOWN_MS = 8000;
+const FOX_PULL_CHAT_LINE = 'Bark, OUT!!!';
+/** Roarers — expanding soundwave only (see animal-abilities.md). */
+const ROARER_DAMAGE = {
+  lion: 2.5,
+  wolverine: 3.5,
+  hippo: 4
 };
 const CAUSE_WAVE_ABILITY_COOLDOWN_MS = 8000;
 const CAUSE_WAVE_TRAVEL_MS = 5000;
@@ -1069,13 +1155,78 @@ const ELEPHANT_TRUNK_IMAGE_SCALE = 1.38;
 const ELEPHANT_TRUNK_ANCHOR_INSET = 0.12;
 const ELEPHANT_TRUNK_REACH_INNER_MULT = 0.22;
 const ELEPHANT_TRUNK_SWING_DEG = 20;
+/** Joint punchers — moving hit collider during DONKEY_KICK_EXTEND_MS (see animal-abilities.md). */
+const PUNCHER_FX_TYPES = {
+  donkey_kick: true,
+  zebra_kick: true,
+  elephant_trunk_swing: true,
+  blue_whale_tail_slap: true
+};
+const PUNCHER_KNOCK_MAX_TILES = 5;
+const PUNCHER_KNOCK_MIN_TILES = 1;
+const PUNCHER_DAMAGE = {
+  donkey_kick: 4,
+  elephant_trunk_swing: 6,
+  blue_whale_tail_slap: 6,
+  zebra_kick_per_leg: 2,
+  zebra_kick_both: 4
+};
+/** Scratchers — forward claw collider during DONKEY_KICK_EXTEND_MS (see animal-abilities.md). */
+const SCRATCHER_FX_TYPE = 'bear_claw_slash';
+const SCRATCHER_KNOCK_MAX_TILES = 3;
+const SCRATCHER_KNOCK_MIN_TILES = 2;
+const SCRATCHER_DAMAGE = {
+  bear: 3,
+  polar_bear: 4,
+  sabertooth_tiger: 6
+};
+const SABERTOOTH_SCRATCH_LATERAL_MULT = 0.38;
+/** Facing-up default: left = bear_ability, right = claw_flipped (no canvas mirror). */
+const SABERTOOTH_CLAW_LEFT_ABILITY = 'bear_ability';
+const SABERTOOTH_CLAW_RIGHT_ABILITY = 'claw_flipped';
 const CHARGE_ABILITY_ANIMALS = {
   muskox: 'muskox_ability',
   swordfish: 'swordfish_ability',
   rhino: 'rhino_ability'
 };
+/** Rammers — hold charge; contour-ring contact deals damage + knock (see animal-abilities.md). */
+const RAMMER_DAMAGE = {
+  muskox: 2.5,
+  swordfish: 3,
+  rhino: 3.5
+};
+const RAMMER_KNOCK_MIN_TILES = 3;
+const RAMMER_KNOCK_MAX_TILES = 4;
 const CHARGE_ABILITY_DURATION_MS = 4000;
 const CHARGE_ABILITY_COOLDOWN_MS = 5000;
+const MAMMOTH_ROLL_SNOWBALL_COOLDOWN_MS = 5000;
+const MAMMOTH_ROLL_SNOWBALL_LIFETIME_MS = 3000;
+const MAMMOTH_ROLL_SNOWBALL_SPEED_TILES = 3.6;
+const MAMMOTH_ROLL_SNOWBALL_DIAM_TILES = 1.35;
+const MAMMOTH_ROLL_SNOWBALL_FREEZE_MIN_MS = 1000;
+const MAMMOTH_ROLL_SNOWBALL_FREEZE_MAX_MS = 5000;
+const MAMMOTH_ROLL_SNOWBALL_TIER = 14;
+const MAMMOTH_ROLL_SNOWBALL_DMG_ABOVE = 0.15;
+const MAMMOTH_ROLL_SNOWBALL_DMG_AT = 0.18;
+const MAMMOTH_ROLL_SNOWBALL_DMG_BELOW = 0.2;
+const ROLL_SNOWBALL_START_DIAM_TILES = 1;
+const ROLL_SNOWBALL_MAX_DIAM_TILES = 2.25;
+const YETI_FREEZE_COOLDOWN_MS = 6000;
+const YETI_SNOWBALL_HOLD_MS = 1000;
+const YETI_SNOWBALL_BLEND_MS = 220;
+const YETI_SNOWBALL_FORM_SPEED_MULT = 0.34;
+const YETI_ROLL_SNOWBALL_SIZE_BOOST = 1.05;
+const MAMMOTH_ROLL_SNOWBALL_SIZE_BOOST = 1.38;
+/** Ability roll snowballs need more rolled distance to reach the same diameter (slower growth). */
+const ABILITY_ROLL_SNOWBALL_GROWTH_DIST_MULT = 1.55;
+/** Hold snowball form diameter vs yeti body (2.5 / 3 tiles at default yeti size). */
+const YETI_SNOWBALL_FORM_VISUAL_TILE_RATIO = 2.5 / 3;
+const YETI_SNOWBALL_SPREAD_DEG = 28;
+const YETI_FREEZE_WAVE_COLOR = '#8ec5c3';
+const YETI_FREEZE_WAVE_ALPHA = 0.24;
+const YETI_SNOWFLAKE_IMAGE = 'yeti_snowflake';
+const YETI_SNOWBALL_SPAWN_DIST_TILES = 0.68;
+const YETI_SNOWFLAKE_RING_FRAC = 0.62;
 const CHARGE_ABILITY_SPEED_MULT = 3;
 const CHARGE_ABILITY_BLEND_MS = 280;
 /** Wind-up after W / right-click before ability (or ability-path dive) begins. */
@@ -1087,6 +1238,9 @@ const PUFFERFISH_INFLATE_COOLDOWN_MS = 6000;
 const PUFFERFISH_INFLATE_SCALE_MULT = 1.85;
 const PUFFERFISH_INFLATE_SPEED_MULT = 0.38;
 const PUFFERFISH_INFLATE_INPUT_GRACE_MS = 120;
+const PUFFERFISH_INFLATE_CONTACT_DAMAGE = 3;
+const PUFFERFISH_INFLATE_CONTACT_KNOCK_TILES = 1.5;
+const PUFFERFISH_INFLATE_HIT_COOLDOWN_MS = 2000;
 const SHELL_ABILITY_IMAGES = { crab: 'crab_ability', turtle: 'turtle_ability' };
 const SHELL_TUCK_MS = 360;
 const TURTLE_SHELL_TUCK_MS = 250;
@@ -1256,6 +1410,11 @@ const DIVING_IMAGE_EXTENT = DIVING_CIRCLES.reduce(function (max, c) {
   const extent = Math.hypot(c.x, c.y) * DIVING_CIRCLE_SPREAD + DIVING_CIRCLE_R_MAX;
   return extent > max ? extent : max;
 }, 0);
+const CC_AURA_IMAGE_EXTENT = DIVING_CIRCLES.reduce(function (max, c) {
+  const extent =
+    Math.hypot(c.x, c.y) * CC_AURA_CIRCLE_SPREAD + DIVING_CIRCLE_R_MAX * CC_AURA_CIRCLE_R_MAX_MULT;
+  return extent > max ? extent : max;
+}, 0);
 const SPIT_WATER_PICKUP_DELAY_MS = 450;
 /** Tier ≥ 7 mushroom bush: match tier < 7 food-drag top speed (1 − FOOD_PLAYER_SLOW_RAM). */
 const MUSHROOM_BUSH_EDIBLE_DRAG_KEEP = 0.76;
@@ -1341,7 +1500,7 @@ const HEALTH_BAR_FADE_IN_MS = HEALTH_BAR_FILL_ANIM_MS;
 const HEALTH_MAX_LERP_RATE = 2.4;
 const HEALTH_SIZE_LERP_RATE = 7;
 /** Full-bar regen time. Ocean-on-land water empties in 12s; health fills slower. */
-const HEALTH_REGEN_FULL_SEC = 38;
+const HEALTH_REGEN_FULL_SEC = 48;
 /** At ~0 HP, image is 3/4 of full-health size for current XP/tier progress. */
 const HEALTH_SIZE_MIN_MULT = 0.75;
 /** Lava / no-water: fixed HP per second-tick pulse. */
@@ -1359,6 +1518,52 @@ const FIRE_BURN_COVER_INNER_DIAM_FRAC = 0.72;
 const FIRE_BURN_DIAG_INNER_R_FRAC = 0.165;
 const DRAGON_FIRE_ABILITY_IMAGE = 'fire';
 const DRAGON_FIRE_ABILITY_COOLDOWN_MS = 2000;
+const COBRA_VENOM_ABILITY_IMAGE = 'cobra_ability';
+const COBRA_VENOM_TUCK_MS = 200;
+const COBRA_VENOM_VOLLEY_INTERVAL_MS = 2000;
+const COBRA_VENOM_MAX_VOLLEYS = 4;
+const COBRA_VENOM_GROUND_MS = 3000;
+const COBRA_VENOM_GROUND_SHRINK_MS = 260;
+const COBRA_VENOM_MASK_ALPHA_PEAK = 0.48;
+const COBRA_VENOM_CAST_CHAT = 'HISSSS!';
+const COBRA_VENOM_SPREAD_DEG = 15;
+const COBRA_VENOM_TRAVEL_MULT = 1.45;
+const COBRA_VENOM_FLIGHT_SPEED_MULT = 1.32;
+const COBRA_VENOM_DAMAGE = 4;
+const COBRA_VENOM_POISON_MS = 7000;
+const COBRA_VENOM_COOLDOWN_MS = 8000;
+const COBRA_VENOM_HOLD_SPEED_MULT = 0.32;
+/** Layout authored at cobra.png / cobra_ability.png reference size (500×500). */
+const COBRA_VENOM_LAYOUT_REF = 500;
+const COBRA_VENOM_HEAD_REF_W = 152;
+const COBRA_VENOM_HEAD_REF_H = 242;
+const COBRA_VENOM_HEAD_SLIDE_REF_PX = 74;
+
+function cobraVenomLandImageLoader(src) {
+  return {
+    _img: null,
+    _loading: false,
+    get() {
+      return this._img;
+    },
+    load() {
+      if (this._img || this._loading) return;
+      this._loading = true;
+      const img = new Image();
+      img.onload = () => {
+        this._img = img;
+        this._loading = false;
+      };
+      img.onerror = () => {
+        this._loading = false;
+      };
+      img.src = src;
+    }
+  };
+}
+
+const CobraVenomBodyImage = cobraVenomLandImageLoader('animals/land/cobra_body.png');
+const CobraVenomHeadImage = cobraVenomLandImageLoader('animals/land/cobra_head.png');
 /** Fireball travel at minimum visual size for that species (scales up with growth). */
 const DRAGON_FIRE_TRAVEL_TILES_AT_MIN_SIZE = 5;
 const BLACK_DRAGON_TRIPLE_FIRE_XP = 20000000;
@@ -1386,6 +1591,35 @@ function playerDragonFireTravelTiles(player) {
   let travel = DRAGON_FIRE_TRAVEL_TILES_AT_MIN_SIZE * Math.max(0.35, visual / minVisual);
   if (player.animal === 'black_dragon') travel *= BLACK_DRAGON_FIRE_TRAVEL_MULT;
   return travel;
+}
+
+function entityFireOverlayWorldSizePx(entity) {
+  if (entity && entity._isOceanSnail) {
+    const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+    const sizeTiles = typeof SNAIL_SIZE_TILES !== 'undefined' ? SNAIL_SIZE_TILES : 1.25;
+    const bodyFrac =
+      typeof SNAIL_SPRITE_BODY_WIDTH_FRAC !== 'undefined' ? SNAIL_SPRITE_BODY_WIDTH_FRAC : 0.86;
+    const bodyDiam = ts * sizeTiles * bodyFrac;
+    const coverFrac =
+      typeof FIRE_BURN_COVER_INNER_DIAM_FRAC !== 'undefined' ? FIRE_BURN_COVER_INNER_DIAM_FRAC : 0.72;
+    const pulseMax = 1 + (typeof FIRE_PULSE_AMP !== 'undefined' ? FIRE_PULSE_AMP : 0.08);
+    return Math.max(ts * 0.35, (bodyDiam * coverFrac) / pulseMax);
+  }
+  return playerFireOverlayWorldSizePx(entity);
+}
+
+function entityBurnFireDiagOffsetWorld(entity) {
+  if (entity && entity._isOceanSnail) {
+    const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+    const sizeTiles = typeof SNAIL_SIZE_TILES !== 'undefined' ? SNAIL_SIZE_TILES : 1.25;
+    const bodyFrac =
+      typeof SNAIL_SPRITE_BODY_WIDTH_FRAC !== 'undefined' ? SNAIL_SPRITE_BODY_WIDTH_FRAC : 0.86;
+    const bodyR = (ts * sizeTiles * bodyFrac) / 2;
+    const diagFrac =
+      typeof FIRE_BURN_DIAG_INNER_R_FRAC !== 'undefined' ? FIRE_BURN_DIAG_INNER_R_FRAC : 0.28;
+    return Math.max(ts * 0.06, bodyR * diagFrac);
+  }
+  return playerBurnFireDiagOffsetWorld(entity);
 }
 
 function playerFireOverlayWorldSizePx(player) {
@@ -1421,7 +1655,454 @@ function fireCollisionEntitiesForGame() {
       if (a && !a._died) out.push(a);
     }
   }
+  const map = game.map;
+  const snails = map && map.snails;
+  if (snails && snails.length) {
+    for (let s = 0; s < snails.length; s++) {
+      const sn = snails[s];
+      if (!sn || sn._eatPull || sn._dead || sn._died) continue;
+      if (sn.health != null && !(sn.health > 0)) continue;
+      out.push(sn);
+    }
+  }
   return out;
+}
+
+function fireRotateDirForVenom(dirX, dirY, angleRad) {
+  const mag = Math.hypot(dirX, dirY) || 1;
+  const nx = dirX / mag;
+  const ny = dirY / mag;
+  const c = Math.cos(angleRad);
+  const s = Math.sin(angleRad);
+  return { x: nx * c - ny * s, y: nx * s + ny * c };
+}
+
+function playerUsesHoldCobraVenomAbility(animal) {
+  return animal === 'cobra';
+}
+
+function playerCobraVenomAbilityActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'cobra_venom');
+}
+
+function getCobraVenomDrawState(fx, nowMs) {
+  if (!fx || fx.type !== 'cobra_venom') return { retract: 0, abilityShow: 0 };
+  const elapsed = nowMs - fx.phaseStartMs;
+  const tuckMs = COBRA_VENOM_TUCK_MS;
+  if (fx.phase === 'tuck_in') {
+    const t = Math.min(1, elapsed / tuckMs);
+    return { retract: smoothstep01(t), abilityShow: 0 };
+  }
+  if (fx.phase === 'spitting') return { retract: 1, abilityShow: 1 };
+  if (fx.phase === 'tuck_out') {
+    const t = Math.min(1, elapsed / tuckMs);
+    return { retract: 1 - smoothstep01(t), abilityShow: 0 };
+  }
+  return { retract: 0, abilityShow: 0 };
+}
+
+function playerCobraVenomAbilitySpeedMult(player) {
+  return playerCobraVenomAbilityActive(player) ? COBRA_VENOM_HOLD_SPEED_MULT : 1;
+}
+
+function drawCobraVenomBodyAndHead(ctx, bodyImg, headImg, x, y, w, h, retract) {
+  CobraVenomBodyImage.load();
+  CobraVenomHeadImage.load();
+  const t = Math.max(0, Math.min(1, retract));
+  const ref = COBRA_VENOM_LAYOUT_REF;
+  const sW = w / ref;
+  const sH = h / ref;
+  const body = bodyImg && bodyImg.complete && bodyImg.naturalWidth > 0 ? bodyImg : null;
+  if (body) {
+    ctx.drawImage(body, x, y, w, h);
+  }
+  const head = headImg && headImg.complete && headImg.naturalWidth > 0 ? headImg : null;
+  if (!head) return;
+  const hw = COBRA_VENOM_HEAD_REF_W * sW;
+  const hh = COBRA_VENOM_HEAD_REF_H * sH;
+  const hx = x + (w - hw) * 0.5;
+  const slide = COBRA_VENOM_HEAD_SLIDE_REF_PX * sH * t;
+  const hy = y + h - hh - slide;
+  ctx.drawImage(head, hx, hy, hw, hh);
+}
+
+function drawCobraVenomAbilitySprite(ctx, sprite, abilityImg, x, y, w, h, fx, nowMs) {
+  const st = getCobraVenomDrawState(fx, nowMs);
+  CobraVenomBodyImage.load();
+  CobraVenomHeadImage.load();
+  const bodyImg = CobraVenomBodyImage.get();
+  const headImg = CobraVenomHeadImage.get();
+  if (st.abilityShow >= 1 && abilityImg && abilityImg.complete && abilityImg.naturalWidth > 0) {
+    ctx.drawImage(abilityImg, x, y, w, h);
+    return;
+  }
+  drawCobraVenomBodyAndHead(ctx, bodyImg, headImg, x, y, w, h, st.retract);
+}
+
+function cobraVenomGroundLifetimeMs() {
+  return COBRA_VENOM_GROUND_MS + COBRA_VENOM_GROUND_SHRINK_MS;
+}
+
+function cobraVenomGroundSizeScale(v, nowMs) {
+  if (!v || v.phase !== 'ground') return 1;
+  const now = nowMs != null ? nowMs : performance.now();
+  const elapsed = now - (v.landedAtMs != null ? v.landedAtMs : now);
+  if (elapsed < COBRA_VENOM_GROUND_MS) return 1;
+  const shrinkT = Math.min(1, (elapsed - COBRA_VENOM_GROUND_MS) / COBRA_VENOM_GROUND_SHRINK_MS);
+  return 1 - smoothstep01(shrinkT);
+}
+
+function cobraVenomDrawLayerMatches(v, drawLayer) {
+  const elevated = !!(v && v.onHillOrRock && v.phase === 'ground');
+  if (drawLayer === 'elevatedGround') return elevated;
+  if (drawLayer === 'underFood') return !elevated;
+  return true;
+}
+
+function startCobraVenomCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + COBRA_VENOM_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = COBRA_VENOM_COOLDOWN_MS;
+  player.abilityCooldown = COBRA_VENOM_COOLDOWN_MS / 1000;
+}
+
+function cobraVenomProjectileLand(v, nowMs, map) {
+  const now = nowMs != null ? nowMs : performance.now();
+  v.phase = 'ground';
+  v.landedAtMs = now;
+  v._speed = 0;
+  v.onHillOrRock = !!(
+    map &&
+    typeof map.isPointOnHillOrRock === 'function' &&
+    map.isPointOnHillOrRock(v.x, v.y, true)
+  );
+}
+
+function trySpawnCobraVenomVolley(map, player, nowMs) {
+  if (!map || !player) return;
+  showPlayerChatBubble(COBRA_VENOM_CAST_CHAT);
+  const mouth = typeof playerMouthWorldPos === 'function' ? playerMouthWorldPos(player) : null;
+  if (!mouth) return;
+  const ts = map.tileSize;
+  const travelTiles = playerDragonFireTravelTiles(player) * COBRA_VENOM_TRAVEL_MULT;
+  const travelPx = travelTiles * ts;
+  const spread = (COBRA_VENOM_SPREAD_DEG * Math.PI) / 180;
+  const cruise =
+    (travelPx /
+      Math.max(0.08, typeof FIRE_LAUNCH_FLIGHT_MS !== 'undefined' ? FIRE_LAUNCH_FLIGHT_MS / 1000 : 0.52)) *
+    COBRA_VENOM_FLIGHT_SPEED_MULT;
+  if (!map.venomProjectiles) map.venomProjectiles = [];
+  if (map._nextVenomId == null) map._nextVenomId = 1;
+  const dirs = [
+    fireRotateDirForVenom(mouth.dirX, mouth.dirY, -spread),
+    fireRotateDirForVenom(mouth.dirX, mouth.dirY, spread)
+  ];
+  const now = nowMs != null ? nowMs : performance.now();
+  for (let d = 0; d < dirs.length; d++) {
+    const dir = dirs[d];
+    const venom = {
+      id: map._nextVenomId++,
+      active: true,
+      phase: 'flight',
+      x: mouth.x,
+      y: mouth.y,
+      fromX: mouth.x,
+      fromY: mouth.y,
+      targetX: mouth.x + dir.x * travelPx,
+      targetY: mouth.y + dir.y * travelPx,
+      _travelPx: travelPx,
+      _dirX: dir.x,
+      _dirY: dir.y,
+      _dist: 0,
+      _speed: cruise * 0.72,
+      _cruiseSpeed: cruise,
+      _lastMs: now,
+      shooterRef: player,
+      rWorld: ts * 0.32
+    };
+    if (typeof projectileApplyShooterMomentum === 'function') {
+      const flightSec =
+        (typeof FIRE_LAUNCH_FLIGHT_MS !== 'undefined' ? FIRE_LAUNCH_FLIGHT_MS : 520) / 1000;
+      projectileApplyShooterMomentum(venom, player, dir.x, dir.y, {
+        flightSec,
+        travelPxKey: '_travelPx',
+        cruiseKey: '_cruiseSpeed',
+        speedKey: '_speed',
+        speedStartRatio: 0.72,
+        retarget: true
+      });
+    }
+    map.venomProjectiles.push(venom);
+  }
+}
+
+function updateMapVenomProjectiles(map, nowMs) {
+  if (!map || !map.venomProjectiles || !map.venomProjectiles.length) return;
+  const list = map.venomProjectiles;
+  const now = nowMs != null ? nowMs : performance.now();
+  const flightMs = typeof FIRE_LAUNCH_FLIGHT_MS !== 'undefined' ? FIRE_LAUNCH_FLIGHT_MS : 520;
+  const decelStart = typeof FIRE_LAUNCH_DECEL_START !== 'undefined' ? FIRE_LAUNCH_DECEL_START : 0.78;
+  const decelTau = typeof FIRE_LAUNCH_DECEL_TAU_SEC !== 'undefined' ? FIRE_LAUNCH_DECEL_TAU_SEC : 0.22;
+  const stopSpd = typeof FIRE_LAUNCH_STOP_SPEED !== 'undefined' ? FIRE_LAUNCH_STOP_SPEED : 8;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const v = list[i];
+    if (!v || !v.active) {
+      list.splice(i, 1);
+      continue;
+    }
+    if (v.phase === 'ground') {
+      const elapsed = now - (v.landedAtMs != null ? v.landedAtMs : now);
+      if (elapsed >= cobraVenomGroundLifetimeMs()) {
+        list.splice(i, 1);
+      }
+      continue;
+    }
+    if (v.phase !== 'flight') {
+      list.splice(i, 1);
+      continue;
+    }
+    const dt = Math.min(0.05, Math.max(0, (now - (v._lastMs != null ? v._lastMs : now)) / 1000));
+    v._lastMs = now;
+    const travelPx =
+      v._travelPx > 0 ? v._travelPx : Math.hypot(v.targetX - v.fromX, v.targetY - v.fromY);
+    const cruise = v._cruiseSpeed > 0 ? v._cruiseSpeed : travelPx / Math.max(0.08, flightMs / 1000);
+    if (v._speed == null) v._speed = cruise * 0.55;
+    if (v._dist == null) v._dist = 0;
+    if (v._dirX == null || v._dirY == null) {
+      const mag = travelPx || 1;
+      v._dirX = (v.targetX - v.fromX) / mag;
+      v._dirY = (v.targetY - v.fromY) / mag;
+    }
+    if (v._dist < travelPx * decelStart) {
+      const accel = cruise / 0.08;
+      v._speed = Math.min(cruise, v._speed + accel * dt);
+    } else {
+      v._speed *= Math.exp(-dt / decelTau);
+    }
+    const step = v._speed * dt;
+    const carryVx = v._carryVx || 0;
+    const carryVy = v._carryVy || 0;
+    if (step > 0) {
+      v._dist += step;
+      v.x += v._dirX * step + carryVx * dt;
+      v.y += v._dirY * step + carryVy * dt;
+    } else if (carryVx !== 0 || carryVy !== 0) {
+      v.x += carryVx * dt;
+      v.y += carryVy * dt;
+    }
+    const nearlyStopped = v._speed <= stopSpd && v._dist >= travelPx * 0.5;
+    const coastedFar = v._dist >= travelPx * 1.18 && v._speed <= cruise * 0.2;
+    if (nearlyStopped || coastedFar) {
+      cobraVenomProjectileLand(v, now, map);
+    }
+  }
+}
+
+function processVenomProjectileEntityCollisions(map, nowMs, entities) {
+  if (!map || !map.venomProjectiles || !map.venomProjectiles.length || !entities || !entities.length) {
+    return;
+  }
+  const list = map.venomProjectiles;
+  const now = nowMs != null ? nowMs : performance.now();
+  const ts = map.tileSize;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const v = list[i];
+    if (!v || !v.active || v.phase !== 'flight') continue;
+    const vr = v.rWorld > 0 ? v.rWorld : ts * 0.32;
+    for (let e = 0; e < entities.length; e++) {
+      const ent = entities[e];
+      if (!ent || ent._died) continue;
+      if (ent === v.shooterRef) continue;
+      if (entityPoisonImmune(ent)) continue;
+      let er = 0;
+      if (ent._isOceanSnail && typeof snailCollisionRadiusPx === 'function') {
+        er = snailCollisionRadiusPx(ts);
+      } else if (typeof foodPlayerBodyRadiusWorld === 'function') {
+        er = foodPlayerBodyRadiusWorld(ent, ts);
+      }
+      if (!(er > 0)) er = ts * 0.45;
+      const dx = ent.x - v.x;
+      const dy = ent.y - v.y;
+      if (dx * dx + dy * dy > (vr + er * 0.94) * (vr + er * 0.94)) continue;
+      const dmg = COBRA_VENOM_DAMAGE;
+      if (ent._isOceanSnail && typeof snailTakeDamage === 'function') {
+        snailTakeDamage(ent, dmg, now, v.shooterRef || null);
+      } else if (ent.health != null && ent.maxHealth != null) {
+        const prev = ent.health;
+        ent.health = Math.max(0, ent.health - dmg);
+        const lost = prev - ent.health;
+        if (lost > 1e-4 && ent === game.player) playerNotifyHealthDamage(ent, lost);
+      }
+      entityApplyPoison(ent, now, COBRA_VENOM_POISON_MS);
+      v.active = false;
+      list.splice(i, 1);
+      break;
+    }
+  }
+}
+
+const COBRA_VENOM_DROP_DIAM_TILES = 0.72;
+const COBRA_VENOM_RING_THICK_SCREEN_MULT = 1.15;
+const COBRA_VENOM_GROUND_PULSE_HZ = 0.42;
+const COBRA_VENOM_GROUND_PULSE_SIZE = 0.055;
+
+function drawMapVenomProjectiles(ctx, map, camera, timeSec, left, top, right, bottom, drawLayer) {
+  if (!map || !map.venomProjectiles || !map.venomProjectiles.length) return;
+  if (typeof FoodImages === 'undefined') return;
+  FoodImages.request('water_drop');
+  const img = FoodImages.get('water_drop');
+  if (!img || !img.complete || img.naturalWidth <= 0) return;
+  const scale = camera.scale;
+  const ts = map.tileSize;
+  const nowMs = performance.now();
+  const baseDropD = ts * COBRA_VENOM_DROP_DIAM_TILES;
+  const ringExtra = Math.max(1.5, ts * 0.08 * COBRA_VENOM_RING_THICK_SCREEN_MULT * scale);
+  for (let i = 0; i < map.venomProjectiles.length; i++) {
+    const v = map.venomProjectiles[i];
+    if (!v || !v.active || (v.phase !== 'flight' && v.phase !== 'ground')) continue;
+    if (!cobraVenomDrawLayerMatches(v, drawLayer || 'all')) continue;
+    const groundScale = cobraVenomGroundSizeScale(v, nowMs);
+    if (v.phase === 'ground' && groundScale <= 0.001) continue;
+    let dropD = baseDropD * groundScale;
+    if (v.phase === 'ground') {
+      const phaseGround = (v.x || 0) * 0.013 + (v.y || 0) * 0.01;
+      const wob = Math.sin(timeSec * COBRA_VENOM_GROUND_PULSE_HZ * Math.PI * 2 + phaseGround);
+      dropD *= 1 + COBRA_VENOM_GROUND_PULSE_SIZE * wob;
+    }
+    const outerPad = (dropD * 0.55 * scale + ringExtra) / scale;
+    if (v.x + outerPad < left || v.x - outerPad > right || v.y + outerPad < top || v.y - outerPad > bottom) {
+      continue;
+    }
+    const sx = (v.x - camera.x) * scale + ctx.canvas.width / 2;
+    const sy = (v.y - camera.y) * scale + ctx.canvas.height / 2;
+    const drawW = dropD * scale;
+    const drawH = dropD * scale;
+    const phase = (v.x || 0) * 0.013 + (v.y || 0) * 0.01;
+    const blink = poisonPulseBlend(timeSec, phase);
+    const visAlpha =
+      POISON_AURA_BLINK_ALPHA_MIN +
+      (POISON_AURA_BLINK_ALPHA_MAX - POISON_AURA_BLINK_ALPHA_MIN) * blink;
+    const bodyR = Math.max(drawW, drawH) * 0.42;
+    const outerR = bodyR + ringExtra;
+    ctx.drawImage(img, sx - drawW / 2, sy - drawH / 2, drawW, drawH);
+
+    ctx.save();
+    ctx.globalAlpha *= visAlpha;
+    ctx.fillStyle = POISON_AURA_RING_COLOR;
+    ctx.beginPath();
+    ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+    ctx.arc(sx, sy, bodyR, 0, Math.PI * 2, true);
+    ctx.fill('evenodd');
+    ctx.restore();
+
+    const maskFillAlpha = Math.min(1, COBRA_VENOM_MASK_ALPHA_PEAK * visAlpha * 1.22);
+    ctx.save();
+    ctx.beginPath();
+    ctx.arc(sx, sy, outerR, 0, Math.PI * 2);
+    ctx.clip();
+    ctx.globalCompositeOperation = 'source-atop';
+    ctx.fillStyle = 'rgba(117, 238, 8, ' + maskFillAlpha + ')';
+    ctx.fillRect(sx - outerR * 1.1, sy - outerR * 1.1, outerR * 2.2, outerR * 2.2);
+    ctx.restore();
+  }
+}
+
+function stopCobraVenomAbility(player, nowMs, startCooldown) {
+  if (!player || !playerCobraVenomAbilityActive(player)) return;
+  const fx = player._abilityFx;
+  fx.phase = 'tuck_out';
+  fx.phaseStartMs = nowMs != null ? nowMs : performance.now();
+  fx._pendingCooldown = !!startCooldown;
+}
+
+function finishCobraVenomIfTuckDone(player, nowMs) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== 'cobra_venom' || fx.phase !== 'tuck_out') return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (now - fx.phaseStartMs < COBRA_VENOM_TUCK_MS) return;
+  const cd = fx._pendingCooldown;
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (!player._cobraVenomBlockedUntilRelease) player._skipDiveUntilRmbRelease = false;
+  if (cd) startCobraVenomCooldown(player, now);
+}
+
+function updateCobraVenomAbilityState(nowMs) {
+  const player = game.player;
+  if (!player || player._died || isDeathSpectating()) return;
+  if (!playerUsesHoldCobraVenomAbility(player.animal)) return;
+  if (!playerCobraVenomAbilityActive(player) && !playerAbilityInputHeld()) {
+    player._cobraVenomBlockedUntilRelease = false;
+  }
+  finishCobraVenomIfTuckDone(player, nowMs);
+
+  if (playerCobraVenomAbilityActive(player)) {
+    const fx = player._abilityFx;
+    const now = nowMs != null ? nowMs : performance.now();
+
+    if (playerClimateBlocksHoldInput(player, now)) {
+      playerInterruptHoldAbilitiesForClimate(player, now);
+      return;
+    }
+
+    if (fx.phase === 'tuck_in') {
+      if (!playerAbilityInputHeld()) {
+        stopCobraVenomAbility(player, now, false);
+        return;
+      }
+      if (now - fx.phaseStartMs >= COBRA_VENOM_TUCK_MS) {
+        fx.phase = 'spitting';
+        fx.phaseStartMs = now;
+        fx.nextVolleyMs = now;
+        fx.volleysDone = 0;
+      }
+      return;
+    }
+
+    if (fx.phase === 'spitting') {
+      if (
+        fx.volleysDone >= COBRA_VENOM_MAX_VOLLEYS ||
+        !playerAbilityInputHeld()
+      ) {
+        stopCobraVenomAbility(player, now, true);
+        return;
+      }
+      if (fx.nextVolleyMs != null && now >= fx.nextVolleyMs && fx.volleysDone < COBRA_VENOM_MAX_VOLLEYS) {
+        trySpawnCobraVenomVolley(game.map, player, now);
+        fx.volleysDone = (fx.volleysDone | 0) + 1;
+        fx.nextVolleyMs = now + COBRA_VENOM_VOLLEY_INTERVAL_MS;
+      }
+      return;
+    }
+
+    if (fx.phase === 'tuck_out') {
+      return;
+    }
+  }
+
+  if (
+    playerAbilityInputHeld() &&
+    !player._cobraVenomBlockedUntilRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
+    playerCanUseAbility() &&
+    !abilityInputDelayBlocksAction(nowMs)
+  ) {
+    AbilityImages.load(COBRA_VENOM_ABILITY_IMAGE);
+    CobraVenomBodyImage.load();
+    CobraVenomHeadImage.load();
+    const n = nowMs != null ? nowMs : performance.now();
+    playerInterruptLeftClickDash(player);
+    player._abilityFx = {
+      type: 'cobra_venom',
+      phase: 'tuck_in',
+      phaseStartMs: n,
+      volleysDone: 0,
+      nextVolleyMs: null
+    };
+    player.abilityActive = true;
+    player._skipDiveUntilRmbRelease = true;
+  }
 }
 
 const DEATH_XP_KEEP_FRAC = 0.3;
@@ -1583,7 +2264,7 @@ function playerStartBurnFx(player, fromX, fromY, fromSize, hideFireId, nowMs) {
     startMs: nowMs,
     fromX: fromX,
     fromY: fromY,
-    fromSize: fromSize > 0 ? fromSize : playerFireOverlayWorldSizePx(player),
+    fromSize: fromSize > 0 ? fromSize : entityFireOverlayWorldSizePx(player),
     hideFireId: hideFireId != null ? hideFireId : null
   };
 }
@@ -1597,6 +2278,9 @@ function playerIgnite(player, nowMs, source) {
   player._burnExtinguishOnNextTick = false;
   if (activeBurn) {
     if (nowMs >= player._burnUntilMs) player._burnUntilMs = nowMs + BURN_DURATION_MS;
+    if (playerIsInHoldAbilityOrDive(player, nowMs)) {
+      playerInterruptHoldAbilitiesForClimate(player, nowMs);
+    }
     return;
   }
   player._burnUntilMs = nowMs + BURN_DURATION_MS;
@@ -1612,12 +2296,18 @@ function playerIgnite(player, nowMs, source) {
       nowMs
     );
   } else {
-    playerStartBurnFx(player, player.x, player.y, playerFireOverlayWorldSizePx(player), null, nowMs);
+    playerStartBurnFx(player, player.x, player.y, entityFireOverlayWorldSizePx(player), null, nowMs);
+  }
+  if (!player._isOceanSnail) {
+    playerInterruptHoldAbilitiesForClimate(player, nowMs);
+  } else if (typeof snailConfigureBurnAfterIgnite === 'function') {
+    snailConfigureBurnAfterIgnite(player, nowMs);
   }
 }
 
 function playerClearBurnState(player) {
   if (!player) return;
+  player._arcticClimateBurn = false;
   player._burning = false;
   player._burnUntilMs = 0;
   player._burnNextTickMs = null;
@@ -1630,11 +2320,13 @@ function playerClearBurnState(player) {
 function playerExtinguishBurn(player, nowMs) {
   if (!player) return;
   const hadFx = !!(player._burnFx && player._burnFx.phase !== 'fade');
+  player._arcticClimateBurn = false;
   playerClearBurnState(player);
   if (hadFx) {
     player._burnFx.phase = 'fade';
     player._burnFx.startMs = nowMs != null ? nowMs : performance.now();
     player._burnFx.hideFireId = null;
+    player._burnFx.fadeSize = entityFireOverlayWorldSizePx(player);
   }
 }
 
@@ -1646,12 +2338,12 @@ function playerNotifyBurnWaterDropConsumed(player) {
   }
 }
 
-function getPlayerBurnFxDrawState(player, nowMs) {
-  const fx = player && player._burnFx;
+function getEntityBurnFxDrawState(entity, nowMs) {
+  const fx = entity && entity._burnFx;
   if (!fx) return null;
-  const destSize = playerFireOverlayWorldSizePx(player);
-  const destX = player.x;
-  const destY = player.y;
+  const destSize = entityFireOverlayWorldSizePx(entity);
+  const destX = entity.x;
+  const destY = entity.y;
   if (fx.phase === 'attach') {
     const t = Math.min(1, (nowMs - fx.startMs) / FIRE_ATTACH_MS);
     const e = 1 - Math.pow(1 - t, 3);
@@ -1668,25 +2360,39 @@ function getPlayerBurnFxDrawState(player, nowMs) {
     };
   }
   if (fx.phase === 'fade') {
-    const t = Math.min(1, (nowMs - fx.startMs) / FIRE_FADE_MS);
-    const e = t * t;
-    if (t >= 1) {
-      player._burnFx = null;
+    const shrinkMs = typeof DEATH_SHRINK_MS !== 'undefined' ? DEATH_SHRINK_MS : 220;
+    const disappearMs = typeof DEATH_DISAPPEAR_MS !== 'undefined' ? DEATH_DISAPPEAR_MS : 50;
+    const endMult = typeof DEATH_SHRINK_END_MULT !== 'undefined' ? DEATH_SHRINK_END_MULT : 0.28;
+    const fromSize = fx.fadeSize != null && fx.fadeSize > 0 ? fx.fadeSize : destSize;
+    const elapsed = nowMs - fx.startMs;
+    if (elapsed >= shrinkMs + disappearMs) {
+      entity._burnFx = null;
       return null;
     }
-    return {
-      x: destX,
-      y: destY,
-      size: destSize,
-      alpha: FIRE_OVERLAY_ALPHA * (1 - e)
-    };
+    if (elapsed < shrinkMs) {
+      const t = Math.max(0, Math.min(1, elapsed / shrinkMs));
+      const size = fromSize + (fromSize * endMult - fromSize) * t;
+      return { x: destX, y: destY, size, alpha: FIRE_OVERLAY_ALPHA };
+    }
+    const fadeElapsed = elapsed - shrinkMs;
+    const size = fromSize * endMult;
+    const alpha = FIRE_OVERLAY_ALPHA * (1 - fadeElapsed / disappearMs);
+    if (alpha <= 0.01) {
+      entity._burnFx = null;
+      return null;
+    }
+    return { x: destX, y: destY, size, alpha };
   }
   return { x: destX, y: destY, size: destSize, alpha: FIRE_OVERLAY_ALPHA };
 }
 
-function drawPlayerBurnFx(ctx, player, camera, timeSec, nowMs) {
-  if (!ctx || !player || !camera) return;
-  const st = getPlayerBurnFxDrawState(player, nowMs != null ? nowMs : performance.now());
+function getPlayerBurnFxDrawState(player, nowMs) {
+  return getEntityBurnFxDrawState(player, nowMs);
+}
+
+function drawEntityBurnFx(ctx, entity, camera, timeSec, nowMs) {
+  if (!ctx || !entity || !camera) return;
+  const st = getEntityBurnFxDrawState(entity, nowMs != null ? nowMs : performance.now());
   if (!st) return;
   const img = typeof TileTextures !== 'undefined' ? TileTextures.fire : null;
   if (!img || typeof drawFireSprite !== 'function') return;
@@ -1695,11 +2401,15 @@ function drawPlayerBurnFx(ctx, player, camera, timeSec, nowMs) {
   const cy = (st.y - camera.y) * scale + ctx.canvas.height / 2;
   const fireH = st.size * scale;
   const fireW = fireSpriteWidthFromHeight(fireH);
-  const diagOff = playerBurnFireDiagOffsetWorld(player) * scale;
-  const deathAlpha = player._died && player._deathDrawAlpha != null ? player._deathDrawAlpha : 1;
+  const diagOff = entityBurnFireDiagOffsetWorld(entity) * scale;
+  const deathAlpha = entity._died && entity._deathDrawAlpha != null ? entity._deathDrawAlpha : 1;
   const alpha = st.alpha * deathAlpha;
   drawFireSprite(ctx, img, cx - diagOff, cy - diagOff, fireW, fireH, timeSec, alpha, 0, false);
   drawFireSprite(ctx, img, cx + diagOff, cy + diagOff, fireW, fireH, timeSec, alpha, 0, false);
+}
+
+function drawPlayerBurnFx(ctx, player, camera, timeSec, nowMs) {
+  drawEntityBurnFx(ctx, player, camera, timeSec, nowMs);
 }
 
 function playerIncomingDamageMult(player, nowMs) {
@@ -1894,9 +2604,17 @@ function ensurePlayerHealthHud(player) {
   return player._healthHud;
 }
 
-function playerIsHealthRegening(player) {
+function playerIsHealthRegening(player, nowMs) {
   if (!player || player._died || !(player.maxHealth > 0)) return false;
   if (player.health >= player.maxHealth - 0.02) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (
+    playerIsArcticFrozen(player, now) ||
+    playerIsStunned(player, now) ||
+    playerIsArcticLandBurning(player, now)
+  ) {
+    return false;
+  }
   if (playerIsOnHealingStone(player)) return true;
   if (player._lavaDrainRemaining > 0) return false;
   if (playerIsBurning(player) || playerTakesLavaDamage(player, game.map)) return false;
@@ -1922,7 +2640,7 @@ function updatePlayerHealthBarFill(player, nowMs) {
   }
   const locked = ch._lockTargetUntilMs != null && now < ch._lockTargetUntilMs;
   /** Regen tracks HP 1:1 like ocean-on-land water, not a chunk ease. */
-  if (!locked && playerIsHealthRegening(player)) {
+  if (!locked && playerIsHealthRegening(player, now)) {
     ch.value = target;
     ch.from = target;
     ch.target = target;
@@ -2036,25 +2754,179 @@ function entityPoisonAuraAlpha(entity, timeSec, nowMs) {
   );
 }
 
-function poisonHealthDrainPerSec(maxHealth) {
+function entityPoisonContourColor(baseColor, entity, timeSec, nowMs) {
+  if (!entityIsPoisoned(entity, nowMs)) return baseColor;
+  return POISON_AURA_RING_COLOR;
+}
+
+function poisonHealthDrainPerSecForDuration(maxHealth, durationMs) {
   const maxH = maxHealth > 0 ? maxHealth : 5;
-  return (maxH * POISON_DRAIN_MAX_HP_FRAC) / (POISON_DURATION_MS / 1000);
+  const dur = durationMs != null && durationMs > 0 ? durationMs : POISON_DURATION_MS;
+  return (maxH * POISON_DRAIN_MAX_HP_FRAC) / (dur / 1000);
+}
+
+function playerHoldStyleAbilityActive(player, nowMs) {
+  if (!player) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return (
+    playerChargeAbilityActive(player) ||
+    playerInflateAbilityActive(player) ||
+    playerShellAbilityActive(player) ||
+    playerSpiderWebAbilityActive(player) ||
+    playerCobraVenomAbilityActive(player) ||
+    playerYetiHoldActive(player) ||
+    !!player._moleDigging
+  );
+}
+
+function playerIsInHoldAbilityOrDive(player, nowMs) {
+  return !!(
+    player &&
+    (playerHoldStyleAbilityActive(player, nowMs) ||
+      player.diving ||
+      playerExtraBoostActive(player) ||
+      playerRoarAbilityLocksMove(player) ||
+      playerYetiFreezeWaveLocksMove(player))
+  );
+}
+
+function playerInterruptHoldAbilities(player, nowMs, opts) {
+  if (!player) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  const startCooldown = !!(opts && opts.startCooldown);
+  const hadHold =
+    playerHoldStyleAbilityActive(player, now) ||
+    !!player.diving ||
+    playerExtraBoostActive(player);
+  if (!hadHold) return;
+
+  if (playerExtraBoostActive(player)) finishExtraBoostAbility(player, now, startCooldown);
+
+  if (playerSpiderWebAbilityActive(player)) {
+    stopSpiderWebAbility(player, now, startCooldown);
+    if (startCooldown) player._webBlockedUntilRmbRelease = true;
+  }
+
+  if (playerRoarAbilityLocksMove(player)) finishRoarAbility(player, now, startCooldown);
+
+  if (playerCobraVenomAbilityActive(player)) {
+    stopCobraVenomAbility(player, now, startCooldown);
+    if (startCooldown) player._cobraVenomBlockedUntilRelease = true;
+  }
+
+  if (playerYetiHoldActive(player)) {
+    if (startCooldown) finishYetiHoldAndCast(player, now);
+    else stopYetiHoldWithoutCast(player, now);
+    if (startCooldown) player._yetiBlockedUntilRelease = true;
+  }
+
+  if (playerChargeAbilityActive(player)) {
+    stopChargeAbility(player, now, startCooldown);
+    if (startCooldown) player._chargeBlockedUntilRmbRelease = true;
+  }
+
+  if (playerInflateAbilityActive(player)) {
+    if (startCooldown) {
+      const scale = getPlayerInflateScale(player, now);
+      beginInflateDeflate(player, now, scale, true);
+      if (player._abilityFx) player._abilityFx._climateInterruptCooldown = true;
+    } else {
+      stopInflateAbility(player, now, false);
+    }
+  }
+
+  if (playerShellAbilityActive(player)) {
+    beginShellTuckOut(player, now, true);
+    if (startCooldown) {
+      player._abilityCooldownUntilMs = now + CHARGE_ABILITY_COOLDOWN_MS;
+      player._abilityCooldownTotalMs = CHARGE_ABILITY_COOLDOWN_MS;
+      player.abilityCooldown = CHARGE_ABILITY_COOLDOWN_MS / 1000;
+    }
+  }
+
+  if (player.diving) {
+    if (player._moleDigging) {
+      playerStopDive(
+        player,
+        now,
+        startCooldown ? { blockUntilRelease: true } : { interruptHold: true }
+      );
+      if (startCooldown) player._digBlockedUntilRelease = true;
+    } else {
+      playerStopDive(player, now);
+    }
+  }
+
+  game._abilityInputPendingFireMs = null;
+  player._skipDiveUntilRmbRelease = false;
+  player._diveHoldResume = false;
+  if (!startCooldown) {
+    player._chargeBlockedUntilRmbRelease = false;
+    player._inflateBlockedUntilRelease = false;
+    player._shellBlockedUntilRelease = false;
+    player._digBlockedUntilRelease = false;
+    player._webBlockedUntilRmbRelease = false;
+  }
+}
+
+function playerInterruptHoldAbilitiesForClimate(player, nowMs) {
+  playerInterruptHoldAbilities(player, nowMs, { startCooldown: true });
+}
+
+function playerIsStunned(entity, nowMs) {
+  if (!entity || entity._died) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return entity._stunUntilMs != null && now < entity._stunUntilMs;
+}
+
+function updateEntityStunTimer(entity, nowMs) {
+  if (!entity) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (entity._stunUntilMs != null && now >= entity._stunUntilMs) {
+    entity._stunUntilMs = null;
+    entity.stunned = 0;
+  } else if (playerIsStunned(entity, now)) {
+    entity.stunned = 1;
+  }
+}
+
+/** While frozen or stunned, other stun/freeze abilities (not snowballs) cannot affect this entity. */
+function entityImmuneToStunFreezeCcAbilities(entity, nowMs) {
+  return playerIsArcticFrozen(entity, nowMs) || playerIsStunned(entity, nowMs);
+}
+
+function playerCcBlocksAbilityAndDive(player, nowMs) {
+  if (!player || player._died) return false;
+  return (
+    playerIsBurning(player) || playerIsArcticFrozen(player, nowMs) || playerIsStunned(player, nowMs)
+  );
+}
+
+function playerClimateBlocksHoldInput(player, nowMs) {
+  return playerCcBlocksAbilityAndDive(player, nowMs);
+}
+
+function playerShouldInterruptHoldAbilitiesForClimate(player, nowMs) {
+  return playerClimateBlocksHoldInput(player, nowMs);
+}
+
+function playerShouldInterruptHoldAbilitiesForLowWater(player) {
+  if (!player) return false;
+  return playerUsesWaterSystem(player) && player.water <= WATER_LOW_THRESHOLD;
 }
 
 function playerInterruptAbilitiesForPoison(player, nowMs) {
   if (!player || !playerIsPoisoned(player, nowMs)) return;
-  const now = nowMs != null ? nowMs : performance.now();
-  if (playerSpiderWebAbilityActive(player)) stopSpiderWebAbility(player, now, false);
-  if (playerChargeAbilityActive(player)) stopChargeAbility(player, now, false);
-  if (playerInflateAbilityActive(player)) stopInflateAbility(player, now, false);
-  if (playerShellAbilityActive(player)) beginShellTuckOut(player, now, true);
+  playerInterruptHoldAbilities(player, nowMs);
 }
 
-function entityApplyPoison(entity, nowMs) {
+function entityApplyPoison(entity, nowMs, durationMs) {
   if (!entity || entity._died || entityPoisonImmune(entity)) return false;
   const now = nowMs != null ? nowMs : performance.now();
-  entity._poisonUntilMs = now + POISON_DURATION_MS;
+  const dur = durationMs != null && durationMs > 0 ? durationMs : POISON_DURATION_MS;
+  entity._poisonUntilMs = now + dur;
   entity.poisoned = 1;
+  entity._poisonDrainPerSec = poisonHealthDrainPerSecForDuration(entity.maxHealth, dur);
   if (entity === game.player) playerInterruptAbilitiesForPoison(entity, now);
   return true;
 }
@@ -2065,6 +2937,7 @@ function updateEntityPoisonTimers(entity, nowMs) {
   if (entity._poisonUntilMs != null && now >= entity._poisonUntilMs) {
     entity._poisonUntilMs = null;
     entity.poisoned = 0;
+    entity._poisonDrainPerSec = null;
   }
 }
 
@@ -2073,6 +2946,10 @@ function entityBeginCobwebTrapPoison(entity, nowMs) {
   const now = nowMs != null ? nowMs : performance.now();
   entity._poisonUntilMs = now + 60000;
   entity.poisoned = 1;
+  entity._poisonDrainPerSec = poisonHealthDrainPerSecForDuration(
+    entity.maxHealth,
+    COBWEB_PREY_POISON_DURATION_MS
+  );
   if (entity === game.player) playerInterruptAbilitiesForPoison(entity, now);
   return true;
 }
@@ -2091,6 +2968,10 @@ function schedulePoisonAfterCobwebRelease(entity, prey, nowMs) {
   const now = nowMs != null ? nowMs : performance.now();
   entity._poisonUntilMs = now + COBWEB_PREY_POISON_TAIL_AFTER_RELEASE_MS;
   entity.poisoned = 1;
+  entity._poisonDrainPerSec = poisonHealthDrainPerSecForDuration(
+    entity.maxHealth,
+    COBWEB_PREY_POISON_DURATION_MS
+  );
 }
 
 function updateCobwebPreyPoison(entity, prey, nowMs) {
@@ -2130,7 +3011,7 @@ function drawPoisonContactAuraMask(
   alpha
 ) {
   if (alpha <= 0.001) return;
-  const auraOuterRadius = greenOuterRadius + ringThickness;
+  const auraOuterRadius = greenOuterRadius;
   ctx.save();
   ctx.globalAlpha *= Math.min(1, alpha * 1.22);
   ctx.beginPath();
@@ -2142,6 +3023,524 @@ function drawPoisonContactAuraMask(
   ctx.fillStyle = POISON_AURA_MASK_RGBA;
   ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
   ctx.restore();
+}
+
+function drawClimateContactAuraMask(
+  ctx,
+  greenOuterRadius,
+  ringThickness,
+  imgOffsetX,
+  imgOffsetY,
+  drawW,
+  drawH,
+  alpha,
+  rgba
+) {
+  if (alpha <= 0.001) return;
+  const auraOuterRadius = greenOuterRadius + ringThickness;
+  ctx.save();
+  ctx.globalAlpha *= Math.min(1, alpha * 1.22);
+  ctx.beginPath();
+  ctx.arc(0, 0, auraOuterRadius, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.rect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.clip();
+  ctx.fillStyle = rgba;
+  ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.restore();
+}
+
+function drawArcticFreezeContactAuraMask(
+  ctx,
+  contourOuterRadius,
+  ringThickness,
+  imgOffsetX,
+  imgOffsetY,
+  drawW,
+  drawH,
+  alpha
+) {
+  if (alpha <= 0.001) return;
+  ctx.save();
+  ctx.globalAlpha *= Math.min(1, alpha * 1.22);
+  ctx.beginPath();
+  ctx.arc(0, 0, contourOuterRadius, 0, Math.PI * 2);
+  ctx.clip();
+  ctx.beginPath();
+  ctx.rect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.clip();
+  ctx.fillStyle = ARCTIC_FREEZE_MASK_RGBA;
+  ctx.fillRect(imgOffsetX, imgOffsetY, drawW, drawH);
+  ctx.restore();
+}
+
+function playerClimateDamageMaxHealth(player) {
+  if (!player) return 5;
+  const target =
+    typeof getPlayerMaxHealthTarget === 'function' ? getPlayerMaxHealthTarget(player) : null;
+  if (target != null && target > 0) return target;
+  return player.maxHealth > 0 ? player.maxHealth : 5;
+}
+
+function entityClimateDamageRefMaxHealth(entity) {
+  if (!entity) return 0;
+  if (entity._isOceanSnail) {
+    if (typeof snailEnsureHealth === 'function') snailEnsureHealth(entity);
+    return entity.maxHealth > 0
+      ? entity.maxHealth
+      : typeof snailMaxHealth === 'function'
+        ? snailMaxHealth()
+        : 10;
+  }
+  return playerClimateDamageMaxHealth(entity);
+}
+
+function entityApplyClimateMaxHealthDamage(entity, frac, nowMs) {
+  if (!entity || entity._died || !(frac > 0)) return;
+  const refMax = entityClimateDamageRefMaxHealth(entity);
+  if (!(refMax > 0)) return;
+  const dmg = refMax * frac;
+  if (dmg <= 0) return;
+  const prev = entity.health != null ? entity.health : refMax;
+  entity.health = Math.max(0, prev - dmg);
+  const lost = prev - entity.health;
+  if (lost <= 1e-6) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  startEntityDamageFlash(entity, now);
+  if (entity._isOceanSnail) {
+    entity._healthBarShown = true;
+    if (typeof foodUpdateDestructibleHealthBarDisplay === 'function') {
+      foodUpdateDestructibleHealthBarDisplay(entity, 1 / 60);
+    }
+    if (
+      entity.health <= 0 &&
+      !entity._eatPull &&
+      !entity._died &&
+      typeof snailBeginDeath === 'function'
+    ) {
+      snailBeginDeath(entity, now);
+    }
+    return;
+  }
+  const ch = ensurePlayerHealthHud(entity);
+  const barMax = entity.maxHealth > 0 ? entity.maxHealth : refMax;
+  const ratio = barMax > 0 ? Math.max(0, Math.min(1, entity.health / barMax)) : 0;
+  ch.target = ratio;
+  ch.value = ratio;
+  ch.from = ratio;
+  ch.startMs = now;
+  ch._animMs = 0;
+  ch._lockTargetUntilMs = null;
+  entity._healthBarShown = true;
+  entity._lastHealthDamageMs = now;
+  entity._healthBarFadeInStartMs = now;
+  entity._healthBarFadeInDurationMs =
+    typeof HEALTH_BAR_FADE_IN_MS !== 'undefined' ? HEALTH_BAR_FADE_IN_MS : 320;
+}
+
+function playerApplyClimateMaxHealthDamage(player, frac, nowMs) {
+  entityApplyClimateMaxHealthDamage(player, frac, nowMs);
+}
+
+function playerIsArcticFrozen(player, nowMs) {
+  if (!player || player._died) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return player._arcticFreezeUntilMs != null && now < player._arcticFreezeUntilMs;
+}
+
+function playerIsArcticLandBurning(player, nowMs) {
+  if (!player || player._died) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return player._arcticLandBurnUntilMs != null && now < player._arcticLandBurnUntilMs;
+}
+
+function playerClimateDebuffSpeedMult(player, nowMs) {
+  if (playerIsArcticFrozen(player, nowMs) || playerIsStunned(player, nowMs)) {
+    return ARCTIC_FREEZE_MOVE_SPEED_MULT;
+  }
+  return 1;
+}
+
+function entityCcMaxMoveSpeedPx(entity, map, nowMs) {
+  const mult = playerClimateDebuffSpeedMult(entity, nowMs);
+  if (mult >= 0.999) return null;
+  let terrain = 1;
+  if (map && entity && typeof getPlayerTerrainSpeedMultiplier === 'function') {
+    terrain = getPlayerTerrainSpeedMultiplier(entity, map);
+  }
+  return TILE_SIZE * 3 * mult * terrain;
+}
+
+function entityEnforceCcMoveSpeedLimit(entity, map, nowMs) {
+  const cap = entityCcMaxMoveSpeedPx(entity, map, nowMs);
+  if (cap == null || !(cap > 0) || !entity) return;
+  const clampPair = (vx, vy) => {
+    const mx = vx || 0;
+    const my = vy || 0;
+    const mag = Math.hypot(mx, my);
+    if (mag <= cap) return { x: mx, y: my };
+    const s = cap / mag;
+    return { x: mx * s, y: my * s };
+  };
+  if ((entity.currentMoveSpeed || 0) > cap) entity.currentMoveSpeed = cap;
+  const v = clampPair(entity.vx, entity.vy);
+  entity.vx = v.x;
+  entity.vy = v.y;
+  const ice = clampPair(entity.iceVx, entity.iceVy);
+  entity.iceVx = ice.x;
+  entity.iceVy = ice.y;
+}
+
+/**
+ * @param {{ fromCcAbility?: boolean, ignoreCcImmunity?: boolean }} opts
+ * fromCcAbility: player ability (not climate). ignoreCcImmunity: snowballs still apply on frozen/stunned targets.
+ */
+function entityStartArcticFreeze(entity, nowMs, opts) {
+  if (!entity || entity._died) return false;
+  const options = opts || {};
+  if (
+    options.fromCcAbility &&
+    !options.ignoreCcImmunity &&
+    entityImmuneToStunFreezeCcAbilities(entity, nowMs)
+  ) {
+    return false;
+  }
+  entity._arcticFreezeUntilMs = nowMs + ARCTIC_FREEZE_DURATION_MS;
+  entity._arcticFreezeNextMs = nowMs + ARCTIC_FREEZE_INTERVAL_MS;
+  if (entity._dashPeakSpeed > 0) playerCancelDash(entity);
+  const moveMap = typeof game !== 'undefined' ? game.map : null;
+  entityEnforceCcMoveSpeedLimit(entity, moveMap, nowMs);
+  entityApplyClimateMaxHealthDamage(entity, ARCTIC_FREEZE_DAMAGE_MAX_HP_FRAC, nowMs);
+  if (!entity._isOceanSnail) {
+    playerInterruptHoldAbilitiesForClimate(entity, nowMs);
+  }
+  return true;
+}
+
+/**
+ * @param {{ fromCcAbility?: boolean, ignoreCcImmunity?: boolean }} opts
+ */
+function entityStartStun(entity, nowMs, opts) {
+  if (!entity || entity._died) return false;
+  const options = opts || {};
+  if (
+    options.fromCcAbility !== false &&
+    !options.ignoreCcImmunity &&
+    entityImmuneToStunFreezeCcAbilities(entity, nowMs)
+  ) {
+    return false;
+  }
+  const now = nowMs != null ? nowMs : performance.now();
+  const until = now + STUN_DURATION_MS;
+  entity._stunUntilMs =
+    entity._stunUntilMs != null ? Math.max(entity._stunUntilMs, until) : until;
+  entity.stunned = 1;
+  if (entity._dashPeakSpeed > 0) playerCancelDash(entity);
+  const moveMap = typeof game !== 'undefined' ? game.map : null;
+  entityEnforceCcMoveSpeedLimit(entity, moveMap, now);
+  if (!entity._isOceanSnail) {
+    playerInterruptHoldAbilitiesForClimate(entity, now);
+  }
+  return true;
+}
+
+/** Animals whose offensive abilities knock back targets (see animal-abilities.md). */
+const ABILITY_KNOCKBACK_ANIMALS = {
+  fox: true,
+  arctic_fox: true,
+  muskox: true,
+  donkey: true,
+  zebra: true,
+  lion: true,
+  pufferfish: true,
+  bear: true,
+  swordfish: true,
+  polar_bear: true,
+  rhino: true,
+  hippo: true,
+  sabertooth_tiger: true,
+  elephant: true,
+  blue_whale: true
+};
+
+const ENTITY_KNOCKBACK_STILL_SPEED = 8;
+const ENTITY_KNOCKBACK_MIN_STRENGTH = 0.28;
+
+function playerUsesAbilityKnockback(animal) {
+  return !!(animal && ABILITY_KNOCKBACK_ANIMALS[animal]);
+}
+
+/**
+ * River-style coupling: still or moving with knock → full strength; moving against → weaker.
+ * Uses velocity, then ice velocity, then facing × currentMoveSpeed when nearly still.
+ */
+function entityKnockbackStrengthFactor(entity, knockNx, knockNy) {
+  if (!entity) return 1;
+  let vx = entity.vx || 0;
+  let vy = entity.vy || 0;
+  let mag = Math.hypot(vx, vy);
+  if (mag < ENTITY_KNOCKBACK_STILL_SPEED && entity.iceVx != null) {
+    vx = entity.iceVx || 0;
+    vy = entity.iceVy || 0;
+    mag = Math.hypot(vx, vy);
+  }
+  if (mag < ENTITY_KNOCKBACK_STILL_SPEED && (entity.currentMoveSpeed || 0) > ENTITY_KNOCKBACK_STILL_SPEED) {
+    const phi = entity.angle + Math.PI / 2;
+    vx = Math.cos(phi) * entity.currentMoveSpeed;
+    vy = Math.sin(phi) * entity.currentMoveSpeed;
+    mag = entity.currentMoveSpeed;
+  }
+  if (mag < ENTITY_KNOCKBACK_STILL_SPEED) return 1;
+  const cosKnock = (vx / mag) * knockNx + (vy / mag) * knockNy;
+  return 0.5 + 0.5 * cosKnock;
+}
+
+function entityAbilityKnockbackMode(attacker) {
+  if (!attacker) return 'ram';
+  if (typeof destructibleBiteKnockMode === 'function') {
+    const dashing =
+      typeof playerIsDashActive === 'function' ? playerIsDashActive(attacker) : false;
+    return destructibleBiteKnockMode(attacker, dashing);
+  }
+  return 'ram';
+}
+
+function entityKnockDirectionAwayFrom(attacker, target) {
+  const ac = attacker && typeof attacker.getCenter === 'function' ? attacker.getCenter() : attacker;
+  const tc = target && typeof target.getCenter === 'function' ? target.getCenter() : target;
+  if (!ac || !tc) return null;
+  const dx = tc.x - ac.x;
+  const dy = tc.y - ac.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-6) return null;
+  return { nx: dx / d, ny: dy / d };
+}
+
+function entityAbilityKnockColliderRadius(entity, map) {
+  if (entity && entity._isOceanSnail && typeof snailCollisionRadiusPx === 'function') {
+    return snailCollisionRadiusPx((map && map.tileSize) || TILE_SIZE);
+  }
+  if (entity && entity.animal && typeof getPlayerHillContourRadius === 'function') {
+    return getPlayerHillContourRadius(entity);
+  }
+  const nowMs = performance.now();
+  if (typeof entityContourRadiusWorld === 'function') return entityContourRadiusWorld(entity, nowMs);
+  return TILE_SIZE;
+}
+
+function entityAbilityKnockbackBlocksLocomotion(entity) {
+  return !!(entity && entity._abilityKnockback && entity._destructibleBiteFlight);
+}
+
+/**
+ * Ability knockback — same bite-flight integrator as mushroom bush/conch/snail HP knocks
+ * (ramp cruise, fire-style decel, short coast). Scales impulse by entityKnockbackStrengthFactor.
+ */
+function entityApplyAbilityKnockback(entity, knockNx, knockNy, options) {
+  if (!entity || entity._died) return false;
+  if (typeof destructibleObstacleBeginBiteFlight !== 'function') return false;
+  const mag = Math.hypot(knockNx, knockNy);
+  if (mag < 1e-6) return false;
+  const nx = knockNx / mag;
+  const ny = knockNy / mag;
+  const opts = options || {};
+  const rawFactor = entityKnockbackStrengthFactor(entity, nx, ny);
+  const minF = opts.minStrength != null ? opts.minStrength : ENTITY_KNOCKBACK_MIN_STRENGTH;
+  const strength = Math.max(minF, rawFactor);
+  const mode = opts.mode || 'ram';
+  if (typeof playerCancelDash === 'function') playerCancelDash(entity);
+  if (typeof destructibleObstacleAbortBiteCoast === 'function') destructibleObstacleAbortBiteCoast(entity);
+  if (!destructibleObstacleBeginBiteFlight(entity, mode, nx, ny)) return false;
+  entity._abilityKnockback = true;
+  if (strength < 0.999) {
+    entity._biteTravelPx = (entity._biteTravelPx || 0) * strength;
+    entity._biteCruise = (entity._biteCruise || 0) * strength;
+    entity._biteSpeed = (entity._biteSpeed || 0) * strength;
+    entity._biteMaxSlide = (entity._biteMaxSlide || 0) * strength;
+    entity.vx = (entity.vx || 0) * strength;
+    entity.vy = (entity.vy || 0) * strength;
+  }
+  const flightMs =
+    typeof FIRE_LAUNCH_FLIGHT_MS !== 'undefined' ? FIRE_LAUNCH_FLIGHT_MS : 520;
+  const flightSec = flightMs / 1000;
+  if (opts.travelTiles != null && opts.travelTiles > 0) {
+    const mult = opts.knockMult != null ? opts.knockMult : 1;
+    const travelPx = opts.travelTiles * mult * TILE_SIZE;
+    const cruise = travelPx / Math.max(0.08, flightSec);
+    let speed = cruise * 0.55;
+    speed = Math.min(speed, cruise);
+    entity._biteTravelPx = travelPx;
+    entity._biteCruise = cruise;
+    entity._biteSpeed = speed;
+    entity._biteMaxSlide = Math.max(entity._biteMaxSlide || 0, cruise);
+    entity._biteDist = 0;
+    entity.vx = nx * speed;
+    entity.vy = ny * speed;
+  }
+  entity._biteFlightEndMs = performance.now() + flightMs * 1.22;
+  const knockSpd = Math.hypot(entity.vx || 0, entity.vy || 0);
+  if (entity.currentMoveSpeed != null) {
+    entity.currentMoveSpeed = Math.max(entity.currentMoveSpeed || 0, knockSpd);
+  }
+  return true;
+}
+
+function entityUpdateAbilityKnockbackFlight(entity, dt, map) {
+  if (
+    !entity ||
+    !entity._abilityKnockback ||
+    !entity._destructibleBiteFlight ||
+    typeof destructibleObstacleUpdateBiteFlight !== 'function'
+  ) {
+    return false;
+  }
+  const r = entityAbilityKnockColliderRadius(entity, map);
+  const result = destructibleObstacleUpdateBiteFlight(entity, dt, map, r, null);
+  if (!result.flying) entity._abilityKnockback = false;
+  if (entity.currentMoveSpeed != null) {
+    entity.currentMoveSpeed = Math.hypot(entity.vx || 0, entity.vy || 0);
+  }
+  return !!(result.flying || result.moved);
+}
+
+/** Stun + knock when attacker is a listed knockback animal (or opts.knockback). */
+function entityApplyAbilityStunAndKnockback(target, attacker, nowMs, options) {
+  const opts = options || {};
+  const now = nowMs != null ? nowMs : performance.now();
+  const wantKnock =
+    opts.knockback === true ||
+    (attacker && playerUsesAbilityKnockback(attacker.animal) && opts.knockback !== false);
+  if (!entityStartStun(target, now, { fromCcAbility: true })) return false;
+  if (!wantKnock) return true;
+  let nx = opts.knockNx;
+  let ny = opts.knockNy;
+  if ((nx == null || ny == null) && attacker) {
+    const dir = entityKnockDirectionAwayFrom(attacker, target);
+    if (dir) {
+      nx = dir.nx;
+      ny = dir.ny;
+    }
+  }
+  if (nx == null || ny == null) return true;
+  const mode =
+    opts.mode ||
+    (attacker && entityAbilityKnockbackMode(attacker)) ||
+    'ram';
+  entityApplyAbilityKnockback(target, nx, ny, { mode, minStrength: opts.minStrength });
+  return true;
+}
+
+function playerStartArcticFreeze(player, nowMs) {
+  entityStartArcticFreeze(player, nowMs);
+}
+
+function updateEntityArcticFreeze(entity, map, nowMs) {
+  if (!entity || entity._died || entity._eatPull || !map) return;
+  if (entity.animal && isArcticAnimal(entity.animal)) {
+    entity._arcticClimateInside = false;
+    entity._arcticFreezeNextMs = null;
+    entity._arcticFreezeUntilMs = null;
+    return;
+  }
+  const inside = map.isArctic(entity.x, entity.y);
+  entity._arcticClimateInside = inside;
+  if (!inside) {
+    entity._arcticFreezeUntilMs = null;
+    return;
+  }
+  if (playerIsArcticFrozen(entity, nowMs)) {
+    if (entity._dashPeakSpeed > 0) playerCancelDash(entity);
+    return;
+  }
+  if (entity._arcticFreezeUntilMs != null && nowMs >= entity._arcticFreezeUntilMs) {
+    entity._arcticFreezeUntilMs = null;
+  }
+  const cooldownReady = entity._arcticFreezeNextMs == null || nowMs >= entity._arcticFreezeNextMs;
+  if (cooldownReady) {
+    entityStartArcticFreeze(entity, nowMs);
+  }
+}
+
+function playerStartArcticLandBurn(player, nowMs) {
+  playerApplyClimateMaxHealthDamage(player, ARCTIC_LAND_BURN_DAMAGE_MAX_HP_FRAC, nowMs);
+  player._arcticLandBurnUntilMs = nowMs + ARCTIC_LAND_BURN_DURATION_MS;
+  player._arcticLandBurnNextMs = nowMs + ARCTIC_LAND_BURN_INTERVAL_MS;
+  playerCancelDash(player);
+  if (!playerCanCatchFire(player)) return;
+  player._arcticClimateBurn = true;
+  playerIgnite(player, nowMs, {
+    x: player.x,
+    y: player.y,
+    size: playerFireOverlayWorldSizePx(player),
+    hideFireId: null
+  });
+  player._burnUntilMs = nowMs + ARCTIC_LAND_BURN_DURATION_MS;
+}
+
+function isOnLandBetweenRivers(map, x, y) {
+  if (!map || map.isArctic(x, y)) return false;
+  if (map.getBaseBiome(x, y) === BIOMES.OCEAN) return false;
+  if (isOverOceanColumn(x)) return false;
+  const ts = map.tileSize || TILE_SIZE;
+  const RIVER_TY_SHIFT = 12;
+  const upperTy = map.tilesH - 1 - MAP_CONFIG.upperRiverOffset - RIVER_TY_SHIFT;
+  const lowerTy = map.tilesH - 1 - MAP_CONFIG.lowerRiverOffset + RIVER_TY_SHIFT;
+  const riverYUpper = upperTy * ts;
+  const riverYLower = lowerTy * ts;
+  const riverH = MAP_CONFIG.riverImgH;
+  const bandTop = riverYUpper + riverH;
+  return y >= bandTop && y <= riverYLower;
+}
+
+function playerInArcticLandBurnZone(player, map) {
+  if (!player || !map || !isArcticAnimal(player.animal)) return false;
+  if (map.isArctic(player.x, player.y)) return false;
+  if (map.getBaseBiome(player.x, player.y) === BIOMES.OCEAN) return false;
+  if (playerPointInWaterSource(map, player.x, player.y)) return false;
+  if (ARCTIC_LAND_BURN_PARTIAL_ANIMALS[player.animal]) {
+    return isOnLandBetweenRivers(map, player.x, player.y);
+  }
+  return true;
+}
+
+function updatePlayerArcticFreeze(player, map, nowMs) {
+  updateEntityArcticFreeze(player, map, nowMs);
+}
+
+function updatePlayerArcticLandBurn(player, map, nowMs) {
+  if (!player || player._died || !map) return;
+  if (!isArcticAnimal(player.animal)) {
+    player._arcticLandBurnZoneInside = false;
+    player._arcticLandBurnNextMs = null;
+    player._arcticLandBurnUntilMs = null;
+    return;
+  }
+  if (playerPointInWaterSource(map, player.x, player.y)) {
+    player._arcticLandBurnZoneInside = false;
+    player._arcticLandBurnUntilMs = null;
+    if (player._arcticClimateBurn) playerExtinguishBurn(player, nowMs);
+    return;
+  }
+  const inside = playerInArcticLandBurnZone(player, map);
+  player._arcticLandBurnZoneInside = inside;
+  if (!inside) {
+    player._arcticLandBurnUntilMs = null;
+    if (player._arcticClimateBurn) playerExtinguishBurn(player, nowMs);
+    return;
+  }
+  if (playerIsArcticLandBurning(player, nowMs)) {
+    if (player._dashPeakSpeed > 0) playerCancelDash(player);
+    return;
+  }
+  if (player._arcticLandBurnUntilMs != null && nowMs >= player._arcticLandBurnUntilMs) {
+    player._arcticLandBurnUntilMs = null;
+  }
+  const burnCooldownReady =
+    player._arcticLandBurnNextMs == null || nowMs >= player._arcticLandBurnNextMs;
+  if (burnCooldownReady) {
+    playerStartArcticLandBurn(player, nowMs);
+  }
 }
 
 function getPlayerHealthBarLayout(player, camera, canvasW, canvasH, timeSec) {
@@ -2318,6 +3717,17 @@ function chatBubbleSourceHoleSnapshot(entity) {
   const hole = holeForEntityAt(entity);
   if (!hole) return null;
   return { x: hole.x, y: hole.y, r: hole.r };
+}
+
+/** Lines spoken while hiding keep their hole snapshot anchor after climb-out. */
+function chatBubbleAnchorsAtHole(entity, bubble) {
+  return !!(bubble && bubble.sourceHole);
+}
+
+/** Bubbles drawn on the player chat stack (excludes hole-anchored lines while hiding). */
+function entityChatBubblesOnPlayerStack(entity, list) {
+  if (!list || !list.length) return [];
+  return list.filter((b) => b && !chatBubbleAnchorsAtHole(entity, b));
 }
 
 function entityChatBubbleList(entity) {
@@ -2522,7 +3932,7 @@ function drawEntityChatBubbleOnScreen(ctx, camera, entity, timeSec, bubble, now,
 
   let sx;
   let boxY;
-  if (bubble.sentInHole && bubble.sourceHole) {
+  if (chatBubbleAnchorsAtHole(entity, bubble)) {
     const anchor = chatBubbleLayoutAboveHole(
       bubble.sourceHole,
       camera,
@@ -2566,17 +3976,22 @@ function fillChatRoundRect(ctx, x, y, w, h, r) {
 
 function drawEntityWorldChatBubble(ctx, camera, entity) {
   const now = performance.now();
-  let list = entity && entity._chatBubbles;
-  if (list && list.length) list = pruneEntityChatBubbles(entity, now);
-  else list = entityChatBubbleList(entity);
-  if (!list || !list.length) return;
+  const list = pruneEntityChatBubbles(entity, now);
+  if (!list.length) return;
   const timeSec = now / 1000;
-  const bubbles = list.slice();
-  for (let i = 0; i < bubbles.length; i++) {
-    const bubble = bubbles[i];
-    const live = entity._chatBubbles;
-    const liveIdx = live ? live.indexOf(bubble) : -1;
-    const stackFromBottom = liveIdx >= 0 ? live.length - 1 - liveIdx : bubbles.length - 1 - i;
+  const playerStack = entityChatBubblesOnPlayerStack(entity, list);
+  const holeStack = list.filter((b) => b && chatBubbleAnchorsAtHole(entity, b));
+  for (let i = 0; i < list.length; i++) {
+    const bubble = list[i];
+    if (!bubble) continue;
+    let stackFromBottom = 0;
+    if (chatBubbleAnchorsAtHole(entity, bubble)) {
+      const hi = holeStack.indexOf(bubble);
+      stackFromBottom = hi >= 0 ? holeStack.length - 1 - hi : 0;
+    } else {
+      const si = playerStack.indexOf(bubble);
+      stackFromBottom = si >= 0 ? playerStack.length - 1 - si : 0;
+    }
     drawEntityChatBubbleOnScreen(
       ctx,
       camera,
@@ -2585,7 +4000,7 @@ function drawEntityWorldChatBubble(ctx, camera, entity) {
       bubble,
       now,
       stackFromBottom,
-      live ? live.length : bubbles.length
+      chatBubbleAnchorsAtHole(entity, bubble) ? holeStack.length : playerStack.length
     );
   }
 }
@@ -2677,6 +4092,221 @@ function playerUsesRoarStyleAbility(animal) {
   return !!ROAR_STYLE_ANIMALS[animal];
 }
 
+function playerUsesFoxPullAbility(animal) {
+  return !!(animal && FOX_PULL_ANIMALS[animal]);
+}
+
+function playerUsesRoarerAbility(animal) {
+  return playerUsesRoarStyleAbility(animal);
+}
+
+function soundwaveRadiusTilesForFx(fx) {
+  if (!fx) return ROAR_STYLE_RADIUS_TILES;
+  if (fx.waveRadiusTiles != null) return fx.waveRadiusTiles;
+  if (fx.type === 'fox_pull_wave') return FOX_PULL_RADIUS_TILES;
+  return ROAR_STYLE_RADIUS_TILES;
+}
+
+function playerSoundwaveAbilityActiveFx(player) {
+  const fx = player && player._abilityFx;
+  if (!fx) return null;
+  if (fx.type === 'roar_style' && playerUsesRoarStyleAbility(player.animal)) return fx;
+  if (fx.type === 'fox_pull_wave' && playerUsesFoxPullAbility(player.animal)) return fx;
+  return null;
+}
+
+function playerFoxPullWaveActiveFx(player) {
+  const fx = playerSoundwaveAbilityActiveFx(player);
+  return fx && fx.type === 'fox_pull_wave' ? fx : null;
+}
+
+function soundwaveDrawCenterWorld(player, fx) {
+  if (fx && fx.type === 'fox_pull_wave' && fx.originHole) {
+    return { x: fx.originHole.x, y: fx.originHole.y };
+  }
+  if (!player) return { x: 0, y: 0 };
+  return typeof player.getCenter === 'function' ? player.getCenter() : { x: player.x, y: player.y };
+}
+
+function soundwaveAttackerMatchesFx(attacker, fx) {
+  if (!attacker || !fx) return false;
+  if (fx.type === 'roar_style') return playerUsesRoarerAbility(attacker.animal);
+  if (fx.type === 'fox_pull_wave') return playerUsesFoxPullAbility(attacker.animal);
+  return false;
+}
+
+function soundwaveWaveRadiusWorld(elapsed, radiusTiles) {
+  if (elapsed < 0) return 0;
+  const expandT = Math.min(1, elapsed / ROAR_STYLE_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - expandT, 3);
+  return radiusTiles * TILE_SIZE * eased;
+}
+
+function roarerWaveRadiusWorld(elapsed) {
+  return soundwaveWaveRadiusWorld(elapsed, ROAR_STYLE_RADIUS_TILES);
+}
+
+/** Full wave reach at center; zero at outer rim (distance in tiles from origin). */
+function soundwaveKnockTilesForTargetDist(distPx, radiusTiles) {
+  const ts = TILE_SIZE;
+  const t = radiusTiles - distPx / ts;
+  return Math.max(0, Math.min(radiusTiles, t));
+}
+
+function roarerKnockTilesForTargetDist(distPx) {
+  return soundwaveKnockTilesForTargetDist(distPx, ROAR_STYLE_RADIUS_TILES);
+}
+
+/**
+ * Knock travel so the target ends outside the full soundwave disk — green contour
+ * tangent to the wave (no overlap). Uses max(scaled knock, radial clearance).
+ */
+function soundwaveKnockTravelTilesForHit(attacker, target, distPx, nowMs, dir, radiusTiles) {
+  const ts = TILE_SIZE;
+  const scaled = soundwaveKnockTilesForTargetDist(distPx, radiusTiles);
+  if (scaled <= 0.08) return 0;
+  const tr = rammerEntityContourRadiusWorld(target, nowMs);
+  const waveMaxR = radiusTiles * ts;
+  const slop = rammerContourTouchSlopWorld();
+  const needCenterDist = waveMaxR + tr + slop;
+  let gapPx = Math.max(0, needCenterDist - distPx);
+  if (dir && attacker && gapPx > 0) {
+    const ac = soundwaveDrawCenterWorld(attacker, attacker._abilityFx);
+    const tc =
+      typeof target.getCenter === 'function' ? target.getCenter() : { x: target.x, y: target.y };
+    const rdx = tc.x - ac.x;
+    const rdy = tc.y - ac.y;
+    const rd = Math.hypot(rdx, rdy);
+    if (rd > 1e-6) {
+      const dot = dir.nx * (rdx / rd) + dir.ny * (rdy / rd);
+      if (dot > 0.2) gapPx /= dot;
+    }
+  }
+  const clearanceTiles = gapPx / ts;
+  return Math.max(scaled, clearanceTiles);
+}
+
+function roarerKnockTravelTilesForHit(attacker, target, distPx, nowMs, dir) {
+  return soundwaveKnockTravelTilesForHit(
+    attacker,
+    target,
+    distPx,
+    nowMs,
+    dir,
+    ROAR_STYLE_RADIUS_TILES
+  );
+}
+
+function roarerKnockDirFromAttacker(attacker, target) {
+  if (typeof entityKnockDirectionAwayFrom === 'function') {
+    const dir = entityKnockDirectionAwayFrom(attacker, target);
+    if (dir) return dir;
+  }
+  if (!attacker) return null;
+  const ac = soundwaveDrawCenterWorld(attacker, attacker._abilityFx);
+  const tcx = target && target.x != null ? target.x : 0;
+  const tcy = target && target.y != null ? target.y : 0;
+  const dx = tcx - ac.x;
+  const dy = tcy - ac.y;
+  const d = Math.hypot(dx, dy);
+  if (d < 1e-6) {
+    const ang = attacker.angle;
+    return { nx: Math.cos(ang + Math.PI / 2), ny: Math.sin(ang + Math.PI / 2) };
+  }
+  return { nx: dx / d, ny: dy / d };
+}
+
+function soundwaveReachedTarget(attacker, target, waveR, nowMs, fx) {
+  if (!attacker || !target) return false;
+  const ac = soundwaveDrawCenterWorld(attacker, fx);
+  const tc =
+    typeof target.getCenter === 'function' ? target.getCenter() : { x: target.x, y: target.y };
+  const tr = rammerEntityContourRadiusWorld(target, nowMs);
+  const dist = Math.hypot(tc.x - ac.x, tc.y - ac.y);
+  const slop = rammerContourTouchSlopWorld();
+  return waveR + slop >= Math.max(0, dist - tr);
+}
+
+function roarerSoundwaveReachedTarget(attacker, target, waveR, elapsed, nowMs) {
+  return soundwaveReachedTarget(attacker, target, waveR, nowMs, attacker._abilityFx);
+}
+
+function soundwaveTryHitTarget(attacker, target, nowMs, elapsed) {
+  if (!attacker || !target || target === attacker || target._died) return false;
+  const fx = attacker._abilityFx;
+  if (!fx || (fx.type !== 'roar_style' && fx.type !== 'fox_pull_wave')) return false;
+  if (!soundwaveAttackerMatchesFx(attacker, fx)) return false;
+  if (!fx._soundwaveHits) fx._soundwaveHits = new Set();
+  if (fx._soundwaveHits.has(target)) return false;
+
+  const radiusTiles = soundwaveRadiusTilesForFx(fx);
+  const waveR = soundwaveWaveRadiusWorld(elapsed, radiusTiles);
+  if (!soundwaveReachedTarget(attacker, target, waveR, nowMs, fx)) return false;
+
+  const ac = soundwaveDrawCenterWorld(attacker, fx);
+  const tc =
+    typeof target.getCenter === 'function' ? target.getCenter() : { x: target.x, y: target.y };
+  const distPx = Math.hypot(tc.x - ac.x, tc.y - ac.y);
+  const dir = roarerKnockDirFromAttacker(attacker, target);
+  const knockTiles = dir
+    ? soundwaveKnockTravelTilesForHit(attacker, target, distPx, nowMs, dir, radiusTiles)
+    : 0;
+
+  if (fx.type === 'roar_style') {
+    const damage = ROARER_DAMAGE[attacker.animal];
+    if (damage > 0) entityApplyFlatAbilityDamage(target, damage, nowMs, attacker);
+  }
+  if (!entityImmuneToStunFreezeCcAbilities(target, nowMs)) {
+    entityStartStun(target, nowMs, { fromCcAbility: true });
+  }
+  if (knockTiles > 0.08 && dir) {
+    entityApplyAbilityKnockback(target, dir.nx, dir.ny, {
+      mode: 'ram',
+      travelTiles: knockTiles,
+      knockMult: 1
+    });
+  }
+
+  fx._soundwaveHits.add(target);
+  return true;
+}
+
+function roarerTryHitTarget(attacker, target, nowMs, elapsed) {
+  return soundwaveTryHitTarget(attacker, target, nowMs, elapsed);
+}
+
+function updateSoundwaveHitsForAttacker(attacker, nowMs) {
+  if (!attacker || attacker._died) return;
+  const fx = attacker._abilityFx;
+  if (!fx || (fx.type !== 'roar_style' && fx.type !== 'fox_pull_wave')) return;
+  if (!soundwaveAttackerMatchesFx(attacker, fx)) return;
+  const elapsed = nowMs - fx.startMs;
+  if (roarAbilityFadeAlpha(elapsed) <= 0.001) return;
+  forEachPuncherCollisionTarget(attacker, function (target) {
+    soundwaveTryHitTarget(attacker, target, nowMs, elapsed);
+  });
+}
+
+function updateRoarerWaveHitsForAttacker(attacker, nowMs) {
+  updateSoundwaveHitsForAttacker(attacker, nowMs);
+}
+
+function updateSoundwaveHits(nowMs) {
+  if (game.player) updateSoundwaveHitsForAttacker(game.player, nowMs);
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let i = 0; i < world.length; i++) {
+      const ent = world[i];
+      if (!ent || ent._died) continue;
+      updateSoundwaveHitsForAttacker(ent, nowMs);
+    }
+  }
+}
+
+function updateRoarerWaveHits(nowMs) {
+  updateSoundwaveHits(nowMs);
+}
+
 function playerUsesCauseWaveAbility(animal) {
   return animal === 'killer_whale';
 }
@@ -2715,9 +4345,26 @@ function finishExtraBoostAbility(player, nowMs, startCooldown) {
   if (startCooldown !== false) startExtraBoostCooldown(player, nowMs);
 }
 
+function playerDashMomentumVelocity(player) {
+  if (!player) return { vx: 0, vy: 0 };
+  if (typeof playerIsDashActive === 'function' && playerIsDashActive(player)) {
+    const blend = player._dashMoveBlend > 0 ? player._dashMoveBlend : 1;
+    const peak = player._dashPeakSpeed || 0;
+    return {
+      vx: (player._dashDirX || 0) * peak * blend,
+      vy: (player._dashDirY || 0) * peak * blend
+    };
+  }
+  return { vx: 0, vy: 0 };
+}
+
 function playerInterruptLeftClickDash(player) {
   if (!player || playerExtraBoostActive(player)) return;
   if (!playerIsDashActive(player)) return;
+  const dashMom = playerDashMomentumVelocity(player);
+  player._shotMomentumVx = dashMom.vx;
+  player._shotMomentumVy = dashMom.vy;
+  player._shotMomentumMs = performance.now();
   player._dashPeakSpeed = 0;
   player._dashElapsed = 0;
   player._dashMoveBlend = 0;
@@ -2728,7 +4375,16 @@ function playerInterruptLeftClickDash(player) {
 
 function playerCanBeginDash(player, forAbility) {
   if (!player) return false;
+  const nowMs = performance.now();
+  if (
+    playerIsArcticFrozen(player, nowMs) ||
+    playerIsStunned(player, nowMs) ||
+    playerIsArcticLandBurning(player, nowMs)
+  ) {
+    return false;
+  }
   if (playerKickAbilityLocksMove(player)) return false;
+  if (!forAbility && playerHoldAbilityBlocksDash(player)) return false;
   if (!forAbility) {
     if (playerIsDashActive(player)) return false;
     if (player._dashRechargeUntilMs && performance.now() < player._dashRechargeUntilMs) return false;
@@ -3000,6 +4656,47 @@ function playerDiveUnstuckActive(player) {
   return !!(player && player._diveUnstuck && !player.diving);
 }
 
+function playerDiveSolidFoodUnstuckActive(player) {
+  return !!(player && player._diveSolidFoodUnstuck && !player.diving);
+}
+
+function playerDiveObstacleUnstuckActive(player) {
+  return playerDiveUnstuckActive(player) || playerDiveSolidFoodUnstuckActive(player);
+}
+
+function playerSmoothObstacleUnstuckActive(player) {
+  return playerDiveObstacleUnstuckActive(player) || !!(player && player._spiderCobwebUnstuck);
+}
+
+function playerOverlappingSolidFoodForDiveUnstuck(player, map) {
+  if (!player || !map || typeof FoodSystem === 'undefined' || !FoodSystem.isOverlappingSolidForDiveUnstuck) {
+    return false;
+  }
+  if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) return false;
+  if (playerSpiderCobwebTerrainBypass(player, map)) return false;
+  return FoodSystem.isOverlappingSolidForDiveUnstuck(map, player);
+}
+
+function playerSolidFoodObstaclePushMag(player, map) {
+  if (!player || !map || typeof FoodSystem === 'undefined' || !FoodSystem.getSolidObstaclePush) return 0;
+  const push = FoodSystem.getSolidObstaclePush(map, player);
+  return Math.hypot(push.dx || 0, push.dy || 0);
+}
+
+function playerSolidFoodObstacleOverlap(player, map) {
+  if (!player || !map) return false;
+  if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) return false;
+  if (playerSpiderCobwebTerrainBypass(player, map)) return false;
+  return playerSolidFoodObstaclePushMag(player, map) >= 0.45;
+}
+
+function playerNearSolidFoodObstacle(player, map) {
+  if (!player || !map || typeof FoodSystem === 'undefined' || !FoodSystem.isNearSolidObstacle) return false;
+  if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) return false;
+  if (playerSpiderCobwebTerrainBypass(player, map)) return false;
+  return FoodSystem.isNearSolidObstacle(map, player, TILE_SIZE * 1.75);
+}
+
 function playerCombinedObstaclePushAt(player, map, x, y) {
   if (!player || !map) return { dx: 0, dy: 0 };
   const hillPush = playerHillOverlapPushAt(player, map, x, y);
@@ -3008,25 +4705,52 @@ function playerCombinedObstaclePushAt(player, map, x, y) {
   if (
     x === player.x &&
     y === player.y &&
-    typeof FoodSystem !== 'undefined' &&
-    FoodSystem.getSolidObstaclePush
+    typeof FoodSystem !== 'undefined'
   ) {
-    const foodPush = FoodSystem.getSolidObstaclePush(map, player);
+    let foodPush = { dx: 0, dy: 0 };
+    if (
+      (player._diveSolidFoodUnstuck || player._spiderCobwebUnstuck) &&
+      FoodSystem.getDiveSurfaceObstaclePush
+    ) {
+      foodPush = FoodSystem.getDiveSurfaceObstaclePush(map, player);
+    } else if (FoodSystem.getSolidObstaclePush) {
+      foodPush = FoodSystem.getSolidObstaclePush(map, player);
+    }
     dx += foodPush.dx || 0;
     dy += foodPush.dy || 0;
   }
   return { dx, dy };
 }
 
-function playerApplyDiveUnstuck(player, dt) {
-  if (!playerDiveUnstuckActive(player) || !game.map) return;
+function playerSpiderIllegalObstaclePush(player, map) {
+  if (!player || !map) return { dx: 0, dy: 0 };
+  const hillPush = playerHillOverlapPushAt(player, map, player.x, player.y);
+  let dx = hillPush.dx || 0;
+  let dy = hillPush.dy || 0;
+  if (typeof FoodSystem !== 'undefined' && FoodSystem.getDiveSurfaceObstaclePush) {
+    const foodPush = FoodSystem.getDiveSurfaceObstaclePush(map, player);
+    dx += foodPush.dx || 0;
+    dy += foodPush.dy || 0;
+  }
+  return { dx, dy };
+}
+
+function playerSpiderIllegalObstacleOverlap(player, map) {
+  if (!player || !map) return false;
+  if (playerSpiderCobwebTerrainBypass(player, map)) return false;
+  const push = playerSpiderIllegalObstaclePush(player, map);
+  return Math.hypot(push.dx || 0, push.dy || 0) >= 0.45;
+}
+
+function playerApplySpiderCobwebUnstuck(player, dt) {
+  if (!player || !player._spiderCobwebUnstuck || !game.map) return;
   const map = game.map;
-  const push = playerCombinedObstaclePushAt(player, map, player.x, player.y);
+  const push = playerSpiderIllegalObstaclePush(player, map);
   const dx = push.dx || 0;
   const dy = push.dy || 0;
   const mag = Math.hypot(dx, dy);
   if (mag < 0.45) {
-    player._diveUnstuck = false;
+    player._spiderCobwebUnstuck = false;
     return;
   }
   const maxStep = TILE_SIZE * DIVE_UNSTUCK_SPEED_TILES * (dt > 0 ? dt : 1 / 60);
@@ -3036,13 +4760,53 @@ function playerApplyDiveUnstuck(player, dt) {
   const pad = player.size || TILE_SIZE * 0.5;
   player.x = Math.max(pad, Math.min(map.width - pad, player.x));
   player.y = Math.max(pad, Math.min(map.height - pad, player.y));
+  if (!playerSpiderIllegalObstacleOverlap(player, map)) player._spiderCobwebUnstuck = false;
+}
+
+function playerApplyDiveUnstuck(player, dt) {
+  if (!playerDiveObstacleUnstuckActive(player) || !game.map) return;
+  const map = game.map;
+  const push = playerCombinedObstaclePushAt(player, map, player.x, player.y);
+  const dx = push.dx || 0;
+  const dy = push.dy || 0;
+  const mag = Math.hypot(dx, dy);
+  const stillHill =
+    playerForbiddenHillOverlap(player, map) &&
+    playerHillOverlapMagAt(player, map, player.x, player.y) >= 0.45;
+  const stillFood =
+    player._diveSolidFoodUnstuck && playerOverlappingSolidFoodForDiveUnstuck(player, map);
+  if (mag < 0.45) {
+    if (stillHill || stillFood) return;
+    player._diveUnstuck = false;
+    player._diveSolidFoodUnstuck = false;
+    return;
+  }
+  const maxStep = TILE_SIZE * DIVE_UNSTUCK_SPEED_TILES * (dt > 0 ? dt : 1 / 60);
+  const step = Math.min(mag, maxStep);
+  player.x += (dx / mag) * step;
+  player.y += (dy / mag) * step;
+  const pad = player.size || TILE_SIZE * 0.5;
+  player.x = Math.max(pad, Math.min(map.width - pad, player.x));
+  player.y = Math.max(pad, Math.min(map.height - pad, player.y));
+  if (
+    player._diveSolidFoodUnstuck &&
+    !playerOverlappingSolidFoodForDiveUnstuck(player, map)
+  ) {
+    player._diveSolidFoodUnstuck = false;
+  }
+  if (
+    !player._diveSolidFoodUnstuck &&
+    !(
+      playerForbiddenHillOverlap(player, map) &&
+      playerHillOverlapMagAt(player, map, player.x, player.y) >= 0.45
+    )
+  ) {
+    player._diveUnstuck = false;
+  }
 }
 
 function playerIsInDiveWater(player, map) {
   if (!player || !map) return false;
-  if (typeof map.isPointOnHillOrRock === 'function' && map.isPointOnHillOrRock(player.x, player.y, true)) {
-    return false;
-  }
   if (playerPointInWaterSource(map, player.x, player.y)) return true;
   return !!(typeof map.isBodyOfWater === 'function' && map.isBodyOfWater(player.x, player.y));
 }
@@ -3067,6 +4831,14 @@ function playerSpiderWebAbilityActive(player) {
 
 function playerSpiderWebAbilitySpeedMult(player) {
   return playerSpiderWebAbilityActive(player) ? SPIDER_WEB_ABILITY_SPEED_MULT : 1;
+}
+
+function playerHoldAbilityBlocksDash(player) {
+  if (!player) return false;
+  if (playerUsesHoldSpiderWebAbility(player.animal) && playerSpiderWebAbilityActive(player)) return true;
+  if (playerUsesHoldCobraVenomAbility(player.animal) && playerCobraVenomAbilityActive(player)) return true;
+  if (playerUsesYetiFreezeAbility(player.animal) && playerYetiSnowballFormActive(player)) return true;
+  return false;
 }
 
 function playerSpiderCobwebColliderRadiusWorld(player) {
@@ -3109,7 +4881,7 @@ function playerSpiderCobwebTerrainBypass(player, map) {
 
 function entityCanBeCaughtByCobweb(entity) {
   if (!entity || entity._died) return false;
-  if (entity.animal === 'spider') return false;
+  if (entity.animal === 'spider' || entity._isOceanSnail) return false;
   const tier =
     typeof getAnimalConfigTier === 'function' ? getAnimalConfigTier(entity.animal) : 1;
   return tier >= COBWEB_PREY_MIN_ANIMAL_TIER;
@@ -3229,9 +5001,8 @@ function updateEntityCobwebPrey(entity, nowMs, dt) {
     const totalMs = prey.approachRetainPreyOverlay ? moveMs : moveMs + swapFadeMs;
     if (now - prey.approachStartMs >= totalMs) {
       prey.phase = 'caught';
-      prey.startMs = now;
+      if (prey.startMs == null) prey.startMs = now;
     }
-    return;
   }
   updateCobwebPreyPoison(entity, prey, now);
   const trapMs =
@@ -3256,6 +5027,7 @@ function entityCanBeginCobwebPreyApproach(entity) {
 function beginCobwebPreyApproach(entity, cw, nowMs, opts) {
   const now = nowMs != null ? nowMs : performance.now();
   const keepSlow = !!(opts && opts.keepSlow);
+  const replaceTimer = !!(opts && opts.replaceTimer);
   const speedMult =
     opts && opts.speedMult != null
       ? opts.speedMult
@@ -3274,9 +5046,10 @@ function beginCobwebPreyApproach(entity, cw, nowMs, opts) {
     fromY: cw.y,
     fromDiamWorld: (cw.r || 0) * 2,
     trapDurationMs: cobwebPreyTrapDurationMs(cw.craftMs),
-    startMs: null,
+    startMs: replaceTimer ? now : null,
     fadeStartMs: null,
-    fadeMs: COBWEB_PREY_RELEASE_FADE_MS
+    fadeMs: COBWEB_PREY_RELEASE_FADE_MS,
+    _cobwebPoisonStarted: !!(opts && opts.poisonStarted)
   };
 }
 
@@ -3288,12 +5061,14 @@ function tryTrapEntityInCobweb(entity, map) {
   if (!cw) return false;
   if (typeof map.removeCobweb === 'function') map.removeCobweb(cw);
   const prevPrey = entity._cobwebPrey;
-  const wasCaught = !!(prevPrey && prevPrey.phase === 'caught');
+  const wasCaught = !!(prevPrey && prevPrey.phase === 'caught' && prevPrey.fadeStartMs == null);
   const speedMult =
     wasCaught && prevPrey._speedMult != null ? prevPrey._speedMult : COBWEB_PREY_MOVE_SPEED_MULT;
   beginCobwebPreyApproach(entity, cw, performance.now(), {
     keepSlow: wasCaught,
-    speedMult: wasCaught ? speedMult : 1
+    speedMult: wasCaught ? speedMult : 1,
+    replaceTimer: wasCaught,
+    poisonStarted: !!(prevPrey && prevPrey._cobwebPoisonStarted)
   });
   return true;
 }
@@ -3339,10 +5114,10 @@ function cobwebPreyPlainAlphaDuringMove(overlayAlpha, elapsed, moveMs, swapFadeM
   return overlayAlpha * (1 - fadeT);
 }
 
-function drawEntityCobwebPreyOverlay(ctx, player, camera, outerRadius, animalAlpha, nowMs) {
-  const prey = player._cobwebPrey;
+function drawEntityCobwebPreyOverlay(ctx, entity, camera, outerRadius, animalAlpha, nowMs) {
+  const prey = entity && entity._cobwebPrey;
   if (!prey) return;
-  const overlayAlpha = entityCobwebPreyOverlayAlpha(player, nowMs) * animalAlpha;
+  const overlayAlpha = entityCobwebPreyOverlayAlpha(entity, nowMs) * animalAlpha;
   if (overlayAlpha <= 0.001) return;
   const { w: preyW, h: preyH, img: preyImgCached } = cobwebPreyOverlayDimensions(outerRadius);
 
@@ -3360,9 +5135,10 @@ function drawEntityCobwebPreyOverlay(ctx, player, camera, outerRadius, animalAlp
 
     if (elapsed < moveMs) {
       const moveEase = cobwebPreyApproachMoveEase(prey, nowMs);
-      const wx = prey.fromX + (player.x - prey.fromX) * moveEase;
-      const wy = prey.fromY + (player.y - prey.fromY) * moveEase;
-      const local = worldOffsetToPlayerLocal(wx - player.x, wy - player.y, player.angle);
+      const wx = prey.fromX + (entity.x - prey.fromX) * moveEase;
+      const wy = prey.fromY + (entity.y - prey.fromY) * moveEase;
+      const angle = entity.angle != null ? entity.angle : 0;
+      const local = worldOffsetToPlayerLocal(wx - entity.x, wy - entity.y, angle);
       const drawW = fromSize + (preyW - fromSize) * moveEase;
       const drawH = fromSize + (preyH - fromSize) * moveEase;
       const plainAlpha = cobwebPreyPlainAlphaDuringMove(
@@ -3536,25 +5312,46 @@ function commitSpiderWebToMap(player, fx, nowMs) {
   if (!game.map || !fx || typeof game.map.addCobweb !== 'function') return;
   const sizeTiles = fx.sizeTiles != null ? fx.sizeTiles : SPIDER_WEB_MIN_TILES;
   const r = (sizeTiles * TILE_SIZE) / 2;
+  if (!(r > 0)) return;
   const alpha = fx.alpha != null ? fx.alpha : SPIDER_WEB_MIN_ALPHA;
   const now = nowMs != null ? nowMs : performance.now();
   const craftMs =
     fx.startMs != null
       ? Math.max(0, Math.min(SPIDER_WEB_GROW_MS, now - fx.startMs))
       : 0;
+  const wx =
+    fx.webCenterX != null ? fx.webCenterX : fx.pivotX != null ? fx.pivotX : player ? player.x : 0;
+  const wy =
+    fx.webCenterY != null ? fx.webCenterY : fx.pivotY != null ? fx.pivotY : player ? player.y : 0;
   game.map.addCobweb({
-    x: fx.webCenterX,
-    y: fx.webCenterY,
+    x: wx,
+    y: wy,
     r: r,
     alpha: alpha,
     craftMs: craftMs
   });
 }
 
+function releaseSpiderWebOnInputUp(nowMs) {
+  const player = game.player;
+  if (!player || !playerSpiderWebAbilityActive(player)) return;
+  const fx = player._abilityFx;
+  if (fx) {
+    updateSpiderWebSwingPhysics(player, fx, 1 / 60);
+  }
+  stopSpiderWebAbility(player, nowMs != null ? nowMs : performance.now(), true);
+  player._webBlockedUntilRmbRelease = false;
+}
+
 function stopSpiderWebAbility(player, nowMs, startCooldown) {
   if (!player || !playerSpiderWebAbilityActive(player)) return;
   const fx = player._abilityFx;
-  if (fx && fx.sizeTiles > 0.05) commitSpiderWebToMap(player, fx, nowMs);
+  if (!fx) return;
+  const step = 1 / 60;
+  updateSpiderWebSwingPhysics(player, fx, step);
+  if (fx.sizeTiles > 0.05) {
+    commitSpiderWebToMap(player, fx, nowMs);
+  }
   player._abilityFx = null;
   player.abilityActive = false;
   if (player._skipDiveUntilRmbRelease && !playerKickAbilityLocksMove(player)) {
@@ -3571,7 +5368,9 @@ function stopSpiderWebAbility(player, nowMs, startCooldown) {
 function tryStartSpiderWebAbility() {
   if (!game.ready || !game.player) return false;
   const player = game.player;
+  const nowMs = performance.now();
   if (!playerUsesHoldSpiderWebAbility(player.animal)) return false;
+  if (playerClimateBlocksHoldInput(player, nowMs)) return false;
   if (player._webBlockedUntilRmbRelease) return false;
   if (playerSpiderWebAbilityActive(player)) return true;
   if (!playerCanUseAbility()) return false;
@@ -3603,6 +5402,10 @@ function updateSpiderWebAbilityState(nowMs, dt) {
     if (!playerAbilityInputHeld()) player._webBlockedUntilRmbRelease = false;
   }
   if (playerSpiderWebAbilityActive(player)) {
+    if (playerClimateBlocksHoldInput(player, nowMs)) {
+      playerInterruptHoldAbilitiesForClimate(player, nowMs);
+      return;
+    }
     const fx = player._abilityFx;
     updateSpiderWebSwingPhysics(player, fx, dt > 0 ? dt : 1 / 60);
     const growT = spiderWebGrowT(nowMs, fx.startMs);
@@ -3621,6 +5424,7 @@ function updateSpiderWebAbilityState(nowMs, dt) {
     playerUsesHoldSpiderWebAbility(player.animal) &&
     playerAbilityInputHeld() &&
     !player._webBlockedUntilRmbRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
     playerCanUseAbility() &&
     !abilityInputDelayBlocksAction(nowMs)
   ) {
@@ -3663,8 +5467,11 @@ function playerCanDigHole(map, player) {
 
 function playerCanStartDive(player, map) {
   if (!player || player._died || isDeathSpectating()) return false;
+  const now = performance.now();
+  if (playerIsPoisoned(player, now)) return false;
+  if (playerClimateBlocksHoldInput(player, now)) return false;
   if (player.diving) return false;
-  if (player._diveCooldownUntilMs && performance.now() < player._diveCooldownUntilMs) {
+  if (player._diveCooldownUntilMs && now < player._diveCooldownUntilMs) {
     return false;
   }
   if (!map) return false;
@@ -3673,15 +5480,41 @@ function playerCanStartDive(player, map) {
   if (player._diveReenterFromHill) {
     if (player._diveUnstuck) return true;
     if (typeof map.isPointNearHillOrRock === 'function') {
-      return map.isPointNearHillOrRock(player.x, player.y, TILE_SIZE * 1.75);
+      if (map.isPointNearHillOrRock(player.x, player.y, TILE_SIZE * 1.75)) return true;
+    } else if (map.isPointOnHillOrRock(player.x, player.y, true)) {
+      return true;
     }
-    return !!map.isPointOnHillOrRock(player.x, player.y, true);
+    if (playerSolidFoodObstacleOverlap(player, map)) return true;
+    return playerNearSolidFoodObstacle(player, map);
   }
   return false;
 }
 
 function playerUsesHoldChargeAbility(animal) {
   return !!CHARGE_ABILITY_ANIMALS[animal];
+}
+
+function playerUsesRammerAbility(animal) {
+  return Object.prototype.hasOwnProperty.call(RAMMER_DAMAGE, animal);
+}
+
+function rammerKnockDirFromAttacker(attacker) {
+  if (!attacker) return null;
+  const ang = attacker.angle;
+  const nx = Math.cos(ang + Math.PI / 2);
+  const ny = Math.sin(ang + Math.PI / 2);
+  const d = Math.hypot(nx, ny);
+  if (d < 1e-6) return null;
+  return { nx: nx / d, ny: ny / d };
+}
+
+function rammerChargeKnockProgress(attacker, nowMs) {
+  return playerChargeAbilityBlend(attacker, nowMs);
+}
+
+function rammerKnockTilesForProgress(progress) {
+  const t = Math.max(0, Math.min(1, progress));
+  return RAMMER_KNOCK_MIN_TILES + (RAMMER_KNOCK_MAX_TILES - RAMMER_KNOCK_MIN_TILES) * t;
 }
 
 function playerUsesHoldInflateAbility(animal) {
@@ -3698,7 +5531,9 @@ function playerUsesHoldStyleAbility(animal) {
     playerUsesHoldInflateAbility(animal) ||
     playerUsesHoldShellAbility(animal) ||
     playerUsesHoldDigAbility(animal) ||
-    playerUsesHoldSpiderWebAbility(animal)
+    playerUsesHoldSpiderWebAbility(animal) ||
+    playerUsesHoldCobraVenomAbility(animal) ||
+    playerUsesYetiFreezeAbility(animal)
   );
 }
 
@@ -3706,23 +5541,108 @@ function playerUsesDragonFireAbility(animal) {
   return playerIsDragonTier(animal);
 }
 
-function abilitySlotLabelForAnimal(animal) {
-  if (playerUsesDragonFireAbility(animal)) return 'Fire';
-  if (playerUsesHoldDigAbility(animal)) return 'Dig';
-  if (playerUsesHoldSpiderWebAbility(animal)) return 'Spin Web';
-  if (CHARGE_ABILITY_ANIMALS[animal]) return 'Charge';
-  if (playerUsesHoldInflateAbility(animal)) return 'Inflate';
-  if (playerUsesHoldShellAbility(animal)) return 'Hide in Shell';
-  if (playerUsesExtraBoostAbility(animal)) return 'Extra Boost';
-  if (animal === 'gorilla') return 'Throw Banana';
-  if (animal === 'bear' || animal === 'polar_bear') return 'Claw Slash';
-  if (playerUsesWolfHowlAbility(animal)) return 'Howl';
-  if (playerUsesIceSlideBoostAbility(animal)) return 'Slide on Ice';
-  if (playerUsesDigHoleAbility(animal)) return 'Dig Hole';
-  const roarCfg = roarStyleAbilityConfig(animal);
-  if (roarCfg) return roarCfg.slotLabel;
-  if (playerUsesCauseWaveAbility(animal)) return 'Cause Wave';
-  return 'Ability';
+function rammerEntityContourRadiusWorld(entity, nowMs) {
+  if (!entity) return 0;
+  if (entity._isOceanSnail && typeof snailContourRadiusWorld === 'function') {
+    const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+    return snailContourRadiusWorld(ts);
+  }
+  if (entity.animal && typeof foodPlayerContourRadiusWorld === 'function') {
+    const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+    return foodPlayerContourRadiusWorld(entity, ts);
+  }
+  return entityContourRadiusWorld(entity, nowMs);
+}
+
+function rammerContourTouchSlopWorld() {
+  const eps =
+    typeof FOOD_PLAYER_COLLISION_EPS !== 'undefined' ? FOOD_PLAYER_COLLISION_EPS : 0.2;
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  return eps + ts * 0.08;
+}
+
+function rammerCirclesTouch(ax, ay, ar, bx, by, br, slop) {
+  const touch = ar + br + (slop != null ? slop : 0);
+  return Math.hypot(ax - bx, ay - by) <= touch;
+}
+
+/** Contour-ring contact — includes movement segment so hits register before push separation. */
+function rammerContourHitsTarget(attacker, target, nowMs, moveStartX, moveStartY) {
+  if (!attacker || !target) return false;
+  const tc =
+    typeof target.getCenter === 'function' ? target.getCenter() : { x: target.x, y: target.y };
+  const ar = rammerEntityContourRadiusWorld(attacker, nowMs);
+  const tr = rammerEntityContourRadiusWorld(target, nowMs);
+  const slop = rammerContourTouchSlopWorld();
+  const ecx = attacker.x;
+  const ecy = attacker.y;
+  if (rammerCirclesTouch(ecx, ecy, ar, tc.x, tc.y, tr, slop)) return true;
+
+  const sx = moveStartX != null ? moveStartX : ecx;
+  const sy = moveStartY != null ? moveStartY : ecy;
+  const segDx = ecx - sx;
+  const segDy = ecy - sy;
+  const segLen2 = segDx * segDx + segDy * segDy;
+  if (segLen2 < 1e-8) return false;
+  let t = ((tc.x - sx) * segDx + (tc.y - sy) * segDy) / segLen2;
+  t = Math.max(0, Math.min(1, t));
+  const cx = sx + segDx * t;
+  const cy = sy + segDy * t;
+  return rammerCirclesTouch(cx, cy, ar, tc.x, tc.y, tr, slop);
+}
+
+function rammerStopChargeAfterHit(attacker, nowMs) {
+  if (!attacker) return;
+  stopChargeAbility(attacker, nowMs, true);
+  attacker._chargeBlockedUntilRmbRelease = true;
+}
+
+function rammerTryHitTarget(attacker, target, nowMs, moveStartX, moveStartY) {
+  if (!attacker || !target || target === attacker || target._died) return false;
+  if (!playerUsesRammerAbility(attacker.animal)) return false;
+  if (!playerChargeAbilityActive(attacker)) return false;
+  const fx = attacker._abilityFx;
+  if (fx && fx._rammerHitDone) return false;
+  if (!rammerContourHitsTarget(attacker, target, nowMs, moveStartX, moveStartY)) return false;
+
+  const damage = RAMMER_DAMAGE[attacker.animal];
+  if (damage > 0) entityApplyFlatAbilityDamage(target, damage, nowMs, attacker);
+  if (!entityImmuneToStunFreezeCcAbilities(target, nowMs)) {
+    entityStartStun(target, nowMs, { fromCcAbility: true });
+  }
+  const knockTiles = rammerKnockTilesForProgress(rammerChargeKnockProgress(attacker, nowMs));
+  const dir = rammerKnockDirFromAttacker(attacker);
+  if (dir && knockTiles > 0) {
+    entityApplyAbilityKnockback(target, dir.nx, dir.ny, {
+      mode: 'ram',
+      travelTiles: knockTiles,
+      knockMult: 1
+    });
+  }
+  if (fx) fx._rammerHitDone = true;
+  return true;
+}
+
+function updateRammerChargeHitsForAttacker(attacker, nowMs, moveStartX, moveStartY) {
+  if (!attacker || attacker._died || !playerUsesRammerAbility(attacker.animal)) return false;
+  if (!playerChargeAbilityActive(attacker)) return false;
+  if (attacker._abilityFx && attacker._abilityFx._rammerHitDone) return false;
+  let hit = false;
+  forEachPuncherCollisionTarget(attacker, function (target) {
+    if (hit) return;
+    if (rammerTryHitTarget(attacker, target, nowMs, moveStartX, moveStartY)) hit = true;
+  });
+  return hit;
+}
+
+function updateRammerChargeHits(nowMs, moveStartX, moveStartY) {
+  if (game.player) {
+    const sx = moveStartX != null ? moveStartX : game.player.x;
+    const sy = moveStartY != null ? moveStartY : game.player.y;
+    if (updateRammerChargeHitsForAttacker(game.player, nowMs, sx, sy)) {
+      rammerStopChargeAfterHit(game.player, nowMs);
+    }
+  }
 }
 
 function playerAbilityKeyHeld() {
@@ -3770,6 +5690,8 @@ function tryBeginAbilityInput() {
   if (!game.ready || !game.player) return;
   if (typeof chatBlocksGameplay === 'function' && chatBlocksGameplay()) return;
   const player = game.player;
+  const nowMs = performance.now();
+  if (playerClimateBlocksHoldInput(player, nowMs)) return;
   if (playerUsesHoldChargeAbility(player.animal)) {
     if (tryStartChargeAbility()) player._skipDiveUntilRmbRelease = true;
     else tryBeginDiveFromInput();
@@ -3786,6 +5708,10 @@ function tryBeginAbilityInput() {
   } else if (playerUsesHoldSpiderWebAbility(player.animal)) {
     if (tryStartSpiderWebAbility()) player._skipDiveUntilRmbRelease = true;
     else tryBeginDiveFromInput();
+  } else if (playerUsesHoldCobraVenomAbility(player.animal)) {
+    updateCobraVenomAbilityState(performance.now());
+  } else if (playerUsesYetiFreezeAbility(player.animal)) {
+    tryStartYetiHoldAbility();
   } else if (tryUsePlayerAbility()) {
     player._skipDiveUntilRmbRelease = true;
   } else {
@@ -3841,7 +5767,9 @@ function stopChargeAbility(player, nowMs, startCooldown) {
 function tryStartChargeAbility() {
   if (!game.ready || !game.player) return false;
   const player = game.player;
+  const nowMs = performance.now();
   if (!playerUsesHoldChargeAbility(player.animal)) return false;
+  if (playerClimateBlocksHoldInput(player, nowMs)) return false;
   if (player._chargeBlockedUntilRmbRelease) return false;
   if (playerChargeAbilityActive(player)) return true;
   if (!playerCanUseAbility()) return false;
@@ -3858,6 +5786,10 @@ function updateChargeAbilityState(nowMs) {
   const player = game.player;
   if (!player || player._died || isDeathSpectating()) return;
   if (playerChargeAbilityActive(player)) {
+    if (playerClimateBlocksHoldInput(player, nowMs)) {
+      playerInterruptHoldAbilitiesForClimate(player, nowMs);
+      return;
+    }
     const fx = player._abilityFx;
     if (nowMs - fx.startMs >= CHARGE_ABILITY_DURATION_MS) {
       stopChargeAbility(player, nowMs, true);
@@ -3874,6 +5806,7 @@ function updateChargeAbilityState(nowMs) {
     playerUsesHoldChargeAbility(player.animal) &&
     playerAbilityInputHeld() &&
     !player._chargeBlockedUntilRmbRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
     playerCanUseAbility() &&
     !abilityInputDelayBlocksAction(nowMs)
   ) {
@@ -3914,10 +5847,98 @@ function playerInflateDrawUsesAbilityImage(fx) {
 }
 
 function playerInflateAbilitySpeedMult(player, nowMs) {
+  if (!playerInflateAbilityActive(player)) return 1;
+  const now = nowMs != null ? nowMs : performance.now();
+  const fx = player._abilityFx;
+  if (!fx || fx.type !== 'inflate') return 1;
+  let t = 0;
+  if (fx.phase === 'inflated') {
+    t = 1;
+  } else if (fx.phase === 'inflate') {
+    const elapsed = now - fx.phaseStartMs;
+    t = smoothstep01(Math.min(1, elapsed / PUFFERFISH_INFLATE_MS));
+  } else if (fx.phase === 'deflate') {
+    const scale = getInflateScale(fx, now);
+    if (scale <= 1.001) return 1;
+    t = (scale - 1) / (PUFFERFISH_INFLATE_SCALE_MULT - 1);
+  }
+  return 1 - (1 - PUFFERFISH_INFLATE_SPEED_MULT) * Math.max(0, Math.min(1, t));
+}
+
+function pufferfishInflateContactActive(player, nowMs) {
+  if (!player || player.animal !== 'pufferfish' || !playerInflateAbilityActive(player)) return false;
+  const fx = player._abilityFx;
+  if (!fx || fx.phase === 'deflate') return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  return getInflateScale(fx, now) > 1.001;
+}
+
+function pufferfishInflateContourRadiusWorld(player, nowMs) {
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  if (typeof foodPlayerContourRadiusWorld === 'function') {
+    return foodPlayerContourRadiusWorld(player, ts);
+  }
   const scale = getPlayerInflateScale(player, nowMs);
-  if (scale <= 1) return 1;
-  const t = (scale - 1) / (PUFFERFISH_INFLATE_SCALE_MULT - 1);
-  return 1 - (1 - PUFFERFISH_INFLATE_SPEED_MULT) * t;
+  return rammerEntityContourRadiusWorld(player, nowMs) * scale;
+}
+
+function pufferfishInflateTryHitTarget(attacker, target, nowMs) {
+  if (!pufferfishInflateContactActive(attacker, nowMs)) return false;
+  if (!attacker || !target || target === attacker || target._died) return false;
+  const fx = attacker._abilityFx;
+  if (!fx || fx.type !== 'inflate') return false;
+  if (!fx._inflateHitAt) fx._inflateHitAt = new Map();
+  const lastHit = fx._inflateHitAt.get(target);
+  if (lastHit != null && nowMs - lastHit < PUFFERFISH_INFLATE_HIT_COOLDOWN_MS) return false;
+
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  const ar = pufferfishInflateContourRadiusWorld(attacker, nowMs);
+  const tr = rammerEntityContourRadiusWorld(target, nowMs);
+  const ac =
+    typeof attacker.getCenter === 'function' ? attacker.getCenter() : { x: attacker.x, y: attacker.y };
+  const tc =
+    typeof target.getCenter === 'function' ? target.getCenter() : { x: target.x, y: target.y };
+  const dist = Math.hypot(tc.x - ac.x, tc.y - ac.y);
+  const slop = rammerContourTouchSlopWorld();
+  if (dist > ar + tr + slop) return false;
+
+  entityApplyFlatAbilityDamage(target, PUFFERFISH_INFLATE_CONTACT_DAMAGE, nowMs, attacker);
+  if (!entityImmuneToStunFreezeCcAbilities(target, nowMs)) {
+    entityStartStun(target, nowMs, { fromCcAbility: true });
+  }
+  const dir =
+    typeof entityKnockDirectionAwayFrom === 'function'
+      ? entityKnockDirectionAwayFrom(attacker, target)
+      : null;
+  if (dir) {
+    entityApplyAbilityKnockback(target, dir.nx, dir.ny, {
+      mode: 'ram',
+      travelTiles: PUFFERFISH_INFLATE_CONTACT_KNOCK_TILES,
+      knockMult: 1
+    });
+  }
+  fx._inflateHitAt.set(target, nowMs);
+  return true;
+}
+
+function updatePufferfishInflateHitsForAttacker(attacker, nowMs) {
+  if (!attacker || attacker._died || attacker.animal !== 'pufferfish') return;
+  if (!pufferfishInflateContactActive(attacker, nowMs)) return;
+  forEachPuncherCollisionTarget(attacker, function (target) {
+    pufferfishInflateTryHitTarget(attacker, target, nowMs);
+  });
+}
+
+function updatePufferfishInflateHits(nowMs) {
+  if (game.player) updatePufferfishInflateHitsForAttacker(game.player, nowMs);
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let i = 0; i < world.length; i++) {
+      const ent = world[i];
+      if (!ent || ent._died) continue;
+      updatePufferfishInflateHitsForAttacker(ent, nowMs);
+    }
+  }
 }
 
 function beginInflateDeflate(player, nowMs, fromScale, blockedUntilRelease) {
@@ -3947,6 +5968,7 @@ function stopInflateAbility(player, nowMs, startCooldown) {
 function tryStartInflateAbility() {
   if (!game.ready || !game.player) return false;
   const player = game.player;
+  const nowMs = performance.now();
   if (!playerUsesHoldInflateAbility(player.animal)) return false;
   if (player._inflateBlockedUntilRelease) return false;
   if (playerInflateAbilityActive(player)) return true;
@@ -3959,7 +5981,8 @@ function tryStartInflateAbility() {
     type: 'inflate',
     phase: 'inflate',
     phaseStartMs: now,
-    image: PUFFERFISH_INFLATE_IMAGE
+    image: PUFFERFISH_INFLATE_IMAGE,
+    _inflateHitAt: new Map()
   };
   player.abilityActive = true;
   player._skipDiveUntilRmbRelease = true;
@@ -3971,8 +5994,14 @@ function updateInflateAbilityState(nowMs) {
   if (!player || player._died || isDeathSpectating()) return;
   if (!playerUsesHoldInflateAbility(player.animal)) return;
 
+  updatePufferfishInflateHits(nowMs);
+
   const fx = player._abilityFx;
   if (fx && fx.type === 'inflate') {
+    if (playerClimateBlocksHoldInput(player, nowMs)) {
+      playerInterruptHoldAbilitiesForClimate(player, nowMs);
+      return;
+    }
     player.abilityActive = true;
     const elapsed = nowMs - fx.phaseStartMs;
     const inputHeld = playerAbilityInputHeld();
@@ -3999,6 +6028,7 @@ function updateInflateAbilityState(nowMs) {
     if (fx.phase === 'deflate') {
       if (elapsed >= PUFFERFISH_INFLATE_MS) {
         stopInflateAbility(player, nowMs, true);
+        player._inflateBlockedUntilRelease = !!fx._climateInterruptCooldown;
       }
     }
     return;
@@ -4007,6 +6037,7 @@ function updateInflateAbilityState(nowMs) {
   if (
     playerAbilityInputHeld() &&
     !player._inflateBlockedUntilRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
     playerCanUseAbility() &&
     !abilityInputDelayBlocksAction(nowMs)
   ) {
@@ -4094,7 +6125,9 @@ function stopShellAbility(player) {
 function tryStartShellAbility() {
   if (!game.ready || !game.player || !game.map) return false;
   const player = game.player;
+  const nowMs = performance.now();
   if (!playerUsesHoldShellAbility(player.animal)) return false;
+  if (playerClimateBlocksHoldInput(player, nowMs)) return false;
   if (player._shellBlockedUntilRelease) return false;
   if (!playerCrabOrTurtleShellEligible(game.map, player)) return false;
   if (playerIsPoisoned(player, performance.now())) return false;
@@ -4133,6 +6166,10 @@ function updateShellAbilityState(nowMs) {
 
   const fx = player._abilityFx;
   if (fx && fx.type === 'shell') {
+    if (playerClimateBlocksHoldInput(player, nowMs)) {
+      playerInterruptHoldAbilitiesForClimate(player, nowMs);
+      return;
+    }
     player.abilityActive = true;
     const elapsed = nowMs - fx.phaseStartMs;
     const eligible = playerCrabOrTurtleShellEligible(game.map, player);
@@ -4166,6 +6203,7 @@ function updateShellAbilityState(nowMs) {
   if (
     playerAbilityInputHeld() &&
     !player._shellBlockedUntilRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
     playerCrabOrTurtleShellEligible(game.map, player) &&
     !playerIsPoisoned(player, nowMs) &&
     !playerChargeAbilityActive(player) &&
@@ -4724,6 +6762,22 @@ function playerWantsDive() {
   ) {
     return false;
   }
+  if (
+    game.player &&
+    playerUsesHoldCobraVenomAbility(game.player.animal) &&
+    playerAbilityInputHeld() &&
+    (playerCobraVenomAbilityActive(game.player) || playerCanUseAbility())
+  ) {
+    return false;
+  }
+  if (
+    game.player &&
+    playerUsesYetiFreezeAbility(game.player.animal) &&
+    playerAbilityInputHeld() &&
+    (playerYetiHoldActive(game.player) || playerCanUseAbility())
+  ) {
+    return false;
+  }
   if (game.player && game.map && playerIceSlideBoostInputHeld(game.player, game.map)) return false;
   return !!game.mouseRightHeld;
 }
@@ -4740,10 +6794,13 @@ function playerCanUseAbility() {
   if (playerInflateAbilityActive(game.player)) return false;
   if (playerShellAbilityActive(game.player)) return false;
   if (playerSpiderWebAbilityActive(game.player)) return false;
+  if (playerCobraVenomAbilityActive(game.player)) return false;
+  if (playerYetiHoldActive(game.player)) return false;
   if (playerExtraBoostActive(game.player)) return false;
   if (playerKickAbilityLocksMove(game.player)) return false;
   const now = performance.now();
   if (playerIsPoisoned(game.player, now)) return false;
+  if (game.map && !playerAbilityContextReady(game.player, game.map)) return false;
   if (game.player._abilityCooldownUntilMs && now < game.player._abilityCooldownUntilMs) return false;
   return true;
 }
@@ -4774,6 +6831,13 @@ function startRoarStyleAbilityCooldown(player, nowMs) {
   player._abilityCooldownUntilMs = now + ROAR_STYLE_ABILITY_COOLDOWN_MS;
   player._abilityCooldownTotalMs = ROAR_STYLE_ABILITY_COOLDOWN_MS;
   player.abilityCooldown = ROAR_STYLE_ABILITY_COOLDOWN_MS / 1000;
+}
+
+function startFoxPullAbilityCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + FOX_PULL_ABILITY_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = FOX_PULL_ABILITY_COOLDOWN_MS;
+  player.abilityCooldown = FOX_PULL_ABILITY_COOLDOWN_MS / 1000;
 }
 
 function startWolfHowlAbilityCooldown(player, nowMs) {
@@ -5049,6 +7113,10 @@ function wolfHowlRadiusWorldForPlayer(player, nowMs) {
 
 function entityContourRadiusWorld(entity, nowMs) {
   if (!entity) return 0;
+  if (entity._isOceanSnail && typeof snailContourRadiusWorld === 'function') {
+    const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+    return snailContourRadiusWorld(ts);
+  }
   const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
   const visualTiles = getPlayerEffectiveVisualTileScale(entity);
   const animal = entity.animal || 'mouse';
@@ -5074,6 +7142,16 @@ function forEachHowlCollisionTarget(exclude, fn) {
       const p = players[j];
       if (!p || p === exclude || p._died) continue;
       fn(p);
+    }
+  }
+  const map = game.map;
+  const snails = map && map.snails;
+  if (snails && snails.length) {
+    for (let s = 0; s < snails.length; s++) {
+      const sn = snails[s];
+      if (!sn || sn === exclude || sn._eatPull || sn._dead || sn._died) continue;
+      if (sn.health != null && !(sn.health > 0)) continue;
+      fn(sn);
     }
   }
 }
@@ -5151,6 +7229,624 @@ function updateHowlAnimalHits(nowMs) {
   }
 }
 
+function mammothRollSnowballDamageFrac(targetTier) {
+  const mammothTier = MAMMOTH_ROLL_SNOWBALL_TIER;
+  const tier = targetTier != null ? targetTier : 1;
+  if (tier > mammothTier) return MAMMOTH_ROLL_SNOWBALL_DMG_ABOVE;
+  if (tier < mammothTier) return MAMMOTH_ROLL_SNOWBALL_DMG_BELOW;
+  return MAMMOTH_ROLL_SNOWBALL_DMG_AT;
+}
+
+function mammothRollSnowballMaxTravelPx() {
+  const spd = TILE_SIZE * MAMMOTH_ROLL_SNOWBALL_SPEED_TILES;
+  return spd * (MAMMOTH_ROLL_SNOWBALL_LIFETIME_MS / 1000);
+}
+
+function mammothRollSnowballFreezeMs(distRolled) {
+  const maxDist = mammothRollSnowballMaxTravelPx();
+  const t = maxDist > 0 ? Math.min(1, Math.max(0, distRolled / maxDist)) : 0;
+  return (
+    MAMMOTH_ROLL_SNOWBALL_FREEZE_MIN_MS +
+    t * (MAMMOTH_ROLL_SNOWBALL_FREEZE_MAX_MS - MAMMOTH_ROLL_SNOWBALL_FREEZE_MIN_MS)
+  );
+}
+
+function entityMaxHealthForAbilityDamage(entity) {
+  if (!entity) return 0;
+  if (typeof getPlayerMaxHealthTarget === 'function') {
+    const ref = getPlayerMaxHealthTarget(entity);
+    if (ref > 0) return ref;
+  }
+  return entity.maxHealth > 0 ? entity.maxHealth : 0;
+}
+
+function entityApplyMaxHealthFractionDamage(entity, frac, nowMs) {
+  if (!entity || entity._died || !(frac > 0)) return 0;
+  const refMax = entityMaxHealthForAbilityDamage(entity);
+  if (!(refMax > 0)) return 0;
+  if (entity.health == null) {
+    if (entity.maxHealth != null) entity.health = entity.maxHealth;
+    else return 0;
+  }
+  const dmg = refMax * frac;
+  if (!(dmg > 0)) return 0;
+  const prev = entity.health;
+  entity.health = Math.max(0, entity.health - dmg);
+  const lost = prev - entity.health;
+  if (lost <= 1e-4) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  startEntityDamageFlash(entity, now);
+  if (entity === game.player) {
+    const ch = ensurePlayerHealthHud(entity);
+    const barMax = entity.maxHealth > 0 ? entity.maxHealth : refMax;
+    const ratio = barMax > 0 ? Math.max(0, Math.min(1, entity.health / barMax)) : 0;
+    ch.target = ratio;
+    ch.value = ratio;
+    ch.from = ratio;
+    ch.startMs = now;
+    ch._animMs = 0;
+    ch._lockTargetUntilMs = null;
+    entity._healthBarShown = true;
+    entity._lastHealthDamageMs = now;
+    playerNotifyHealthDamage(entity, lost);
+  }
+  return lost;
+}
+
+function playerUsesYetiFreezeAbility(animal) {
+  return animal === 'yeti';
+}
+
+function playerYetiHoldActive(player) {
+  const fx = player && player._abilityFx;
+  return !!(fx && fx.type === 'yeti_ball');
+}
+
+function playerYetiFreezeWaveActiveFx(player) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== 'yeti_freeze') return null;
+  if (!playerUsesYetiFreezeAbility(player.animal)) return null;
+  return fx;
+}
+
+function yetiFreezeWaveFadeAlpha(elapsed) {
+  return roarAbilityFadeAlpha(elapsed);
+}
+
+function playerYetiFreezeWaveLocksMove(player) {
+  const fx = playerYetiFreezeWaveActiveFx(player);
+  if (!fx) return false;
+  return yetiFreezeWaveFadeAlpha(performance.now() - fx.startMs) > 0.001;
+}
+
+function rollSnowballDiameterTiles(ball) {
+  const maxDist = mammothRollSnowballMaxTravelPx();
+  const rolled = ball && ball.distRolled != null ? ball.distRolled : 0;
+  const growthDistMult =
+    ball && ball.growthDistMult != null ? ball.growthDistMult : 1;
+  const t = Math.min(1, rolled / (Math.max(1, maxDist) * growthDistMult));
+  const start =
+    ball && ball.startDiamTiles != null ? ball.startDiamTiles : ROLL_SNOWBALL_START_DIAM_TILES;
+  const maxD =
+    ball && ball.maxDiamTiles != null ? ball.maxDiamTiles : ROLL_SNOWBALL_MAX_DIAM_TILES;
+  return start + (maxD - start) * t;
+}
+
+function yetiRollSnowballDiameterTiles() {
+  return {
+    start: ROLL_SNOWBALL_START_DIAM_TILES * YETI_ROLL_SNOWBALL_SIZE_BOOST,
+    max: ROLL_SNOWBALL_MAX_DIAM_TILES
+  };
+}
+
+function mammothRollSnowballDiameterTiles() {
+  return {
+    start: ROLL_SNOWBALL_START_DIAM_TILES * MAMMOTH_ROLL_SNOWBALL_SIZE_BOOST,
+    max: ROLL_SNOWBALL_MAX_DIAM_TILES
+  };
+}
+
+function abilityRollSnowballDiameterTiles(player) {
+  if (!player) return null;
+  if (player.animal === 'yeti') return yetiRollSnowballDiameterTiles(player);
+  if (player.animal === 'mammoth') return mammothRollSnowballDiameterTiles(player);
+  return null;
+}
+
+function rollSnowballRadiusWorld(ball) {
+  return (rollSnowballDiameterTiles(ball) * TILE_SIZE) / 2;
+}
+
+function playerYetiSnowballFormBlend(player, nowMs) {
+  if (!player) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (player._yetiFormBlendOutMs != null) {
+    const t = Math.min(1, (now - player._yetiFormBlendOutMs) / YETI_SNOWBALL_BLEND_MS);
+    const from = player._yetiFormBlendOutFrom != null ? player._yetiFormBlendOutFrom : 0;
+    if (t >= 1) {
+      player._yetiFormBlendOutMs = null;
+      player._yetiFormBlendOutFrom = null;
+      return 0;
+    }
+    return from * (1 - smoothstep01(t));
+  }
+  const fx = player._abilityFx;
+  if (fx && fx.type === 'yeti_ball' && fx.phase === 'snowball') {
+    const t = Math.min(1, (now - fx.phaseStartMs) / YETI_SNOWBALL_BLEND_MS);
+    return smoothstep01(t);
+  }
+  return 0;
+}
+
+function playerYetiSnowballFormActive(player, nowMs) {
+  return playerYetiSnowballFormBlend(player, nowMs) > 0.02;
+}
+
+function playerYetiHideContourRing(player, nowMs) {
+  if (!playerUsesYetiFreezeAbility(player.animal)) return false;
+  return playerYetiSnowballFormBlend(player, nowMs) > 0.02;
+}
+
+function playerYetiSnowballFormSpeedMult(player, nowMs) {
+  const blend = playerYetiSnowballFormBlend(player, nowMs);
+  if (blend <= 0.001) return 1;
+  return 1 - (1 - YETI_SNOWBALL_FORM_SPEED_MULT) * blend;
+}
+
+function playerShouldInterruptYetiHold(player, nowMs) {
+  if (!player) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (playerClimateBlocksHoldInput(player, now)) return true;
+  if (playerIsPoisoned(player, now)) return true;
+  if (entityCobwebPreyActive(player)) return true;
+  if (playerCauseWaveSlowActive(player, now)) return true;
+  return false;
+}
+
+function startYetiFreezeCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + YETI_FREEZE_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = YETI_FREEZE_COOLDOWN_MS;
+  player.abilityCooldown = YETI_FREEZE_COOLDOWN_MS / 1000;
+}
+
+function spawnRollSnowballFromPlayer(player, nowMs, dirX, dirY) {
+  if (!player) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (typeof FoodImages !== 'undefined' && FoodImages.request) FoodImages.request('snowball');
+  const speed = TILE_SIZE * MAMMOTH_ROLL_SNOWBALL_SPEED_TILES;
+  const dirMag = Math.hypot(dirX, dirY) || 1;
+  const nx = dirX / dirMag;
+  const ny = dirY / dirMag;
+  const mouth = playerMouthWorldPos(player);
+  const abilitySizes = abilityRollSnowballDiameterTiles(player);
+  const startDiam =
+    abilitySizes != null ? abilitySizes.start : ROLL_SNOWBALL_START_DIAM_TILES;
+  const maxDiam =
+    abilitySizes != null ? abilitySizes.max : ROLL_SNOWBALL_MAX_DIAM_TILES;
+  const spawnDistTiles =
+    player.animal === 'yeti'
+      ? YETI_SNOWBALL_SPAWN_DIST_TILES + startDiam * 0.35
+      : 0.42 + startDiam * 0.35;
+  const spawnDist = TILE_SIZE * spawnDistTiles;
+  const baseR = (startDiam * TILE_SIZE) / 2;
+  if (!game.rollSnowballs) game.rollSnowballs = [];
+  const ball = {
+    x: mouth.x + nx * spawnDist,
+    y: mouth.y + ny * spawnDist,
+    vx: nx * speed,
+    vy: ny * speed,
+    dirX: nx,
+    dirY: ny,
+    speed,
+    angle: player.angle,
+    startMs: now,
+    distRolled: 0,
+    baseRadiusWorld: baseR,
+    radiusWorld: baseR,
+    owner: player,
+    hitEntities: new Set()
+  };
+  if (abilitySizes != null) {
+    ball.startDiamTiles = startDiam;
+    ball.maxDiamTiles = maxDiam;
+    ball.growthDistMult = ABILITY_ROLL_SNOWBALL_GROWTH_DIST_MULT;
+  }
+  game.rollSnowballs.push(ball);
+}
+
+function spawnYetiRollSnowballs(player, nowMs) {
+  if (!player || player.animal !== 'yeti') return false;
+  if (typeof FoodImages !== 'undefined' && FoodImages.request) FoodImages.request('snowball');
+  const spread = (YETI_SNOWBALL_SPREAD_DEG * Math.PI) / 180;
+  const mouth = playerMouthWorldPos(player);
+  const baseDir = playerAbilityForwardDir(player);
+  const baseMag = Math.hypot(baseDir.x, baseDir.y) || 1;
+  const bx = baseDir.x / baseMag;
+  const by = baseDir.y / baseMag;
+  const dirs = [
+    fireRotateDirForVenom(bx, by, -spread * 0.5),
+    fireRotateDirForVenom(bx, by, spread * 0.5)
+  ];
+  playerInterruptLeftClickDash(player);
+  for (let i = 0; i < dirs.length; i++) spawnRollSnowballFromPlayer(player, nowMs, dirs[i].x, dirs[i].y);
+  return true;
+}
+
+function castYetiFreezeAbility(player, nowMs) {
+  if (!player || player.animal !== 'yeti') return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  player._kickStopFromSpeed = Math.max(
+    player.currentMoveSpeed || 0,
+    Math.hypot(player.vx || 0, player.vy || 0),
+    Math.hypot(player.iceVx || 0, player.iceVy || 0)
+  );
+  player._kickLockAngle = player.angle;
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
+  player._abilityFx = { type: 'yeti_freeze', startMs: now };
+  player.abilityActive = true;
+  AbilityImages.load(YETI_SNOWFLAKE_IMAGE);
+  spawnYetiRollSnowballs(player, now);
+  startYetiFreezeCooldown(player, now);
+  return true;
+}
+
+function finishYetiHoldAndCast(player, nowMs) {
+  if (!playerYetiHoldActive(player)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  const blend = playerYetiSnowballFormBlend(player, now);
+  player._yetiFormBlendOutMs = now;
+  player._yetiFormBlendOutFrom = blend;
+  castYetiFreezeAbility(player, now);
+  if (!player._skipDiveUntilRmbRelease) player._skipDiveUntilRmbRelease = true;
+}
+
+function stopYetiHoldWithoutCast(player, nowMs) {
+  if (!playerYetiHoldActive(player)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityFx = null;
+  player.abilityActive = false;
+  player._yetiFormBlendOutMs = now;
+  player._yetiFormBlendOutFrom = playerYetiSnowballFormBlend(player, now);
+  player._skipDiveUntilRmbRelease = false;
+}
+
+function finishYetiFreezeWave(player, nowMs, startCooldown) {
+  if (!playerYetiFreezeWaveActiveFx(player)) return;
+  if (startCooldown) startYetiFreezeCooldown(player, nowMs);
+  player._abilityFx = null;
+  player.abilityActive = false;
+  player._kickStopFromSpeed = null;
+  player._kickLockAngle = null;
+  if (player._skipDiveUntilRmbRelease) {
+    player._skipDiveUntilRmbRelease = false;
+    tryBeginDiveFromInput();
+  }
+}
+
+function tryStartYetiHoldAbility() {
+  if (!game.ready || !game.player) return false;
+  const player = game.player;
+  const nowMs = performance.now();
+  if (!playerUsesYetiFreezeAbility(player.animal)) return false;
+  if (playerClimateBlocksHoldInput(player, nowMs)) return false;
+  if (player._yetiBlockedUntilRelease) return false;
+  if (playerYetiHoldActive(player)) return true;
+  if (!playerCanUseAbility()) return false;
+  playerInterruptLeftClickDash(player);
+  AbilityImages.load(YETI_SNOWFLAKE_IMAGE);
+  if (typeof FoodImages !== 'undefined' && FoodImages.request) FoodImages.request('snowball');
+  player._abilityFx = {
+    type: 'yeti_ball',
+    phase: 'hold',
+    phaseStartMs: nowMs,
+    holdStartMs: nowMs
+  };
+  player.abilityActive = true;
+  player._yetiFormBlendOutMs = null;
+  player._yetiFormBlendOutFrom = null;
+  player._skipDiveUntilRmbRelease = true;
+  return true;
+}
+
+function updateYetiAbilityState(nowMs) {
+  const player = game.player;
+  if (!player || player._died || isDeathSpectating()) return;
+  if (!playerUsesYetiFreezeAbility(player.animal)) return;
+
+  const waveFx = playerYetiFreezeWaveActiveFx(player);
+  if (waveFx) {
+    const now = nowMs != null ? nowMs : performance.now();
+    if (yetiFreezeWaveFadeAlpha(now - waveFx.startMs) <= 0.001) {
+      finishYetiFreezeWave(player, now, false);
+    }
+    return;
+  }
+
+  if (playerYetiHoldActive(player)) {
+    const fx = player._abilityFx;
+    const now = nowMs != null ? nowMs : performance.now();
+    if (playerShouldInterruptYetiHold(player, now)) {
+      finishYetiHoldAndCast(player, now);
+      player._yetiBlockedUntilRelease = true;
+      return;
+    }
+    if (
+      fx.phase === 'hold' &&
+      now - fx.holdStartMs >= YETI_SNOWBALL_HOLD_MS
+    ) {
+      fx.phase = 'snowball';
+      fx.phaseStartMs = now;
+    }
+    if (!playerAbilityInputHeld()) {
+      finishYetiHoldAndCast(player, now);
+      player._yetiBlockedUntilRelease = false;
+    }
+    return;
+  }
+
+  if (
+    playerAbilityInputHeld() &&
+    !player._yetiBlockedUntilRelease &&
+    !playerClimateBlocksHoldInput(player, nowMs) &&
+    playerCanUseAbility() &&
+    !abilityInputDelayBlocksAction(nowMs)
+  ) {
+    tryStartYetiHoldAbility();
+  } else if (!playerAbilityInputHeld()) {
+    player._yetiBlockedUntilRelease = false;
+  }
+}
+
+function drawYetiFreezeFx(ctx, camera, player, nowMs, baseAlpha) {
+  const fx = playerYetiFreezeWaveActiveFx(player);
+  if (!fx) return false;
+  const elapsed = nowMs - fx.startMs;
+  const fade = yetiFreezeWaveFadeAlpha(elapsed);
+  if (fade <= 0.001) return false;
+
+  const center = player.getCenter();
+  const sx = (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const fullR = ROAR_STYLE_RADIUS_TILES * TILE_SIZE * camera.scale;
+  const expandT = Math.min(1, elapsed / ROAR_STYLE_EXTEND_MS);
+  const eased = 1 - Math.pow(1 - expandT, 3);
+  const radius = fullR * eased;
+
+  ctx.save();
+  ctx.globalAlpha = baseAlpha * fade * YETI_FREEZE_WAVE_ALPHA;
+  ctx.fillStyle = YETI_FREEZE_WAVE_COLOR;
+  ctx.beginPath();
+  ctx.arc(sx, sy, radius, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  const flake = AbilityImages.get(YETI_SNOWFLAKE_IMAGE);
+  if (flake && flake.complete && flake.naturalWidth > 0 && radius > 4) {
+    const flakeSize = Math.max(14, radius * 0.28);
+    const flakeSx = sx;
+    const flakeSy = sy - radius * YETI_SNOWFLAKE_RING_FRAC;
+    ctx.save();
+    ctx.globalAlpha = baseAlpha * fade;
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(flake, flakeSx - flakeSize / 2, flakeSy - flakeSize / 2, flakeSize, flakeSize);
+    ctx.restore();
+  }
+  return true;
+}
+
+function entityApplyRollSnowballFreeze(entity, nowMs, freezeMs) {
+  if (!entity || entity._died || !(freezeMs > 0)) return false;
+  const now = nowMs != null ? nowMs : performance.now();
+  const until = now + freezeMs;
+  entity._arcticFreezeUntilMs =
+    entity._arcticFreezeUntilMs != null ? Math.max(entity._arcticFreezeUntilMs, until) : until;
+  if (typeof playerCancelDash === 'function') playerCancelDash(entity);
+  if (typeof game !== 'undefined' && entity === game.player) {
+    playerInterruptHoldAbilitiesForClimate(entity, now);
+  }
+  return true;
+}
+
+function startMammothRollSnowballCooldown(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  player._abilityCooldownUntilMs = now + MAMMOTH_ROLL_SNOWBALL_COOLDOWN_MS;
+  player._abilityCooldownTotalMs = MAMMOTH_ROLL_SNOWBALL_COOLDOWN_MS;
+  player.abilityCooldown = MAMMOTH_ROLL_SNOWBALL_COOLDOWN_MS / 1000;
+}
+
+function spawnMammothRollSnowball(player, nowMs) {
+  if (!player || player.animal !== 'mammoth') return false;
+  playerInterruptLeftClickDash(player);
+  const dir = playerAbilityForwardDir(player);
+  const dirMag = Math.hypot(dir.x, dir.y) || 1;
+  spawnRollSnowballFromPlayer(player, nowMs, dir.x / dirMag, dir.y / dirMag);
+  return true;
+}
+
+function rollSnowballHitsEntity(ball, entity, nowMs) {
+  if (!ball || !entity) return false;
+  const center =
+    typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
+  const entityR = entityContourRadiusWorld(entity, nowMs);
+  const dist = Math.hypot(center.x - ball.x, center.y - ball.y);
+  return dist <= rollSnowballRadiusWorld(ball) + entityR * 0.9;
+}
+
+function rollSnowballSlideAlongSolids(map, ball, oldX, oldY, targetX, targetY) {
+  const r = rollSnowballRadiusWorld(ball);
+  if (!map || typeof map.slideCircleAgainstHills !== 'function') {
+    return { x: targetX, y: targetY };
+  }
+  const slid = map.slideCircleAgainstHills(oldX, oldY, targetX, targetY, r, null);
+  if (Math.hypot(slid.x - oldX, slid.y - oldY) > 1e-4) {
+    return { x: slid.x, y: slid.y };
+  }
+  const dx = targetX - oldX;
+  const dy = targetY - oldY;
+  const stepLen = Math.hypot(dx, dy);
+  if (stepLen < 1e-6) return { x: oldX, y: oldY };
+  const span = stepLen * 0.5 + r + 120;
+  const mx = (oldX + targetX) * 0.5;
+  const my = (oldY + targetY) * 0.5;
+  const bodies =
+    typeof map.collectHillBodiesNear === 'function'
+      ? map.collectHillBodiesNear(mx, my, span, null)
+      : null;
+  if (!bodies || !bodies.length || typeof clipDisplacementAgainstBodies !== 'function') {
+    return { x: slid.x, y: slid.y };
+  }
+  const tryClip = (cdx, cdy) => {
+    const c = clipDisplacementAgainstBodies(oldX, oldY, cdx, cdy, r, bodies);
+    return { x: oldX + c.dx, y: oldY + c.dy, m: Math.hypot(c.dx, c.dy) };
+  };
+  let best = tryClip(dx, dy);
+  const ux = dx / stepLen;
+  const uy = dy / stepLen;
+  const px = -uy;
+  const py = ux;
+  const alts = [
+    tryClip(px * stepLen, py * stepLen),
+    tryClip(-px * stepLen, -py * stepLen),
+    tryClip(ux * stepLen * 0.65 + px * stepLen * 0.75, uy * stepLen * 0.65 + py * stepLen * 0.75),
+    tryClip(ux * stepLen * 0.65 - px * stepLen * 0.75, uy * stepLen * 0.65 - py * stepLen * 0.75)
+  ];
+  for (let ai = 0; ai < alts.length; ai++) {
+    if (alts[ai].m > best.m) best = alts[ai];
+  }
+  if (best.m > 1e-4) return { x: best.x, y: best.y };
+  let pushX = 0;
+  let pushY = 0;
+  for (let bi = 0; bi < bodies.length; bi++) {
+    const b = bodies[bi];
+    const bx = oldX - b.x;
+    const by = oldY - b.y;
+    const d = Math.hypot(bx, by);
+    const minSep = b.r + r + 0.2;
+    if (d >= minSep - 1e-6) continue;
+    const pen = minSep - Math.max(d, 1e-6);
+    const nx = d < 1e-6 ? 1 : bx / d;
+    const ny = d < 1e-6 ? 0 : by / d;
+    pushX += nx * pen;
+    pushY += ny * pen;
+  }
+  if (Math.hypot(pushX, pushY) > 1e-4) {
+    const eased = map.slideCircleAgainstHills(oldX, oldY, oldX + pushX, oldY + pushY, r, null);
+    if (Math.hypot(eased.x - oldX, eased.y - oldY) > 1e-4) return { x: eased.x, y: eased.y };
+    const pushed = tryClip(pushX, pushY);
+    if (pushed.m > 1e-4) return { x: pushed.x, y: pushed.y };
+  }
+  return { x: slid.x, y: slid.y };
+}
+
+function rollSnowballHitTarget(ball, target, nowMs) {
+  if (!ball || !target || ball.hitEntities.has(target)) return false;
+  if (!rollSnowballHitsEntity(ball, target, nowMs)) return false;
+  ball.hitEntities.add(target);
+  entityStartArcticFreeze(target, nowMs, { fromCcAbility: true, ignoreCcImmunity: true });
+  return true;
+}
+
+function updateRollSnowballs(dt, nowMs) {
+  const list = game.rollSnowballs;
+  if (!list || !list.length) return;
+  const map = game.map;
+  const now = nowMs != null ? nowMs : performance.now();
+  const step = dt > 0 ? dt : 0;
+  for (let i = list.length - 1; i >= 0; i--) {
+    const ball = list[i];
+    const age = now - ball.startMs;
+    if (age >= MAMMOTH_ROLL_SNOWBALL_LIFETIME_MS) {
+      list.splice(i, 1);
+      continue;
+    }
+    const oldX = ball.x;
+    const oldY = ball.y;
+    const cruise =
+      ball.speed != null && ball.speed > 0
+        ? ball.speed
+        : Math.hypot(ball.vx, ball.vy);
+    const dirX =
+      ball.dirX != null
+        ? ball.dirX
+        : cruise > 0
+          ? ball.vx / cruise
+          : 0;
+    const dirY =
+      ball.dirY != null
+        ? ball.dirY
+        : cruise > 0
+          ? ball.vy / cruise
+          : 0;
+    const carryVx = ball._carryVx || 0;
+    const carryVy = ball._carryVy || 0;
+    const targetX = oldX + dirX * cruise * step + carryVx * step;
+    const targetY = oldY + dirY * cruise * step + carryVy * step;
+    if (map) {
+      const pos = rollSnowballSlideAlongSolids(map, ball, oldX, oldY, targetX, targetY);
+      ball.x = pos.x;
+      ball.y = pos.y;
+    } else {
+      ball.x = targetX;
+      ball.y = targetY;
+    }
+    ball.vx = dirX * cruise + carryVx;
+    ball.vy = dirY * cruise + carryVy;
+    const move = Math.hypot(ball.x - oldX, ball.y - oldY);
+    ball.distRolled = (ball.distRolled || 0) + move;
+    ball.radiusWorld = rollSnowballRadiusWorld(ball);
+    let absorbed = false;
+    forEachHowlCollisionTarget(ball.owner, function (target) {
+      if (absorbed) return;
+      if (rollSnowballHitTarget(ball, target, now)) absorbed = true;
+    });
+    if (
+      !absorbed &&
+      game.player &&
+      game.player !== ball.owner &&
+      !game.player._died &&
+      rollSnowballHitTarget(ball, game.player, now)
+    ) {
+      absorbed = true;
+    }
+    if (absorbed) {
+      list.splice(i, 1);
+    }
+  }
+}
+
+function drawRollSnowballs(ctx, camera, nowMs) {
+  const list = game.rollSnowballs;
+  if (!list || !list.length) return;
+  let img = typeof FoodImages !== 'undefined' ? FoodImages._imgs.snowball : null;
+  if (!img && typeof FoodImages !== 'undefined') {
+    FoodImages.request('snowball');
+    img = FoodImages._imgs.snowball;
+  }
+  for (let i = 0; i < list.length; i++) {
+    const ball = list[i];
+    const rWorld = rollSnowballRadiusWorld(ball);
+    const d = rWorld * 2;
+    const sx = (ball.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+    const sy = (ball.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+    const drawD = d * camera.scale;
+    ctx.save();
+    ctx.translate(sx, sy);
+    if (img) {
+      ctx.drawImage(img, -drawD / 2, -drawD / 2, drawD, drawD);
+    } else {
+      ctx.fillStyle = '#f4f8fc';
+      ctx.beginPath();
+      ctx.arc(0, 0, drawD / 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+}
+
 function drawHowls(ctx, camera, nowMs, baseAlpha) {
   const list = game.howls;
   if (!list || !list.length) return;
@@ -5171,6 +7867,474 @@ function drawHowls(ctx, camera, nowMs, baseAlpha) {
   }
 }
 
+function playerUsesPuncherAbilityFx(fxType) {
+  return !!(fxType && PUNCHER_FX_TYPES[fxType]);
+}
+
+function kickAbilityExtendEased(elapsed) {
+  const extendT = Math.min(1, Math.max(0, elapsed / DONKEY_KICK_EXTEND_MS));
+  return 1 - Math.pow(1 - extendT, 3);
+}
+
+function puncherPlayerFrame(player, ts) {
+  const ang = player._kickLockAngle != null ? player._kickLockAngle : player.angle;
+  const dirX = Math.cos(ang + Math.PI / 2);
+  const dirY = Math.sin(ang + Math.PI / 2);
+  const rightX = dirY;
+  const rightY = -dirX;
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const innerR = foodPlayerBodyRadiusWorld(player, ts);
+  const outerR = foodPlayerContourRadiusWorld(player, ts);
+  const scaleWorld = (visualTiles * ts) / imgH;
+  return {
+    cx: player.x,
+    cy: player.y,
+    dirX,
+    dirY,
+    rightX,
+    rightY,
+    innerR,
+    outerR,
+    scaleWorld
+  };
+}
+
+function puncherLocalToWorld(frame, lx, ly) {
+  return {
+    x: frame.cx + frame.rightX * lx + frame.dirX * ly,
+    y: frame.cy + frame.rightY * lx + frame.dirY * ly
+  };
+}
+
+function puncherZebraLegLocals(frame, legIndex, eased) {
+  const leg = ZEBRA_KICK_LEGS[legIndex];
+  if (!leg) return null;
+  const img = AbilityImages.get('zebra_ability');
+  const kickScale = frame.scaleWorld * ZEBRA_KICK_IMAGE_SCALE;
+  const ah = ((img && (img.naturalHeight || img.height)) || 123) * kickScale;
+  const attachDist = frame.innerR * (1 - ZEBRA_KICK_ANCHOR_INSET);
+  const endCy = -(ah / 2 + frame.innerR * (DONKEY_KICK_END_INSET + ZEBRA_KICK_STOP_EXTEND));
+  const cy = endCy * eased;
+  const anchorRad = (leg.anchorDeg * Math.PI) / 180;
+  const dirX = Math.sin(anchorRad);
+  const dirY = -Math.cos(anchorRad);
+  const anchorX = dirX * attachDist;
+  const anchorY = dirY * attachDist;
+  const rotRad = (leg.rotateDeg * Math.PI) / 180;
+  const footX = anchorX - cy * Math.sin(rotRad);
+  const footY = anchorY + cy * Math.cos(rotRad);
+  const dimR = frame.outerR * ZEBRA_KICK_CIRCLE_RADIUS_MULT;
+  return { anchorX, anchorY, footX, footY, r: dimR };
+}
+
+function puncherActiveColliders(player, elapsed, ts) {
+  if (!player || elapsed < 0 || elapsed >= DONKEY_KICK_EXTEND_MS) return [];
+  const fx = player._abilityFx;
+  if (!fx || !playerUsesPuncherAbilityFx(fx.type)) return [];
+  const eased = kickAbilityExtendEased(elapsed);
+  const frame = puncherPlayerFrame(player, ts);
+  const colliders = [];
+
+  if (fx.type === 'donkey_kick' || fx.type === 'blue_whale_tail_slap') {
+    const dimR =
+      fx.type === 'donkey_kick'
+        ? frame.outerR
+        : frame.outerR * ABILITY_AOE_CIRCLE_RADIUS_MULT;
+    const originLy = 0;
+    const endLy = -(frame.outerR + dimR);
+    const ly = originLy + (endLy - originLy) * eased;
+    const w = puncherLocalToWorld(frame, 0, ly);
+    colliders.push({
+      cx: w.x,
+      cy: w.y,
+      r: dimR,
+      originCx: frame.cx,
+      originCy: frame.cy,
+      endCx: puncherLocalToWorld(frame, 0, endLy).x,
+      endCy: puncherLocalToWorld(frame, 0, endLy).y,
+      progress: eased,
+      legIndex: null
+    });
+    return colliders;
+  }
+
+  if (fx.type === 'zebra_kick') {
+    for (let i = 0; i < ZEBRA_KICK_LEGS.length; i++) {
+      const legAt0 = puncherZebraLegLocals(frame, i, 0);
+      const legAt1 = puncherZebraLegLocals(frame, i, 1);
+      if (!legAt0 || !legAt1) continue;
+      const ax = legAt0.anchorX + (legAt1.footX - legAt0.anchorX) * eased;
+      const ay = legAt0.anchorY + (legAt1.footY - legAt0.anchorY) * eased;
+      const w = puncherLocalToWorld(frame, ax, ay);
+      const o = puncherLocalToWorld(frame, legAt0.anchorX, legAt0.anchorY);
+      const e = puncherLocalToWorld(frame, legAt1.footX, legAt1.footY);
+      colliders.push({
+        cx: w.x,
+        cy: w.y,
+        r: legAt1.r,
+        originCx: o.x,
+        originCy: o.y,
+        endCx: e.x,
+        endCy: e.y,
+        progress: eased,
+        legIndex: i
+      });
+    }
+    return colliders;
+  }
+
+  if (fx.type === 'elephant_trunk_swing') {
+    const dimR = frame.outerR * ABILITY_AOE_CIRCLE_RADIUS_MULT;
+    const attachDist = frame.innerR * (1 - ELEPHANT_TRUNK_ANCHOR_INSET);
+    const endLy = attachDist + dimR;
+    const originLy = attachDist;
+    const ly = originLy + (endLy - originLy) * eased;
+    const w = puncherLocalToWorld(frame, 0, ly);
+    colliders.push({
+      cx: w.x,
+      cy: w.y,
+      r: dimR,
+      originCx: puncherLocalToWorld(frame, 0, originLy).x,
+      originCy: puncherLocalToWorld(frame, 0, originLy).y,
+      endCx: puncherLocalToWorld(frame, 0, endLy).x,
+      endCy: puncherLocalToWorld(frame, 0, endLy).y,
+      progress: eased,
+      legIndex: null
+    });
+  }
+  return colliders;
+}
+
+function puncherKnockTilesForProgress(progress) {
+  const t = Math.max(0, Math.min(1, progress));
+  return PUNCHER_KNOCK_MAX_TILES + (PUNCHER_KNOCK_MIN_TILES - PUNCHER_KNOCK_MAX_TILES) * t;
+}
+
+function punchCircleHitsEntity(circle, entity, nowMs) {
+  if (!circle || !entity) return false;
+  const center =
+    typeof entity.getCenter === 'function' ? entity.getCenter() : { x: entity.x, y: entity.y };
+  const er = entityContourRadiusWorld(entity, nowMs);
+  const dist = Math.hypot(center.x - circle.cx, center.y - circle.cy);
+  return dist <= circle.r + er * 0.9;
+}
+
+function entityApplyFlatAbilityDamage(entity, amount, nowMs, attacker) {
+  if (!entity || entity._died || !(amount > 0)) return 0;
+  const now = nowMs != null ? nowMs : performance.now();
+  if (entity._isOceanSnail && typeof snailTakeDamage === 'function') {
+    snailTakeDamage(entity, amount, now, attacker);
+    return amount;
+  }
+  if (entity.health == null) {
+    if (entity.maxHealth != null) entity.health = entity.maxHealth;
+    else return 0;
+  }
+  const prev = entity.health;
+  entity.health = Math.max(0, prev - amount);
+  const lost = prev - entity.health;
+  if (lost <= 1e-4) return 0;
+  startEntityDamageFlash(entity, now);
+  if (entity === game.player) {
+    const refMax = entityMaxHealthForAbilityDamage(entity);
+    const ch = ensurePlayerHealthHud(entity);
+    const barMax = entity.maxHealth > 0 ? entity.maxHealth : refMax;
+    const ratio = barMax > 0 ? Math.max(0, Math.min(1, entity.health / barMax)) : 0;
+    ch.target = ratio;
+    ch.value = ratio;
+    ch.from = ratio;
+    ch.startMs = now;
+    ch._animMs = 0;
+    ch._lockTargetUntilMs = null;
+    entity._healthBarShown = true;
+    entity._lastHealthDamageMs = now;
+    playerNotifyHealthDamage(entity, lost);
+  }
+  return lost;
+}
+
+function puncherKnockDirFromCircle(circle) {
+  const dx = circle.cx - circle.originCx;
+  const dy = circle.cy - circle.originCy;
+  const d = Math.hypot(dx, dy);
+  if (d > 1e-6) return { nx: dx / d, ny: dy / d };
+  const edx = circle.endCx - circle.originCx;
+  const edy = circle.endCy - circle.originCy;
+  const ed = Math.hypot(edx, edy);
+  if (ed > 1e-6) return { nx: edx / ed, ny: edy / ed };
+  return null;
+}
+
+function puncherDamageForHit(fxType, legsMask) {
+  if (fxType === 'zebra_kick') {
+    const n = (legsMask & 1 ? 1 : 0) + (legsMask & 2 ? 1 : 0);
+    return n >= 2 ? PUNCHER_DAMAGE.zebra_kick_both : PUNCHER_DAMAGE.zebra_kick_per_leg;
+  }
+  return PUNCHER_DAMAGE[fxType] || 0;
+}
+
+function puncherTryHitTarget(attacker, target, circle, fx, nowMs) {
+  if (!attacker || !target || !circle || !fx || target === attacker || target._died) return;
+  if (!punchCircleHitsEntity(circle, target, nowMs)) return;
+  if (!fx._punchColliderHits) fx._punchColliderHits = new Map();
+  let legMask = fx._punchColliderHits.get(target) || 0;
+  const legBit = circle.legIndex != null ? 1 << circle.legIndex : 1;
+  if (circle.legIndex != null) {
+    if (legMask & legBit) return;
+    legMask |= legBit;
+  } else if (legMask & 1) {
+    return;
+  } else {
+    legMask = 1;
+  }
+  if (entityImmuneToStunFreezeCcAbilities(target, nowMs)) return;
+  if (!entityStartStun(target, nowMs, { fromCcAbility: true })) return;
+
+  const prevMask = fx._punchColliderHits.get(target) || 0;
+  const combinedMask = circle.legIndex != null ? prevMask | legBit : 1;
+  fx._punchColliderHits.set(target, combinedMask);
+
+  let damage = 0;
+  if (fx.type === 'zebra_kick') {
+    const prevCount = (prevMask & 1 ? 1 : 0) + (prevMask & 2 ? 1 : 0);
+    const newCount = (combinedMask & 1 ? 1 : 0) + (combinedMask & 2 ? 1 : 0);
+    if (newCount >= 2 && prevCount < 2) {
+      damage = PUNCHER_DAMAGE.zebra_kick_both - PUNCHER_DAMAGE.zebra_kick_per_leg;
+    } else if (newCount === 1 && prevCount === 0) {
+      damage = PUNCHER_DAMAGE.zebra_kick_per_leg;
+    } else {
+      return;
+    }
+  } else {
+    damage = puncherDamageForHit(fx.type, 0);
+  }
+  if (damage > 0) entityApplyFlatAbilityDamage(target, damage, nowMs, attacker);
+
+  let knockMult = 1;
+  if (fx.type === 'zebra_kick') {
+    const prevCountKnock = (prevMask & 1 ? 1 : 0) + (prevMask & 2 ? 1 : 0);
+    const newCountKnock = (combinedMask & 1 ? 1 : 0) + (combinedMask & 2 ? 1 : 0);
+    if (newCountKnock === 1 && prevCountKnock === 0) knockMult = 1;
+    else if (newCountKnock >= 2 && prevCountKnock < 2) {
+      knockMult = prevCountKnock === 0 ? 2 : 1;
+    } else {
+      knockMult = 0;
+    }
+  }
+  if (knockMult <= 0) return;
+  const knockTiles = puncherKnockTilesForProgress(circle.progress) * knockMult;
+  const dir = puncherKnockDirFromCircle(circle);
+  if (dir && knockTiles > 0) {
+    entityApplyAbilityKnockback(target, dir.nx, dir.ny, {
+      mode: 'ram',
+      travelTiles: knockTiles,
+      knockMult: 1
+    });
+  }
+}
+
+function forEachPuncherCollisionTarget(attacker, fn) {
+  forEachHowlCollisionTarget(attacker, fn);
+  const gp = game.player;
+  if (gp && gp !== attacker && !gp._died) fn(gp);
+}
+
+function updatePuncherHitsForAttacker(attacker, nowMs, ts) {
+  const fx = attacker && attacker._abilityFx;
+  if (!fx || !playerUsesPuncherAbilityFx(fx.type)) return;
+  const now = nowMs != null ? nowMs : performance.now();
+  const elapsed = now - fx.startMs;
+  const circles = puncherActiveColliders(attacker, elapsed, ts);
+  if (!circles.length) return;
+  for (let ci = 0; ci < circles.length; ci++) {
+    const circle = circles[ci];
+    forEachPuncherCollisionTarget(attacker, function (target) {
+      puncherTryHitTarget(attacker, target, circle, fx, now);
+    });
+  }
+}
+
+function updatePuncherAbilityHits(nowMs) {
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  if (game.player) updatePuncherHitsForAttacker(game.player, nowMs, ts);
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let i = 0; i < world.length; i++) {
+      updatePuncherHitsForAttacker(world[i], nowMs, ts);
+    }
+  }
+}
+
+function updatePuncherAbilityState(nowMs) {
+  updatePuncherAbilityHits(nowMs);
+  updateScratcherAbilityHits(nowMs);
+}
+
+function playerUsesScratcherAbility(animal) {
+  return animal === 'bear' || animal === 'polar_bear' || animal === 'sabertooth_tiger';
+}
+
+function loadScratcherAbilityImages(animal) {
+  AbilityImages.load('bear_ability');
+  if (animal === 'sabertooth_tiger') {
+    AbilityImages.load(SABERTOOTH_CLAW_RIGHT_ABILITY);
+  }
+}
+
+function scratcherClawImageScreenSize(img, scaleWorld, cameraScale) {
+  const clawScale = scaleWorld * BEAR_CLAW_IMAGE_SCALE;
+  const w = ((img && (img.naturalWidth || img.width)) || 148) * clawScale * cameraScale;
+  const h = ((img && (img.naturalHeight || img.height)) || 132) * clawScale * cameraScale;
+  return { w, h };
+}
+
+function entityFeatureTier(entity) {
+  if (!entity) return 1;
+  if (entity.animal && typeof getAnimalConfigTier === 'function') {
+    return getAnimalConfigTier(entity.animal);
+  }
+  if (typeof entity.getTier === 'function') return entity.getTier();
+  return 1;
+}
+
+function entityAbilityTargetIsPrey(attacker, target) {
+  if (!attacker || !target) return false;
+  return entityFeatureTier(target) < entityFeatureTier(attacker);
+}
+
+function scratcherPlayerFrame(player, ts) {
+  const ang = player._kickLockAngle != null ? player._kickLockAngle : player.angle;
+  const dirX = Math.cos(ang + Math.PI / 2);
+  const dirY = Math.sin(ang + Math.PI / 2);
+  const rightX = dirY;
+  const rightY = -dirX;
+  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
+  const visualTiles = getPlayerEffectiveVisualTileScale(player);
+  const innerR = foodPlayerBodyRadiusWorld(player, ts);
+  const outerR = foodPlayerContourRadiusWorld(player, ts);
+  const scaleWorld = (visualTiles * ts) / imgH;
+  return {
+    cx: player.x,
+    cy: player.y,
+    dirX,
+    dirY,
+    rightX,
+    rightY,
+    innerR,
+    outerR,
+    scaleWorld,
+    ang
+  };
+}
+
+function scratcherLocalToWorld(frame, lx, ly) {
+  return {
+    x: frame.cx + frame.rightX * lx + frame.dirX * ly,
+    y: frame.cy + frame.rightY * lx + frame.dirY * ly
+  };
+}
+
+function scratcherClawLayout(innerRadius, scaleWorld, animal) {
+  const img = AbilityImages.get('bear_ability');
+  const clawScale = scaleWorld * BEAR_CLAW_IMAGE_SCALE;
+  const aw = ((img && (img.naturalWidth || img.width)) || 148) * clawScale;
+  const ah = ((img && (img.naturalHeight || img.height)) || 132) * clawScale;
+  const gap = innerRadius * BEAR_CLAW_BODY_GAP_FRAC;
+  const singleR = Math.max(aw, ah) * 0.5 * BEAR_CLAW_COLLIDER_RADIUS_MULT;
+  const originLy = innerRadius + gap;
+  const endLy = innerRadius + gap + ah / 2;
+  const isSabertooth = animal === 'sabertooth_tiger';
+  const lateral = isSabertooth ? aw * SABERTOOTH_SCRATCH_LATERAL_MULT : 0;
+  const colliderR = isSabertooth ? singleR + lateral : singleR;
+  return { aw, ah, originLy, endLy, colliderR, singleR, lateral, isSabertooth };
+}
+
+function scratcherClawProgress(elapsed, forFoodCircle) {
+  if (elapsed < 0) return null;
+  if (elapsed < DONKEY_KICK_EXTEND_MS) return kickAbilityExtendEased(elapsed);
+  if (forFoodCircle && bearClawSlashAlpha(elapsed) > 0.001) return 1;
+  return null;
+}
+
+function scratcherClawCircle(player, elapsed, ts, forFoodCircle) {
+  const fx = player && player._abilityFx;
+  if (!fx || fx.type !== SCRATCHER_FX_TYPE) return null;
+  const progress = scratcherClawProgress(elapsed, forFoodCircle);
+  if (progress == null) return null;
+  const frame = scratcherPlayerFrame(player, ts);
+  const layout = scratcherClawLayout(frame.innerR, frame.scaleWorld, player.animal);
+  const ly = layout.originLy + (layout.endLy - layout.originLy) * progress;
+  const w = scratcherLocalToWorld(frame, 0, ly);
+  const o = scratcherLocalToWorld(frame, 0, layout.originLy);
+  const e = scratcherLocalToWorld(frame, 0, layout.endLy);
+  return {
+    cx: w.x,
+    cy: w.y,
+    r: layout.colliderR,
+    originCx: o.x,
+    originCy: o.y,
+    endCx: e.x,
+    endCy: e.y,
+    progress,
+    frame,
+    layout
+  };
+}
+
+function scratcherKnockTilesForProgress(progress) {
+  const t = Math.max(0, Math.min(1, progress));
+  return (
+    SCRATCHER_KNOCK_MAX_TILES + (SCRATCHER_KNOCK_MIN_TILES - SCRATCHER_KNOCK_MAX_TILES) * t
+  );
+}
+
+function scratcherTryHitTarget(attacker, target, circle, fx, nowMs) {
+  if (!attacker || !target || !circle || !fx || target === attacker || target._died) return;
+  const testDummy = !!target._standStillSpawn;
+  if (!testDummy && !entityAbilityTargetIsPrey(attacker, target)) return;
+  if (!punchCircleHitsEntity(circle, target, nowMs)) return;
+  if (!fx._scratcherHits) fx._scratcherHits = new Map();
+  if (fx._scratcherHits.get(target)) return;
+  if (entityImmuneToStunFreezeCcAbilities(target, nowMs)) return;
+  if (!entityStartStun(target, nowMs, { fromCcAbility: true })) return;
+  fx._scratcherHits.set(target, true);
+  const damage = SCRATCHER_DAMAGE[attacker.animal] || 0;
+  if (damage > 0) entityApplyFlatAbilityDamage(target, damage, nowMs, attacker);
+  const knockTiles = scratcherKnockTilesForProgress(circle.progress);
+  const dir = puncherKnockDirFromCircle(circle);
+  if (dir && knockTiles > 0) {
+    entityApplyAbilityKnockback(target, dir.nx, dir.ny, {
+      mode: 'ram',
+      travelTiles: knockTiles,
+      knockMult: 1
+    });
+  }
+}
+
+function updateScratcherHitsForAttacker(attacker, nowMs, ts) {
+  const fx = attacker && attacker._abilityFx;
+  if (!fx || fx.type !== SCRATCHER_FX_TYPE) return;
+  const elapsed = nowMs - fx.startMs;
+  if (elapsed < 0 || elapsed >= DONKEY_KICK_EXTEND_MS) return;
+  const circle = scratcherClawCircle(attacker, elapsed, ts, false);
+  if (!circle) return;
+  forEachPuncherCollisionTarget(attacker, function (target) {
+    scratcherTryHitTarget(attacker, target, circle, fx, nowMs);
+  });
+}
+
+function updateScratcherAbilityHits(nowMs) {
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  if (game.player) updateScratcherHitsForAttacker(game.player, nowMs, ts);
+  const world = game.worldAnimals;
+  if (world && world.length) {
+    for (let i = 0; i < world.length; i++) {
+      updateScratcherHitsForAttacker(world[i], nowMs, ts);
+    }
+  }
+}
+
 function startKickAbility(player, now, fxType) {
   playerInterruptLeftClickDash(player);
   player._kickStopFromSpeed = Math.max(
@@ -5183,7 +8347,7 @@ function startKickAbility(player, now, fxType) {
   player._dashElapsed = 0;
   player._dashMoveBlend = 0;
   player._dashWaterRemaining = 0;
-  player._abilityFx = { type: fxType, startMs: now };
+  player._abilityFx = { type: fxType, startMs: now, _punchColliderHits: new Map() };
   player.abilityActive = true;
 }
 
@@ -5279,28 +8443,8 @@ function drawDigHoleAbilityWorldFx(ctx, camera, fx, nowMs, baseAlpha) {
   return true;
 }
 
-function computeBearClawSlashAnchorWorld(player) {
-  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
-  const imgH = PlayerSprite.imgHeight || MOUSE_SPRITE_REF_HEIGHT;
-  const visualTiles = getPlayerEffectiveVisualTileScale(player);
-  const innerRWorld = foodPlayerBodyRadiusWorld(player, ts);
-  const scaleWorld = (visualTiles * ts) / imgH;
-  const layout = bearClawSlashLayout(innerRWorld, scaleWorld);
-  const ang = player.angle;
-  const dirX = Math.cos(ang + Math.PI / 2);
-  const dirY = Math.sin(ang + Math.PI / 2);
-  return {
-    worldCx: player.x + dirX * layout.centerLocalY,
-    worldCy: player.y + dirY * layout.centerLocalY,
-    worldAngle: ang,
-    colliderR: layout.colliderR,
-    clawAwWorld: layout.aw,
-    clawAhWorld: layout.ah
-  };
-}
-
 function playerUsesBearClawAbility(animal) {
-  return animal === 'bear' || animal === 'polar_bear';
+  return playerUsesScratcherAbility(animal);
 }
 
 function finishBearClawAbility(player, nowMs) {
@@ -5308,22 +8452,28 @@ function finishBearClawAbility(player, nowMs) {
   startBearClawAbilityCooldown(player, nowMs);
   player._abilityFx = null;
   player.abilityActive = false;
+  player._kickStopFromSpeed = null;
+  player._kickLockAngle = null;
   if (player._skipDiveUntilRmbRelease) tryBeginDiveFromInput();
 }
 
 function startBearClawAbility(player, nowMs) {
   const now = nowMs != null ? nowMs : performance.now();
   playerInterruptLeftClickDash(player);
-  const anchor = computeBearClawSlashAnchorWorld(player);
+  player._kickStopFromSpeed = Math.max(
+    player.currentMoveSpeed || 0,
+    Math.hypot(player.vx || 0, player.vy || 0),
+    Math.hypot(player.iceVx || 0, player.iceVy || 0)
+  );
+  player._kickLockAngle = player.angle;
+  player._dashPeakSpeed = 0;
+  player._dashElapsed = 0;
+  player._dashMoveBlend = 0;
+  player._dashWaterRemaining = 0;
   player._abilityFx = {
-    type: 'bear_claw_slash',
+    type: SCRATCHER_FX_TYPE,
     startMs: now,
-    worldCx: anchor.worldCx,
-    worldCy: anchor.worldCy,
-    worldAngle: anchor.worldAngle,
-    colliderR: anchor.colliderR,
-    clawAwWorld: anchor.clawAwWorld,
-    clawAhWorld: anchor.clawAhWorld
+    _scratcherHits: new Map()
   };
   player.abilityActive = true;
 }
@@ -5343,7 +8493,7 @@ function tryUsePlayerAbility() {
     return true;
   }
   if (playerUsesBearClawAbility(player.animal)) {
-    AbilityImages.load('bear_ability');
+    loadScratcherAbilityImages(player.animal);
     startBearClawAbility(player, now);
     return true;
   }
@@ -5362,6 +8512,11 @@ function tryUsePlayerAbility() {
     startKickAbility(player, now, 'elephant_trunk_swing');
     return true;
   }
+  if (playerUsesFoxPullAbility(player.animal)) {
+    if (!entityIsHiddenInHoleOrWhirlpool(player)) return false;
+    startFoxPullAbility(player, now);
+    return true;
+  }
   if (playerUsesRoarStyleAbility(player.animal)) {
     startRoarAbility(player, now);
     return true;
@@ -5377,6 +8532,7 @@ function tryUsePlayerAbility() {
   if (player.animal === 'gorilla') {
     if (!playerGorillaCanThrow(game.map, player)) return false;
     if (typeof FoodSystem === 'undefined' || !FoodSystem.spawnPlayerGorillaThrow) return false;
+    playerInterruptLeftClickDash(player);
     if (!FoodSystem.spawnPlayerGorillaThrow(game.map, player, now)) return false;
     showPlayerChatBubble('OOOoo Ooo!');
     startGorillaThrowCooldown(player, now);
@@ -5400,6 +8556,11 @@ function tryUsePlayerAbility() {
     startDragonFireAbilityCooldown(player, now);
     return true;
   }
+  if (player.animal === 'mammoth') {
+    if (!spawnMammothRollSnowball(player, now)) return false;
+    startMammothRollSnowballCooldown(player, now);
+    return true;
+  }
   return false;
 }
 
@@ -5421,10 +8582,8 @@ function kickAbilityFadeAlpha(elapsed) {
 }
 
 function playerRoarAbilityActiveFx(player) {
-  const fx = player && player._abilityFx;
-  if (!fx || fx.type !== 'roar_style') return null;
-  if (!player || !playerUsesRoarStyleAbility(player.animal)) return null;
-  return fx;
+  const fx = playerSoundwaveAbilityActiveFx(player);
+  return fx && fx.type === 'roar_style' ? fx : null;
 }
 
 function roarAbilityFadeAlpha(elapsed) {
@@ -5452,41 +8611,78 @@ function startRoarAbility(player, nowMs) {
   player._dashElapsed = 0;
   player._dashMoveBlend = 0;
   player._dashWaterRemaining = 0;
-  player._abilityFx = { type: 'roar_style', startMs: now };
+  player._abilityFx = { type: 'roar_style', startMs: now, _soundwaveHits: new Set() };
   player.abilityActive = true;
   showPlayerChatBubble(pickRoarStyleChatLine(player.animal));
 }
 
-function finishRoarAbility(player, nowMs, startCooldown) {
-  if (!playerRoarAbilityActiveFx(player)) return;
-  if (startCooldown) startRoarStyleAbilityCooldown(player, nowMs);
-  player._abilityFx = null;
-  player.abilityActive = false;
-  player._kickStopFromSpeed = null;
-  player._kickLockAngle = null;
+function startFoxPullAbility(player, nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  if (!entityIsHiddenInHoleOrWhirlpool(player)) return;
+  const originHole = chatBubbleSourceHoleSnapshot(player);
+  player._abilityFx = {
+    type: 'fox_pull_wave',
+    startMs: now,
+    waveRadiusTiles: FOX_PULL_RADIUS_TILES,
+    originHole: originHole,
+    _soundwaveHits: new Set()
+  };
+  player.abilityActive = true;
+  showEntityChatBubble(player, FOX_PULL_CHAT_LINE);
 }
 
-function updateRoarAbilityState(nowMs) {
-  const player = game.player;
-  const fx = playerRoarAbilityActiveFx(player);
+function finishSoundwaveAbility(player, nowMs, startCooldown) {
+  const fx = playerSoundwaveAbilityActiveFx(player);
   if (!fx) return;
-  const now = nowMs != null ? nowMs : performance.now();
-  if (roarAbilityFadeAlpha(now - fx.startMs) <= 0.001) {
-    finishRoarAbility(player, now, true);
+  if (startCooldown) {
+    if (fx.type === 'fox_pull_wave') startFoxPullAbilityCooldown(player, nowMs);
+    else startRoarStyleAbilityCooldown(player, nowMs);
+  }
+  player._abilityFx = null;
+  player.abilityActive = false;
+  if (fx.type === 'roar_style') {
+    player._kickStopFromSpeed = null;
+    player._kickLockAngle = null;
   }
 }
 
-function drawLionRoarFx(ctx, camera, player, nowMs, baseAlpha) {
-  const fx = playerRoarAbilityActiveFx(player);
+function finishRoarAbility(player, nowMs, startCooldown) {
+  if (!playerRoarAbilityActiveFx(player)) return;
+  finishSoundwaveAbility(player, nowMs, startCooldown);
+}
+
+function finishFoxPullAbility(player, nowMs, startCooldown) {
+  if (!playerFoxPullWaveActiveFx(player)) return;
+  finishSoundwaveAbility(player, nowMs, startCooldown);
+}
+
+function updateRoarAbilityState(nowMs) {
+  const now = nowMs != null ? nowMs : performance.now();
+  updateSoundwaveHits(now);
+  const player = game.player;
+  const fx = playerSoundwaveAbilityActiveFx(player);
+  if (!fx) return;
+  if (playerClimateBlocksHoldInput(player, now)) {
+    finishSoundwaveAbility(player, now, true);
+    return;
+  }
+  if (roarAbilityFadeAlpha(now - fx.startMs) <= 0.001) {
+    finishSoundwaveAbility(player, now, true);
+  }
+}
+
+function drawSoundwaveFx(ctx, camera, player, nowMs, baseAlpha) {
+  const fx = playerSoundwaveAbilityActiveFx(player);
   if (!fx) return false;
   const elapsed = nowMs - fx.startMs;
   const fade = roarAbilityFadeAlpha(elapsed);
   if (fade <= 0.001) return false;
 
-  const center = player.getCenter();
+  const center = soundwaveDrawCenterWorld(player, fx);
   const sx = (center.x - camera.x) * camera.scale + ctx.canvas.width / 2;
   const sy = (center.y - camera.y) * camera.scale + ctx.canvas.height / 2;
-  const fullR = ROAR_STYLE_RADIUS_TILES * TILE_SIZE * camera.scale;
+  const radiusTiles = soundwaveRadiusTilesForFx(fx);
+  const fullR = radiusTiles * TILE_SIZE * camera.scale;
   const expandT = Math.min(1, elapsed / ROAR_STYLE_EXTEND_MS);
   const eased = 1 - Math.pow(1 - expandT, 3);
   const radius = fullR * eased;
@@ -5501,6 +8697,10 @@ function drawLionRoarFx(ctx, camera, player, nowMs, baseAlpha) {
   return true;
 }
 
+function drawLionRoarFx(ctx, camera, player, nowMs, baseAlpha) {
+  return drawSoundwaveFx(ctx, camera, player, nowMs, baseAlpha);
+}
+
 function playerKickAbilityActiveFx(player) {
   const fx = player && player._abilityFx;
   if (!fx || !isKickStyleAbilityFxType(fx.type)) return null;
@@ -5509,27 +8709,32 @@ function playerKickAbilityActiveFx(player) {
 
 function playerKickAbilityLocksMove(player) {
   if (playerRoarAbilityLocksMove(player)) return true;
+  if (playerYetiFreezeWaveLocksMove(player)) return true;
   if (playerCauseWaveSlowActive(player)) return true;
   const fx = playerKickAbilityActiveFx(player);
   if (!fx) return false;
-  if (fx.type === 'bear_claw_slash') return false;
-  return kickAbilityFadeAlpha(performance.now() - fx.startMs) > 0.001;
+  const elapsed = performance.now() - fx.startMs;
+  if (fx.type === 'bear_claw_slash') return bearClawSlashAlpha(elapsed) > 0.001;
+  return kickAbilityFadeAlpha(elapsed) > 0.001;
 }
 
 function playerAbilityHudActive(player, nowMs) {
   if (!player) return false;
   if (player._moleDigging) return true;
   if (playerSpiderWebAbilityActive(player)) return true;
+  if (playerCobraVenomAbilityActive(player)) return true;
+  if (playerYetiHoldActive(player)) return true;
+  if (playerYetiFreezeWaveActiveFx(player)) return true;
   if (playerChargeAbilityActive(player)) return true;
   if (playerInflateAbilityActive(player)) return true;
   if (playerShellAbilityActive(player)) return true;
   if (playerExtraBoostActive(player)) return true;
   if (playerIceSlideBoostActive(player, game.map)) return true;
   if (playerCauseWaveSlowActive(player, nowMs)) return true;
-  const roarFx = playerRoarAbilityActiveFx(player);
-  if (roarFx) {
+  const waveFx = playerSoundwaveAbilityActiveFx(player);
+  if (waveFx) {
     const now = nowMs != null ? nowMs : performance.now();
-    return roarAbilityFadeAlpha(now - roarFx.startMs) > 0.001;
+    return roarAbilityFadeAlpha(now - waveFx.startMs) > 0.001;
   }
   const fx = playerKickAbilityActiveFx(player);
   if (!fx) return false;
@@ -5542,7 +8747,6 @@ function playerAbilityHudActive(player, nowMs) {
 function applyKickAbilityDecel(player, dt, iceSliding) {
   const now = performance.now();
   const fx = player._abilityFx;
-  if (fx && fx.type === 'bear_claw_slash') return;
   let startMs = null;
   if (playerCauseWaveSlowActive(player, now)) {
     startMs = player._causeWaveSlowStartMs != null ? player._causeWaveSlowStartMs : now;
@@ -5636,48 +8840,67 @@ function bearClawSlashAlpha(elapsed) {
   return 1 - out / fadeOutMs;
 }
 
-function bearClawSlashLayout(innerRadius, scale) {
-  const img = AbilityImages.get('bear_ability');
-  const clawScale = scale * BEAR_CLAW_IMAGE_SCALE;
-  const aw = ((img && (img.naturalWidth || img.width)) || 148) * clawScale;
-  const ah = ((img && (img.naturalHeight || img.height)) || 132) * clawScale;
-  const gap = innerRadius * BEAR_CLAW_BODY_GAP_FRAC;
-  const centerLocalY = innerRadius + gap + ah / 2;
-  const colliderR = Math.max(aw, ah) * 0.5 * BEAR_CLAW_COLLIDER_RADIUS_MULT;
-  return { img, aw, ah, centerLocalY, colliderR };
-}
-
 function getBearClawSlashCircleWorld(player, nowMs, tileSize) {
   const fx = player && player._abilityFx;
-  if (!fx || fx.type !== 'bear_claw_slash') return null;
+  if (!fx || fx.type !== SCRATCHER_FX_TYPE) return null;
   const now = nowMs != null ? nowMs : performance.now();
   const elapsed = now - fx.startMs;
-  if (bearClawSlashAlpha(elapsed) <= 0.001) return null;
-  if (fx.worldCx == null || fx.worldCy == null || fx.colliderR == null) return null;
-  return {
-    cx: fx.worldCx,
-    cy: fx.worldCy,
-    r: fx.colliderR
-  };
+  const circle = scratcherClawCircle(player, elapsed, tileSize || TILE_SIZE, true);
+  if (!circle) return null;
+  return { cx: circle.cx, cy: circle.cy, r: circle.r };
 }
 
-function drawBearClawSlashFxWorld(ctx, camera, nowMs, fx, baseAlpha) {
+/** Bear/polar: art needs horizontal mirror; sabertooth uses separate left/right PNGs as-authored. */
+function drawScratcherClawImage(ctx, img, aw, ah, mirrorSingleClaw) {
+  if (!img || !(aw > 0) || !(ah > 0)) return;
+  if (mirrorSingleClaw) ctx.scale(-1, 1);
+  ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+}
+
+function drawBearClawSlashFxWorld(ctx, camera, nowMs, player, fx, baseAlpha) {
   const elapsed = nowMs - fx.startMs;
   const fade = bearClawSlashAlpha(elapsed);
-  if (fade <= 0.001) return false;
-  const img = AbilityImages.get('bear_ability');
-  const aw = (fx.clawAwWorld || 0) * camera.scale;
-  const ah = (fx.clawAhWorld || 0) * camera.scale;
-  const sx = (fx.worldCx - camera.x) * camera.scale + ctx.canvas.width / 2;
-  const sy = (fx.worldCy - camera.y) * camera.scale + ctx.canvas.height / 2;
+  if (fade <= 0.001 || !player) return false;
+  const ts = (game.map && game.map.tileSize) || TILE_SIZE;
+  const state = scratcherClawCircle(player, elapsed, ts, true);
+  if (!state) return false;
+  const progress =
+    state.progress != null
+      ? state.progress
+      : scratcherClawProgress(elapsed, true);
+  const lyWorld =
+    state.layout.originLy +
+    (state.layout.endLy - state.layout.originLy) * (progress != null ? progress : 1);
+  const sx = (player.x - camera.x) * camera.scale + ctx.canvas.width / 2;
+  const sy = (player.y - camera.y) * camera.scale + ctx.canvas.height / 2;
+  const cam = camera.scale;
+  const lyPx = lyWorld * cam;
+  const latPx = state.layout.lateral * cam;
 
   ctx.save();
   ctx.globalAlpha = baseAlpha * fade;
   ctx.translate(sx, sy);
-  ctx.rotate(fx.worldAngle);
-  if (img && aw > 0 && ah > 0) {
-    ctx.scale(-1, 1);
-    ctx.drawImage(img, -aw / 2, -ah / 2, aw, ah);
+  ctx.rotate(state.frame.ang);
+
+  if (state.layout.isSabertooth && state.layout.lateral > 0) {
+    const leftImg = AbilityImages.get(SABERTOOTH_CLAW_LEFT_ABILITY);
+    const rightImg = AbilityImages.get(SABERTOOTH_CLAW_RIGHT_ABILITY) || leftImg;
+    const left = scratcherClawImageScreenSize(leftImg, state.frame.scaleWorld, cam);
+    const right = scratcherClawImageScreenSize(rightImg, state.frame.scaleWorld, cam);
+    ctx.save();
+    ctx.translate(-latPx, lyPx);
+    drawScratcherClawImage(ctx, leftImg, left.w, left.h, false);
+    ctx.restore();
+    ctx.save();
+    ctx.translate(latPx, lyPx);
+    drawScratcherClawImage(ctx, rightImg, right.w, right.h, false);
+    ctx.restore();
+  } else {
+    const img = AbilityImages.get('bear_ability');
+    const aw = state.layout.aw * cam;
+    const ah = state.layout.ah * cam;
+    ctx.translate(0, lyPx);
+    drawScratcherClawImage(ctx, img, aw, ah, true);
   }
   ctx.restore();
   return true;
@@ -5962,21 +9185,23 @@ function drawPlayerAbilityOverlays(ctx, player, camera, timeSec, nowMs) {
   drawCauseWaves(ctx, camera, now);
   drawHowls(ctx, camera, now, animalAlpha);
 
-  if (playerExtraBoostActive(player)) {
-    const boostFx = player._abilityFx;
-    if (!drawExtraBoostWorldMark(ctx, camera, boostFx, animalAlpha, now)) {
-      finishExtraBoostAbility(player, now, true);
+  if (playerSoundwaveAbilityActiveFx(player)) {
+    const overlayAlpha =
+      playerFoxPullWaveActiveFx(player) && playerHoleShown(player, now) <= 0.012 ? 1 : animalAlpha;
+    if (!drawSoundwaveFx(ctx, camera, player, now, overlayAlpha)) {
+      finishSoundwaveAbility(player, now, true);
     }
   }
-  if (playerUsesRoarStyleAbility(player.animal)) {
-    if (!drawLionRoarFx(ctx, camera, player, now, animalAlpha)) {
-      finishRoarAbility(player, now, true);
+
+  if (playerUsesYetiFreezeAbility(player.animal)) {
+    if (!drawYetiFreezeFx(ctx, camera, player, now, animalAlpha)) {
+      finishYetiFreezeWave(player, now, false);
     }
   }
 
   const fx = player._abilityFx;
-  if (fx && fx.type === 'bear_claw_slash') {
-    const clawAlive = drawBearClawSlashFxWorld(ctx, camera, now, fx, animalAlpha);
+  if (fx && fx.type === SCRATCHER_FX_TYPE) {
+    const clawAlive = drawBearClawSlashFxWorld(ctx, camera, now, player, fx, animalAlpha);
     if (!clawAlive) finishBearClawAbility(player, now);
   }
 
@@ -6018,6 +9243,8 @@ function drawPlayerAbilityOverlays(ctx, player, camera, timeSec, nowMs) {
 
 function tryStartMoleDig(player) {
   if (!player || player.animal !== 'mole') return false;
+  const nowMs = performance.now();
+  if (playerClimateBlocksHoldInput(player, nowMs)) return false;
   if (player._moleDigging) return true;
   if (player._digBlockedUntilRelease) return false;
   if (player._died || isDeathSpectating()) return false;
@@ -6027,6 +9254,7 @@ function tryStartMoleDig(player) {
   player._moleDigging = true;
   player._diveHoldResume = true;
   player._diveUnstuck = false;
+  player._diveSolidFoodUnstuck = false;
   player._diveReenterFromHill = false;
   player._diveBubbleFill = MOLE_DIG_BUBBLE_COLOR;
   player.breath = 100;
@@ -6046,6 +9274,7 @@ function playerStartDive(player) {
   player._diveBubbleFill = null;
   player._diveHoldResume = true;
   player._diveUnstuck = false;
+  player._diveSolidFoodUnstuck = false;
   player._diveReenterFromHill = false;
   player.breath = 100;
   const ch = game.hud && game.hud.water;
@@ -6072,9 +9301,12 @@ function playerStopDive(player, nowMs, opts) {
   player.breath = 100;
   const now = nowMs != null ? nowMs : performance.now();
   if (moleDig) {
-    player._abilityCooldownUntilMs = now + MOLE_DIG_COOLDOWN_MS;
-    player._abilityCooldownTotalMs = MOLE_DIG_COOLDOWN_MS;
-    player.abilityCooldown = MOLE_DIG_COOLDOWN_MS / 1000;
+    const interruptHold = !!(opts && opts.interruptHold);
+    if (!interruptHold) {
+      player._abilityCooldownUntilMs = now + MOLE_DIG_COOLDOWN_MS;
+      player._abilityCooldownTotalMs = MOLE_DIG_COOLDOWN_MS;
+      player.abilityCooldown = MOLE_DIG_COOLDOWN_MS / 1000;
+    }
     if (opts && opts.blockUntilRelease) player._digBlockedUntilRelease = true;
   } else {
     player._diveCooldownUntilMs = now + DIVING_COOLDOWN_SEC * 1000;
@@ -6086,8 +9318,14 @@ function playerStopDive(player, nowMs, opts) {
   }
   player._diveUnstuck = true;
   const leftWater = !!(opts && opts.leftWater);
-  if (!leftWater && game.map && game.map.isPointOnHillOrRock(player.x, player.y, true)) {
-    player._diveReenterFromHill = true;
+  if (!leftWater && game.map) {
+    if (game.map.isPointOnHillOrRock(player.x, player.y, true)) {
+      player._diveReenterFromHill = true;
+    }
+    if (playerOverlappingSolidFoodForDiveUnstuck(player, game.map)) {
+      player._diveReenterFromHill = true;
+      player._diveSolidFoodUnstuck = true;
+    }
   }
 }
 
@@ -6109,6 +9347,9 @@ function playerUsesIceSlideBoostAbility(animal) {
 function playerIceSlideBoostInputHeld(player, map) {
   if (!player || !map) return false;
   if (!playerUsesIceSlideBoostAbility(player.animal)) return false;
+  const now = performance.now();
+  if (playerIsPoisoned(player, now)) return false;
+  if (playerClimateBlocksHoldInput(player, now)) return false;
   if (!playerIsIceSliding(player, map)) return false;
   return !!game.mouseRightHeld;
 }
@@ -6142,31 +9383,90 @@ function drawIceSlideBoostCircles(ctx, outerRadius, timeSec, iceSpeedWorld) {
   ctx.restore();
 }
 
-function drawPlayerDivingCircles(ctx, innerRadius, timeSec, alpha, fill) {
-  if (alpha <= 0.001 || !(innerRadius > 0) || !(DIVING_IMAGE_EXTENT > 0)) return;
-  const diveScale = innerRadius / DIVING_IMAGE_EXTENT;
-  const tDive = timeSec * DIVING_PULSE_TSPOTS;
+function drawPlayerPulseCircles(
+  ctx,
+  innerRadius,
+  timeSec,
+  alpha,
+  fill,
+  pulseTspots,
+  circles,
+  circleSpread,
+  imageExtent,
+  radiusMult,
+  radiusMaxMult
+) {
+  const extent = imageExtent > 0 ? imageExtent : DIVING_IMAGE_EXTENT;
+  if (alpha <= 0.001 || !(innerRadius > 0) || !(extent > 0) || !circles || !circles.length) return;
+  const diveScale = innerRadius / extent;
+  const spread = circleSpread != null ? circleSpread : DIVING_CIRCLE_SPREAD;
+  const pulseRate = pulseTspots != null ? pulseTspots : DIVING_PULSE_TSPOTS;
+  const tDive = timeSec * pulseRate;
+  const rScale = radiusMult != null ? radiusMult : 1;
+  const rMaxScale = radiusMaxMult != null ? radiusMaxMult : rScale;
   ctx.save();
   ctx.globalAlpha *= alpha;
   ctx.fillStyle = fill || DIVING_FILL;
-  const rMin = DIVING_CIRCLE_R_MIN * diveScale;
-  const rMax = DIVING_CIRCLE_R_MAX * diveScale;
-  for (let i = 0; i < DIVING_CIRCLES.length; i++) {
-    const c = DIVING_CIRCLES[i];
+  const rMin = DIVING_CIRCLE_R_MIN * diveScale * rScale;
+  const rMax = DIVING_CIRCLE_R_MAX * diveScale * rMaxScale;
+  for (let i = 0; i < circles.length; i++) {
+    const c = circles[i];
     const t = 0.5 + 0.5 * Math.sin(tDive * DIVING_PULSE_SIN_SCALE + c.phase);
     const r = rMin + (rMax - rMin) * t;
     if (r <= 0.15) continue;
     ctx.beginPath();
-    ctx.arc(
-      c.x * DIVING_CIRCLE_SPREAD * diveScale,
-      c.y * DIVING_CIRCLE_SPREAD * diveScale,
-      r,
-      0,
-      Math.PI * 2
-    );
+    ctx.arc(c.x * spread * diveScale, c.y * spread * diveScale, r, 0, Math.PI * 2);
     ctx.fill();
   }
   ctx.restore();
+}
+
+const ARCTIC_FREEZE_IMAGE_EXTENT = CC_AURA_IMAGE_EXTENT;
+
+function drawPlayerDivingCircles(ctx, innerRadius, timeSec, alpha, fill, pulseTspots) {
+  drawPlayerPulseCircles(
+    ctx,
+    innerRadius,
+    timeSec,
+    alpha,
+    fill,
+    pulseTspots,
+    DIVING_CIRCLES,
+    DIVING_CIRCLE_SPREAD,
+    DIVING_IMAGE_EXTENT
+  );
+}
+
+function drawArcticFreezeCircles(ctx, innerRadius, timeSec, alpha, dotFill) {
+  drawPlayerPulseCircles(
+    ctx,
+    innerRadius,
+    timeSec,
+    alpha,
+    dotFill || ARCTIC_FREEZE_DOT_FILL,
+    null,
+    DIVING_CIRCLES,
+    CC_AURA_CIRCLE_SPREAD,
+    CC_AURA_IMAGE_EXTENT,
+    CC_AURA_CIRCLE_RADIUS_MULT,
+    CC_AURA_CIRCLE_R_MAX_MULT
+  );
+}
+
+function drawStunCircles(ctx, innerRadius, timeSec, alpha, dotFill) {
+  drawPlayerPulseCircles(
+    ctx,
+    innerRadius,
+    timeSec,
+    alpha,
+    dotFill || STUN_DOT_FILL,
+    STUN_PULSE_TSPOTS,
+    DIVING_CIRCLES,
+    CC_AURA_CIRCLE_SPREAD,
+    CC_AURA_IMAGE_EXTENT,
+    CC_AURA_CIRCLE_RADIUS_MULT,
+    CC_AURA_CIRCLE_R_MAX_MULT
+  );
 }
 
 function drawDiveBodyDot(ctx, spriteScale, offset, radius, color) {
@@ -6281,6 +9581,7 @@ function playerApplyWaterDropGain(player, amount) {
   player.water = Math.max(0, Math.min(100, player.water + amount));
   player._waterDepletionPaused = true;
   player._landWaterSpikeNextMs = null;
+  if (player !== game.player) return;
   const ch = game.hud.water;
   ch.from = ch.value;
   ch.target = player.water;
@@ -6297,6 +9598,7 @@ function playerAddWater(player, amount) {
 
 function applyLandWaterSpike(player) {
   player.water = Math.max(0, player.water - WATER_LAND_SPIKE_AMOUNT);
+  if (player !== game.player) return;
   const ch = game.hud.water;
   ch.from = ch.value;
   ch.target = player.water;
@@ -6311,6 +9613,7 @@ function applyLandWaterRefillSpike(player) {
   const amount =
     kind === 'mud' ? WATER_LAND_MUD_REFILL_SPIKE_AMOUNT : WATER_LAND_REFILL_SPIKE_AMOUNT;
   player.water = Math.min(100, player.water + amount);
+  if (player !== game.player) return;
   const ch = game.hud.water;
   ch.from = ch.value;
   ch.target = player.water;
@@ -6445,13 +9748,25 @@ class Player {
     this._chargeBlendOutMs = null;
     this._chargeBlockedUntilRmbRelease = false;
     this._webBlockedUntilRmbRelease = false;
+    this._cobraVenomBlockedUntilRelease = false;
     this._inflateBlockedUntilRelease = false;
     this._shellBlockedUntilRelease = false;
     this._diveUnstuck = false;
+    this._diveSolidFoodUnstuck = false;
     this._diveReenterFromHill = false;
     this._spiderOnCobwebPrev = false;
+    this._spiderCobwebUnstuck = false;
     this._cobwebPrey = null;
     this._poisonUntilMs = null;
+    this._poisonDrainPerSec = null;
+    this._arcticFreezeUntilMs = null;
+    this._arcticFreezeNextMs = null;
+    this._arcticClimateInside = false;
+    this._arcticLandBurnUntilMs = null;
+    this._arcticLandBurnNextMs = null;
+    this._arcticLandBurnZoneInside = false;
+    this._arcticClimateBurn = false;
+    this._stunUntilMs = null;
     this.stunned = 0;
     this.poisoned = 0;
     this.invulnerable = 120; // 2s spawn invuln
@@ -6513,16 +9828,26 @@ class Player {
       );
     }
     if (this.animal === 'donkey') AbilityImages.load('donkey_ability');
-    else if (playerUsesBearClawAbility(this.animal)) AbilityImages.load('bear_ability');
+    else if (playerUsesBearClawAbility(this.animal)) loadScratcherAbilityImages(this.animal);
     else if (this.animal === 'zebra') AbilityImages.load('zebra_ability');
     else if (this.animal === 'blue_whale') AbilityImages.load('blue_whale_ability');
     else if (this.animal === 'elephant') AbilityImages.load('elephant_ability');
+    else if (this.animal === 'mammoth' && typeof FoodImages !== 'undefined') FoodImages.request('snowball');
+    else if (playerUsesYetiFreezeAbility(this.animal)) {
+      AbilityImages.load(YETI_SNOWFLAKE_IMAGE);
+      if (typeof FoodImages !== 'undefined') FoodImages.request('snowball');
+    }
     else if (CHARGE_ABILITY_ANIMALS[this.animal]) AbilityImages.load(CHARGE_ABILITY_ANIMALS[this.animal]);
     else if (this.animal === 'pufferfish') AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
     else if (SHELL_ABILITY_IMAGES[this.animal]) AbilityImages.load(SHELL_ABILITY_IMAGES[this.animal]);
     else if (this.animal === 'killer_whale') AbilityImages.load('killer_whale_ability');
     else if (playerUsesDragonFireAbility(this.animal)) AbilityImages.load(DRAGON_FIRE_ABILITY_IMAGE);
     else if (playerUsesHoldSpiderWebAbility(this.animal)) AbilityImages.load(SPIDER_WEB_ABILITY_IMAGE);
+    else if (playerUsesHoldCobraVenomAbility(this.animal)) {
+      AbilityImages.load(COBRA_VENOM_ABILITY_IMAGE);
+      CobraVenomBodyImage.load();
+      CobraVenomHeadImage.load();
+    }
     const kickFxForAnimal = playerUsesDigHoleAbility(this.animal)
       ? 'dig_hole'
       : this.animal === 'donkey'
@@ -6541,9 +9866,13 @@ class Player {
       this._kickStopFromSpeed = null;
       this._kickLockAngle = null;
     } else if (kickFxForAnimal && this._abilityFx && this._abilityFx.type !== kickFxForAnimal) {
-      this._abilityFx = null;
-      this._kickStopFromSpeed = null;
-      this._kickLockAngle = null;
+      if (this._abilityFx.type === 'spider_web') {
+        stopSpiderWebAbility(this, performance.now(), false);
+      } else {
+        this._abilityFx = null;
+        this._kickStopFromSpeed = null;
+        this._kickLockAngle = null;
+      }
     }
     if (
       this._abilityFx &&
@@ -6554,6 +9883,11 @@ class Player {
     }
     if (this._abilityFx && this._abilityFx.type === 'spider_web' && !playerUsesHoldSpiderWebAbility(this.animal)) {
       stopSpiderWebAbility(this, performance.now(), false);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'cobra_venom' && !playerUsesHoldCobraVenomAbility(this.animal)) {
+      this._abilityFx = null;
+      this.abilityActive = false;
+      this._cobraVenomBlockedUntilRelease = false;
     }
     if (this._abilityFx && this._abilityFx.type === 'inflate' && !playerUsesHoldInflateAbility(this.animal)) {
       stopInflateAbility(this, performance.now(), false);
@@ -6566,8 +9900,24 @@ class Player {
       finishExtraBoostAbility(this, performance.now(), false);
       playerCancelDash(this);
     }
-    if (this._abilityFx && this._abilityFx.type === 'roar_style' && !playerUsesRoarStyleAbility(this.animal)) {
+    if (
+      this._abilityFx &&
+      this._abilityFx.type === 'roar_style' &&
+      !playerUsesRoarStyleAbility(this.animal)
+    ) {
       finishRoarAbility(this, performance.now(), false);
+    } else if (
+      this._abilityFx &&
+      this._abilityFx.type === 'fox_pull_wave' &&
+      !playerUsesFoxPullAbility(this.animal)
+    ) {
+      finishFoxPullAbility(this, performance.now(), false);
+    }
+    if (this._abilityFx && this._abilityFx.type === 'yeti_ball' && !playerUsesYetiFreezeAbility(this.animal)) {
+      stopYetiHoldWithoutCast(this, performance.now());
+    }
+    if (this._abilityFx && this._abilityFx.type === 'yeti_freeze' && !playerUsesYetiFreezeAbility(this.animal)) {
+      finishYetiFreezeWave(this, performance.now(), false);
     }
     if (!playerUsesCauseWaveAbility(this.animal)) {
       this._causeWaveSlowUntilMs = null;
@@ -6667,6 +10017,11 @@ class Player {
         }
       }
     }
+
+    const nowMs = performance.now();
+    if (playerHoldStyleAbilityActive(this, nowMs) && playerShouldInterruptHoldAbilitiesForLowWater(this)) {
+      playerInterruptHoldAbilities(this, nowMs);
+    }
   }
 
   updateHealth(dt) {
@@ -6683,6 +10038,19 @@ class Player {
 
     const noWater = playerHasNoWaterHealthDrain(this);
     const nowMs = performance.now();
+    updatePlayerArcticFreeze(this, game.map, nowMs);
+    updatePlayerArcticLandBurn(this, game.map, nowMs);
+    updateEntityStunTimer(this, nowMs);
+    if (playerIsArcticFrozen(this, nowMs) || playerIsStunned(this, nowMs)) {
+      if (this._dashPeakSpeed > 0) playerCancelDash(this);
+      entityEnforceCcMoveSpeedLimit(this, game.map, nowMs);
+    }
+    if (
+      playerIsInHoldAbilityOrDive(this, nowMs) &&
+      playerShouldInterruptHoldAbilitiesForClimate(this, nowMs)
+    ) {
+      playerInterruptHoldAbilitiesForClimate(this, nowMs);
+    }
     const cobwebSafe = playerSpiderCobwebTerrainBypass(this, game.map);
     const hazard = cobwebSafe ? null : playerTouchesBurnHazard(this, game.map);
     const inWater = playerWaterSourceKind(game.map, this) === 'water';
@@ -6733,7 +10101,7 @@ class Player {
         }
         if (this._burnExtinguishOnNextTick || nowMs >= this._burnUntilMs) {
           playerExtinguishBurn(this, nowMs);
-        } else {
+        } else if (!this._arcticClimateBurn) {
           this._burnWaterDropsThisTick = 0;
           playerStartLavaDamagePulse(this);
         }
@@ -6772,7 +10140,11 @@ class Player {
     updateEntityPoisonTimers(this, nowMs);
     let poisonLost = 0;
     if (playerIsPoisoned(this, nowMs)) {
-      poisonLost = poisonHealthDrainPerSec(this.maxHealth) * dt;
+      const rate =
+        this._poisonDrainPerSec != null && this._poisonDrainPerSec > 0
+          ? this._poisonDrainPerSec
+          : poisonHealthDrainPerSecForDuration(this.maxHealth, POISON_DURATION_MS);
+      poisonLost = rate * dt;
       if (poisonLost > 0) this.health -= poisonLost;
     }
 
@@ -6780,16 +10152,23 @@ class Player {
     const lost = prevHealth - this.health;
     const healMult = this._healingStoneHealMult > 1 ? this._healingStoneHealMult : 1;
     const onHealingStone = healMult > 1;
+    const climateDebuff =
+      playerIsArcticFrozen(this, nowMs) ||
+      playerIsStunned(this, nowMs) ||
+      playerIsArcticLandBurning(this, nowMs);
     const canNormalRegen =
       !burning &&
+      !climateDebuff &&
       !noWater &&
       !(this._lavaDrainRemaining > 0) &&
       !playerIsPoisoned(this, nowMs) &&
       this.health < this.maxHealth;
     if (lost > 1e-4) {
-      playerNotifyHealthDamage(this, lost);
-      const nonPoisonLost = Math.max(0, lost - poisonLost);
-      if (nonPoisonLost > 1e-4) cobwebPreyReleaseOnDamage(this, nowMs);
+      if (this === game.player) {
+        playerNotifyHealthDamage(this, lost);
+        const nonPoisonLost = Math.max(0, lost - poisonLost);
+        if (nonPoisonLost > 1e-4) cobwebPreyReleaseOnDamage(this, nowMs);
+      }
     }
     if (onHealingStone && this.health < this.maxHealth) {
       this.health = Math.min(
@@ -6817,16 +10196,30 @@ class Player {
       this.health = 0;
       this._lavaDrainRemaining = 0;
       this._lavaDrainRate = 0;
-      die();
+      if (this._standStillSpawn) {
+        worldSpawnHandleDeath(this);
+      } else if (this === game.player) {
+        die();
+      } else {
+        this._died = true;
+      }
     }
   }
 
   updateMushroomBushSpeedEnvelope(dt) {
     if (!this._mushroomBushEnvelopePhase) return 1;
     const targetKeep = this._mushroomBushEnvelopeKeep ?? MUSHROOM_BUSH_EDIBLE_DRAG_KEEP;
+    const downRate =
+      this._mushroomBushEnvelopeDownRate != null
+        ? this._mushroomBushEnvelopeDownRate
+        : MUSHROOM_BUSH_EDIBLE_ENVELOPE_DOWN_RATE;
+    const upRate =
+      this._mushroomBushEnvelopeUpRate != null
+        ? this._mushroomBushEnvelopeUpRate
+        : MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE;
     let mult = this._mushroomBushSpeedMult ?? 1;
     if (this._mushroomBushEnvelopePhase === 'down') {
-      const blend = 1 - Math.exp(-MUSHROOM_BUSH_EDIBLE_ENVELOPE_DOWN_RATE * dt);
+      const blend = 1 - Math.exp(-downRate * dt);
       mult += (targetKeep - mult) * blend;
       this._mushroomBushSpeedMult = mult;
       if (Math.abs(mult - targetKeep) < 0.012) {
@@ -6834,12 +10227,14 @@ class Player {
         this._mushroomBushEnvelopePhase = 'up';
       }
     } else if (this._mushroomBushEnvelopePhase === 'up') {
-      const blend = 1 - Math.exp(-MUSHROOM_BUSH_EDIBLE_ENVELOPE_UP_RATE * dt);
+      const blend = 1 - Math.exp(-upRate * dt);
       mult += (1 - mult) * blend;
       this._mushroomBushSpeedMult = mult;
       if (mult >= 0.992) {
         this._mushroomBushSpeedMult = 1;
         this._mushroomBushEnvelopePhase = null;
+        this._mushroomBushEnvelopeDownRate = null;
+        this._mushroomBushEnvelopeUpRate = null;
       }
     }
     return this._mushroomBushSpeedMult ?? 1;
@@ -6894,11 +10289,21 @@ class Player {
     if (this.invulnerable > 0) this.invulnerable = Math.max(0, this.invulnerable - dt * 60);
     updatePlayerHoleHide(this, performance.now());
     const holeMul = this._holeIn ? HOLE_MOVE_SPEED_MULT : 1;
+    const inflateMoveMult = playerInflateAbilitySpeedMult(this, performance.now());
+    const standStillSpawn = !!this._standStillSpawn;
 
     const moveStartX = this.x;
     const moveStartY = this.y;
 
     const iceSliding = playerIsIceSliding(this, game.map);
+    let abilityKnockLocoBlock = entityAbilityKnockbackBlocksLocomotion(this);
+    if (abilityKnockLocoBlock && game.map) {
+      entityUpdateAbilityKnockbackFlight(this, dt, game.map);
+      this.iceVx = 0;
+      this.iceVy = 0;
+      this.currentMoveSpeed = Math.hypot(this.vx || 0, this.vy || 0);
+      abilityKnockLocoBlock = entityAbilityKnockbackBlocksLocomotion(this);
+    }
     let foodDragKeep = 1;
     if (this._foodDragMult != null && this._foodDragMult < 1) {
       foodDragKeep = Math.min(foodDragKeep, this._foodDragMult);
@@ -6914,9 +10319,19 @@ class Player {
 
     const kickLock = playerKickAbilityLocksMove(this);
     const causeWaveRecover = playerCauseWaveSmoothRecoverActive(this);
-    if (game.mouseLeftHeld && !iceSliding && !kickLock) this.dash();
+    if (playerHoldAbilityBlocksDash(this)) {
+      if (playerIsDashActive(this)) playerCancelDash(this);
+    } else if (
+      !standStillSpawn &&
+      game.mouseLeftHeld &&
+      !iceSliding &&
+      !kickLock &&
+      !abilityKnockLocoBlock
+    ) {
+      this.dash();
+    }
 
-    if (playerIsDashActive(this)) {
+    if (playerIsDashActive(this) && !abilityKnockLocoBlock) {
       this._dashElapsed += dt;
       const dashDur = playerDashDurationSec(this);
       if (this._dashElapsed >= dashDur) {
@@ -6935,7 +10350,7 @@ class Player {
         }
       } else {
         const factor = playerDashSpeedFactor(this._dashElapsed, dashDur, playerDashRampUpSec(this));
-        const effectiveFactor = factor * foodDragKeep;
+        const effectiveFactor = factor * foodDragKeep * inflateMoveMult;
         this._dashMoveBlend = factor;
         if (iceSliding && playerExtraBoostActive(this)) {
           const speed = this._dashPeakSpeed * effectiveFactor * holeMul;
@@ -6986,7 +10401,8 @@ class Player {
     const targetY = game.mouseInitialized ? game.mouse.worldY : this.y;
     const dx = targetX - this.x;
     const dy = targetY - this.y;
-    const dist = Math.hypot(dx, dy);
+    const distRaw = Math.hypot(dx, dy);
+    const dist = standStillSpawn ? 0 : distRaw;
     const deadZone = 1;
     const alignThreshold = 0.35;
 
@@ -7027,7 +10443,7 @@ class Player {
           this._riverCurrentHillBlocked = false;
         }
       }
-      if (applyPush && !isDashing && !kickLock) {
+      if (applyPush && !isDashing && !kickLock && !abilityKnockLocoBlock) {
         this.x += current.vx * dt;
         this.y += current.vy * dt;
       }
@@ -7044,7 +10460,13 @@ class Player {
         : 0;
 
     // 1. First rotate towards cursor (nose points toward mouse)
-    if (!kickLock && game.mouseInitialized && dist > 1) {
+    if (
+      !standStillSpawn &&
+      !kickLock &&
+      !abilityKnockLocoBlock &&
+      game.mouseInitialized &&
+      dist > 1
+    ) {
       const rotSpeed = 10;
       this.angle += angleDiff * (1 - Math.exp(-rotSpeed * dt));
     }
@@ -7053,7 +10475,8 @@ class Player {
     if (iceSliding) {
       this.vx = 0;
       this.vy = 0;
-    } else if (!kickLock) {
+    } else if (!kickLock && !abilityKnockLocoBlock) {
+      entityEnforceCcMoveSpeedLimit(this, game.map, performance.now());
       this._applyMushroomBushEnvelopeSpeed(false);
       this.x += this.vx * dt;
       this.y += this.vy * dt;
@@ -7071,16 +10494,19 @@ class Player {
     if (kickLock) {
       this.movedTowardCursor = false;
       applyKickAbilityDecel(this, dt, useIceSlide);
-    } else if (dist > deadZone && (useIceSlide || aligned)) {
+    } else if (!abilityKnockLocoBlock && dist > deadZone && (useIceSlide || aligned)) {
       const excess = dist - deadZone;
       const t = Math.min(1, excess / transitionWidth);
       const smoothFactor = t * t * (3 - 2 * t);
       let terrainSlow = getPlayerTerrainSpeedMultiplier(this, game.map);
       const chargeMult = playerChargeAbilitySpeedMult(this);
-      const inflateSpeedMult = playerInflateAbilitySpeedMult(this);
+      const inflateSpeedMult = inflateMoveMult;
       const shellSpeedMult = playerShellAbilitySpeedMult(this);
       const webSpeedMult = playerSpiderWebAbilitySpeedMult(this);
+      const cobraVenomSpeedMult = playerCobraVenomAbilitySpeedMult(this);
+      const yetiSnowMult = playerYetiSnowballFormSpeedMult(this, performance.now());
       const preySpeedMult = entityCobwebPreySpeedMult(this, performance.now());
+      const arcticFreezeMult = playerClimateDebuffSpeedMult(this, performance.now());
       let maxSpeed =
         TILE_SIZE *
         3 *
@@ -7091,7 +10517,10 @@ class Player {
         inflateSpeedMult *
         shellSpeedMult *
         webSpeedMult *
+        cobraVenomSpeedMult *
+        yetiSnowMult *
         preySpeedMult *
+        arcticFreezeMult *
         holeMul; // px/s
       const moveCurrent = game.map.getRiverCurrent(this.x, this.y, false);
       if (!this._riverCurrentHillBlocked) {
@@ -7115,6 +10544,8 @@ class Player {
 
     if (kickLock) {
       /* Decel already applied above. */
+    } else if (abilityKnockLocoBlock) {
+      /* Bite-flight integrator already moved the player this frame. */
     } else if (useIceSlide) {
       const iceSlideBoost = playerIceSlideBoostActive(this, game.map);
       const phi1 = this.angle + Math.PI / 2;
@@ -7179,7 +10610,8 @@ class Player {
         this.iceVy *= scale;
       }
       if (extraBoostOnIce && this._dashMoveBlend > 0 && !kickLock) {
-        const dashSpeed = this._dashPeakSpeed * this._dashMoveBlend * foodDragKeep * holeMul;
+        const dashSpeed =
+          this._dashPeakSpeed * this._dashMoveBlend * foodDragKeep * holeMul * inflateMoveMult;
         this.iceVx = this._dashDirX * dashSpeed;
         this.iceVy = this._dashDirY * dashSpeed;
         this.iceVelPhiPrev = Math.atan2(this.iceVy, this.iceVx);
@@ -7212,7 +10644,11 @@ class Player {
           }
           if (dashBlend > 0 && !this._hillPinchBraking) {
             const dashFloor =
-              (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep * holeMul;
+              (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) *
+              dashBlend *
+              foodDragKeep *
+              holeMul *
+              inflateMoveMult;
             this.currentMoveSpeed = Math.max(this.currentMoveSpeed, Math.min(targetSpeed, dashFloor));
           }
           const acceleration = this._hillPinchBraking ? 0 : targetSpeed * 12;
@@ -7230,7 +10666,11 @@ class Player {
         const residual = Math.hypot(this.vx, this.vy);
         if (dashBlend > 0 && !this._hillPinchBraking) {
           const dashFloor =
-            (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) * dashBlend * foodDragKeep * holeMul;
+            (this._dashPeakSpeed || TILE_SIZE * DASH_PEAK_SPEED_TILES) *
+            dashBlend *
+            foodDragKeep *
+            holeMul *
+            inflateMoveMult;
           this.currentMoveSpeed = Math.max(this.currentMoveSpeed, dashFloor);
           const moveSpeed = this.currentMoveSpeed * dt;
           if (moveSpeed > 0) {
@@ -7251,24 +10691,41 @@ class Player {
 
     let px = this.x;
     let py = this.y;
+    const holeCollisionPassthrough = entityHoleCollisionPassthrough(this);
     const phaseObstacles = playerPhasesObstacles(this);
     if (this.animal === 'spider' && game.map) {
       const onCobweb = playerSpiderCobwebTerrainBypass(this, game.map);
-      if (this._spiderOnCobwebPrev && !onCobweb) {
-        const push = playerCombinedObstaclePushAt(this, game.map, this.x, this.y);
-        if (Math.hypot(push.dx, push.dy) >= 0.45) this._diveUnstuck = true;
+      if (onCobweb) {
+        this._spiderCobwebUnstuck = false;
+      } else if (this._spiderOnCobwebPrev || this._spiderCobwebUnstuck) {
+        if (playerSpiderIllegalObstacleOverlap(this, game.map)) this._spiderCobwebUnstuck = true;
       }
     }
-    if (game.map) playerTryStartHillUnstuck(this, game.map);
-    const diveUnstuck = playerDiveUnstuckActive(this);
-    if (diveUnstuck) {
+    if (game.map && !holeCollisionPassthrough) playerTryStartHillUnstuck(this, game.map);
+    const diveObstacleUnstuck = playerSmoothObstacleUnstuckActive(this);
+    if (this._spiderCobwebUnstuck && !holeCollisionPassthrough) {
+      playerApplySpiderCobwebUnstuck(this, dt);
+      px = this.x;
+      py = this.y;
+    } else if (playerDiveObstacleUnstuckActive(this) && !holeCollisionPassthrough) {
       playerApplyDiveUnstuck(this, dt);
       px = this.x;
       py = this.y;
     }
+    if (!holeCollisionPassthrough) {
+    if (
+      !standStillSpawn &&
+      !phaseObstacles &&
+      playerChargeAbilityActive(this) &&
+      playerUsesRammerAbility(this.animal)
+    ) {
+      if (updateRammerChargeHitsForAttacker(this, performance.now(), moveStartX, moveStartY)) {
+        rammerStopChargeAfterHit(this, performance.now());
+      }
+    }
     if (
       !phaseObstacles &&
-      !diveUnstuck &&
+      !diveObstacleUnstuck &&
       !playerIsDragonTier(this.animal) &&
       !playerSpiderCobwebTerrainBypass(this, game.map)
     ) {
@@ -7307,7 +10764,7 @@ class Player {
       else clearPlayerHillPinchHold(this);
       this._hillPinchFrozen = !!this._hillPinchBraking && this.currentMoveSpeed < 4;
     }
-    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && !playerIgnoresMushroomBushCollision(this.animal)) {
+    if (!phaseObstacles && !diveObstacleUnstuck && !this._hillPinchFrozen && !playerIgnoresMushroomBushCollision(this.animal)) {
       const mushResolved = FoodSystem.resolvePlayerMushroomBushCollision(
         game.map,
         px,
@@ -7329,7 +10786,7 @@ class Player {
       px = mushResolved.x;
       py = mushResolved.y;
     }
-    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
+    if (!phaseObstacles && !diveObstacleUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
       const destructEdibleResolved = FoodSystem.resolvePlayerDestructibleEdibleFoodCollision(
         game.map,
         px,
@@ -7345,7 +10802,46 @@ class Player {
     }
     if (
       !phaseObstacles &&
-      !diveUnstuck &&
+      !diveObstacleUnstuck &&
+      !this._hillPinchFrozen &&
+      typeof SnailSystem !== 'undefined' &&
+      SnailSystem.resolvePlayerSnailCollision
+    ) {
+      const snailResolved = SnailSystem.resolvePlayerSnailCollision(
+        game.map,
+        px,
+        py,
+        this,
+        iceSliding,
+        dt,
+        moveStartX,
+        moveStartY
+      );
+      px = snailResolved.x;
+      py = snailResolved.y;
+    }
+    if (
+      !phaseObstacles &&
+      !diveObstacleUnstuck &&
+      !this._hillPinchFrozen &&
+      !this._standStillSpawn
+    ) {
+      const spawnResolved = worldSpawnResolvePlayerCollision(
+        game.map,
+        px,
+        py,
+        this,
+        iceSliding,
+        dt,
+        moveStartX,
+        moveStartY
+      );
+      px = spawnResolved.x;
+      py = spawnResolved.y;
+    }
+    if (
+      !phaseObstacles &&
+      !diveObstacleUnstuck &&
       !this._hillPinchFrozen &&
       !playerIgnoresHealingStoneCollision(this, game.map)
     ) {
@@ -7362,7 +10858,7 @@ class Player {
       px = stoneResolved.x;
       py = stoneResolved.y;
     }
-    if (!phaseObstacles && !diveUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
+    if (!phaseObstacles && !diveObstacleUnstuck && !this._hillPinchFrozen && typeof FoodSystem !== 'undefined') {
       const foodResolved = FoodSystem.resolvePlayerNonEdibleFoodCollision(
         game.map,
         px,
@@ -7377,6 +10873,7 @@ class Player {
       px = foodResolved.x;
       py = foodResolved.y;
     }
+    }
     this.x = px;
     this.y = py;
 
@@ -7387,8 +10884,10 @@ class Player {
     if (this.animal === 'spider' && game.map) {
       this._spiderOnCobwebPrev = playerSpiderCobwebTerrainBypass(this, game.map);
     }
-    tryTrapEntityInCobweb(this, game.map);
-    updateEntityCobwebPrey(this, performance.now(), dt);
+    if (!holeCollisionPassthrough) {
+      tryTrapEntityInCobweb(this, game.map);
+      updateEntityCobwebPrey(this, performance.now(), dt);
+    }
 
     const phiTrack = this.angle + Math.PI / 2;
     let trackVx = iceSliding ? this.iceVx || 0 : this.vx || 0;
@@ -7410,11 +10909,20 @@ class Player {
       FoodSystem.processHealingStoneContactForPlayer(game.map, this, performance.now(), dt);
     }
     this.updateWater(dt);
-    this.updateDiving(dt);
     this.updateHealth(dt);
+    if (this._standStillSpawn) {
+      if (this.diving) playerStopDive(this);
+      updateDiveVisualAlpha(this, dt);
+    } else {
+      this.updateDiving(dt);
+    }
   }
 
   updateDiving(dt) {
+    const climateNow = performance.now();
+    if (playerClimateBlocksHoldInput(this, climateNow) && playerIsInHoldAbilityOrDive(this, climateNow)) {
+      playerInterruptHoldAbilitiesForClimate(this, climateNow);
+    }
     if (this._died) {
       if (this.diving) playerStopDive(this);
       updateDiveVisualAlpha(this, dt);
@@ -7454,8 +10962,10 @@ class Player {
     } else if (
       this.animal === 'mole' &&
       playerAbilityInputHeld() &&
+      !this._digBlockedUntilRelease &&
+      !playerClimateBlocksHoldInput(this, climateNow) &&
       playerMoleCanDig(game.map, this) &&
-      !abilityInputDelayBlocksAction(performance.now())
+      !abilityInputDelayBlocksAction(climateNow)
     ) {
       tryStartMoleDig(this);
     }
@@ -7487,8 +10997,10 @@ class Player {
       ctx.translate(sx, sy + holeSink);
       if (holeVis < 0.999) ctx.scale(holeVis, holeVis);
     };
-    const imgW = PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
     const img = PlayerSprite.getImage(this.animal);
+    const imgW = img
+      ? img.naturalWidth || img.width
+      : PlayerSprite.imgWidth || MOUSE_SPRITE_REF_WIDTH;
     const imgH = img ? img.naturalHeight || img.height : MOUSE_SPRITE_REF_HEIGHT;
     const visualTiles = getPlayerEffectiveVisualTileScale(this);
     const tileOnScreen = TILE_SIZE * camera.scale;
@@ -7519,7 +11031,13 @@ class Player {
       ctx.globalAlpha = animalAlpha;
       ctx.globalCompositeOperation = 'source-over';
       poseHole();
-      ctx.rotate(this.angle);
+      const bodyAng =
+        this._kickLockAngle != null &&
+        this._abilityFx &&
+        this._abilityFx.type === SCRATCHER_FX_TYPE
+          ? this._kickLockAngle
+          : this.angle;
+      ctx.rotate(bodyAng);
 
       let contourColor = game.map
         ? game.map.getPlayerContourColor(this.x, this.y, this)
@@ -7527,25 +11045,25 @@ class Player {
       if (playerSpiderOnCobweb(this, game.map)) contourColor = SPIDER_WEB_CONTOUR_ON_COBWEB;
       const auraAlpha = this._healingStoneAuraAlpha != null ? this._healingStoneAuraAlpha : 0;
       const poisonAuraAlpha = entityPoisonAuraAlpha(this, timeSec, performance.now());
+      contourColor = entityPoisonContourColor(contourColor, this, timeSec, performance.now());
 
       if (playerIceSlideBoostActive(this, game.map)) {
         const iceSpeed = Math.hypot(this.iceVx || 0, this.iceVy || 0);
         drawIceSlideBoostCircles(ctx, outerRadius, timeSec, iceSpeed);
       }
-      ctx.save();
-      ctx.translate(ringOffset.x, ringOffset.y);
-      ctx.fillStyle = contourColor;
-      ctx.beginPath();
-      ctx.arc(0, 0, outerRadius, 0, Math.PI * 2);
-      ctx.arc(0, 0, innerRadius, 0, Math.PI * 2, true);
-      ctx.fill('evenodd');
-      if (auraAlpha > 0.001) {
-        drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
+      if (!playerYetiHideContourRing(this, performance.now())) {
+        ctx.save();
+        ctx.translate(ringOffset.x, ringOffset.y);
+        ctx.fillStyle = contourColor;
+        ctx.beginPath();
+        ctx.arc(0, 0, outerRadius, 0, Math.PI * 2);
+        ctx.arc(0, 0, innerRadius, 0, Math.PI * 2, true);
+        ctx.fill('evenodd');
+        if (auraAlpha > 0.001) {
+          drawHealingStoneContactAuraRing(ctx, outerRadius, ringThickness, auraAlpha);
+        }
+        ctx.restore();
       }
-      if (poisonAuraAlpha > 0.001) {
-        drawPoisonContactAuraRing(ctx, outerRadius, ringThickness, poisonAuraAlpha);
-      }
-      ctx.restore();
 
       const sprite = PlayerSprite.getImage(this.animal);
       const inflateFx = playerInflateAbilityActive(this) ? this._abilityFx : null;
@@ -7594,8 +11112,86 @@ class Player {
         spriteDrawY = imgOffsetY;
         spriteDrawW = drawW;
         spriteDrawH = drawH;
+      } else if (this.animal === 'cobra' && playerCobraVenomAbilityActive(this)) {
+        const cobraNow = performance.now();
+        const venomAb = AbilityImages.get(COBRA_VENOM_ABILITY_IMAGE);
+        drawCobraVenomAbilitySprite(
+          ctx,
+          sprite,
+          venomAb,
+          imgOffsetX,
+          imgOffsetY,
+          drawW,
+          drawH,
+          this._abilityFx,
+          cobraNow
+        );
       } else if (chargeImg) {
         ctx.drawImage(chargeImg, imgOffsetX, imgOffsetY, drawW, drawH);
+      } else if (playerUsesYetiFreezeAbility(this.animal)) {
+        const yetiNow = performance.now();
+        const snowBlend = playerYetiSnowballFormBlend(this, yetiNow);
+        const holdFx = playerYetiHoldActive(this) ? this._abilityFx : null;
+        const holdPhase = holdFx ? holdFx.phase : null;
+        const blendingOut = this._yetiFormBlendOutMs != null;
+        const snowTileScale = visualTiles * YETI_SNOWBALL_FORM_VISUAL_TILE_RATIO;
+        const snowDrawH = tileOnScreen * snowTileScale;
+        const snowDrawW = snowDrawH * (imgW / imgH);
+        const snowOffsetX = imgOffsetX + (drawW - snowDrawW) / 2;
+        const snowOffsetY = imgOffsetY + (drawH - snowDrawH) / 2;
+
+        const drawYetiBody = (alpha) => {
+          if (!(alpha > 0.001) || !sprite) return;
+          ctx.save();
+          ctx.globalAlpha *= alpha;
+          ctx.drawImage(sprite, imgOffsetX, imgOffsetY, drawW, drawH);
+          ctx.restore();
+        };
+
+        const drawHoldSnowball = (alpha) => {
+          if (!(alpha > 0.001)) return;
+          let snowImg =
+            typeof FoodImages !== 'undefined' ? FoodImages.get('snowball') : null;
+          if (!snowImg && typeof FoodImages !== 'undefined') {
+            FoodImages.request('snowball');
+            snowImg = FoodImages.get('snowball');
+          }
+          ctx.save();
+          ctx.globalAlpha *= alpha;
+          if (snowImg) {
+            ctx.drawImage(snowImg, snowOffsetX, snowOffsetY, snowDrawW, snowDrawH);
+          } else {
+            ctx.fillStyle = '#f4f8fc';
+            ctx.beginPath();
+            ctx.ellipse(
+              snowOffsetX + snowDrawW / 2,
+              snowOffsetY + snowDrawH / 2,
+              snowDrawW / 2,
+              snowDrawH / 2,
+              0,
+              0,
+              Math.PI * 2
+            );
+            ctx.fill();
+          }
+          ctx.restore();
+        };
+
+        if (blendingOut) {
+          drawYetiBody(1 - snowBlend);
+          drawHoldSnowball(snowBlend);
+        } else if (holdPhase === 'snowball') {
+          drawHoldSnowball(Math.max(snowBlend, 0.02));
+        } else if (holdPhase === 'hold') {
+          drawYetiBody(1);
+        } else if (sprite) {
+          ctx.drawImage(sprite, imgOffsetX, imgOffsetY, drawW, drawH);
+        } else {
+          ctx.fillStyle = this.color;
+          ctx.beginPath();
+          ctx.ellipse(0, 0, drawW / 2, drawH / 2, 0, 0, Math.PI * 2);
+          ctx.fill();
+        }
       } else if (sprite) {
         ctx.drawImage(sprite, imgOffsetX, imgOffsetY, drawW, drawH);
       } else {
@@ -7650,6 +11246,29 @@ class Player {
           spriteDrawH,
           poisonAuraAlpha
         );
+        ctx.restore();
+      }
+      const climateNow = performance.now();
+      if (playerIsArcticFrozen(this, climateNow)) {
+        ctx.save();
+        ctx.translate(ringOffset.x, ringOffset.y);
+        drawArcticFreezeContactAuraMask(
+          ctx,
+          outerRadius,
+          ringThickness,
+          spriteDrawX - ringOffset.x,
+          spriteDrawY - ringOffset.y,
+          spriteDrawW,
+          spriteDrawH,
+          1
+        );
+        ctx.restore();
+        ctx.save();
+        drawArcticFreezeCircles(ctx, innerRadius, timeSec, animalAlpha, ARCTIC_FREEZE_DOT_FILL);
+        ctx.restore();
+      } else if (playerIsStunned(this, climateNow)) {
+        ctx.save();
+        drawStunCircles(ctx, innerRadius, timeSec, animalAlpha, STUN_DOT_FILL);
         ctx.restore();
       }
       ctx.restore();
@@ -7942,6 +11561,19 @@ function playerIgnoresMudSlowdown(player, map) {
   return map.isPointOnHillOrRock(player.x, player.y, playerClimbsRocks(player.animal));
 }
 
+/** On a hill body while the ground tile is river/lake/water-spot — no water move slow. */
+function playerIgnoresWaterSlowdownOnHill(player, map) {
+  if (!player || !map || !playerIsOnHill(player, map)) return false;
+  if (map.isOnLakeIsland(player.x, player.y)) return false;
+  if (map.isLava(player.x, player.y)) return false;
+  if (map.getBiomeCached(player.x, player.y) === BIOMES.MUD) return false;
+  return (
+    map.isInRiver(player.x, player.y) ||
+    map.isInWaterSpot(player.x, player.y) ||
+    map.isInWaterOrLavaMainArea(player.x, player.y)
+  );
+}
+
 function playerIsOnHill(player, map) {
   if (!map || typeof map.isPointOnHillOrRock !== 'function') return false;
   return map.isPointOnHillOrRock(player.x, player.y, true);
@@ -8016,9 +11648,10 @@ function playerTryStartHillUnstuck(player, map) {
   if (!player || !map || playerDiveUnstuckActive(player)) return;
   if (playerIsDragonTier(player.animal) || playerPhasesObstacles(player)) return;
   if (playerSpiderCobwebTerrainBypass(player, map)) return;
-  if (!playerForbiddenHillOverlap(player, map)) return;
-  const push = playerHillOverlapPushAt(player, map, player.x, player.y);
-  if (Math.hypot(push.dx || 0, push.dy || 0) >= 0.45) player._diveUnstuck = true;
+  if (playerForbiddenHillOverlap(player, map)) {
+    const push = playerHillOverlapPushAt(player, map, player.x, player.y);
+    if (Math.hypot(push.dx || 0, push.dy || 0) >= 0.45) player._diveUnstuck = true;
+  }
 }
 
 function playerHillOverlapMagAt(player, map, x, y) {
@@ -8235,13 +11868,17 @@ function getPlayerTerrainSpeedMultiplier(player, map) {
   if (playerIsDragonTier(animal)) return 1;
   if (player._moleDigging) return 1;
 
-  const inRiver = map.isInRiver(player.x, player.y);
+  let inRiver = map.isInRiver(player.x, player.y);
   const inWaterMain = map.isInWaterOrLavaMainArea(player.x, player.y);
   const moveBiome = map.getBiomeCached(player.x, player.y);
   const inMud = moveBiome === BIOMES.MUD;
   const inWaterSpot = map.isInWaterSpot(player.x, player.y);
   const inLava = map.isLava(player.x, player.y);
-  const inWater = !inMud && !inLava && (inRiver || inWaterSpot || inWaterMain);
+  let inWater = !inMud && !inLava && (inRiver || inWaterSpot || inWaterMain);
+  if (playerIgnoresWaterSlowdownOnHill(player, map)) {
+    inRiver = false;
+    inWater = false;
+  }
 
   let mul = 1;
 
@@ -8266,7 +11903,7 @@ function getPlayerTerrainSpeedMultiplier(player, map) {
     else mul = 1;
   } else if (inRiver) {
     mul = 0.65;
-  } else if (inLava || inWater || inWaterSpot) {
+  } else if (inLava || inWater) {
     mul = 0.42;
   } else if (inMud && !playerIgnoresMudSlowdown(player, map)) {
     mul = 0.42;
@@ -8338,7 +11975,12 @@ function repositionPlayerToClosestArctic(player, fromBiome) {
   const maxY = getMaxArcticInternalY(map, minTiles);
   const minY = TILE_SIZE * 0.5;
 
-  if (player.y >= map.arcticHeight) {
+  const onOcean = map.getBaseBiome(player.x, player.y) === BIOMES.OCEAN;
+  if (onOcean || isOverOceanColumn(player.x)) {
+    player.x = getClosestLandX(player.x);
+  }
+
+  if (player.y >= map.arcticHeight || onOcean) {
     player.y = maxY;
   } else {
     player.y = Math.max(minY, Math.min(maxY, player.y));
@@ -8815,6 +12457,34 @@ function setHudBarsVisible(visible) {
   }
 }
 
+function abilitySlotLabelForAnimal(animal) {
+  if (playerUsesDragonFireAbility(animal)) return 'Fire';
+  if (playerUsesHoldDigAbility(animal)) return 'Dig';
+  if (playerUsesHoldSpiderWebAbility(animal)) return 'Spin Web';
+  if (playerUsesHoldCobraVenomAbility(animal)) return 'Venom';
+  if (playerUsesYetiFreezeAbility(animal)) return 'Freeze';
+  if (animal === 'mammoth') return 'Roll Snowball';
+  if (CHARGE_ABILITY_ANIMALS[animal]) return 'Charge';
+  if (playerUsesHoldInflateAbility(animal)) return 'Inflate';
+  if (playerUsesHoldShellAbility(animal)) return 'Hide in Shell';
+  if (playerUsesExtraBoostAbility(animal)) return 'Extra Boost';
+  if (animal === 'gorilla') return 'Throw Banana';
+  if (animal === 'donkey') return 'Back Kick';
+  if (animal === 'zebra') return 'Kick';
+  if (animal === 'elephant') return 'Trunk';
+  if (animal === 'blue_whale') return 'Tail Slap';
+  if (animal === 'sabertooth_tiger') return 'Double Claw';
+  if (playerUsesScratcherAbility(animal)) return 'Claw Slash';
+  if (playerUsesFoxPullAbility(animal)) return 'Pull From Hole';
+  if (playerUsesWolfHowlAbility(animal)) return 'Howl';
+  if (playerUsesIceSlideBoostAbility(animal)) return 'Slide on Ice';
+  if (playerUsesDigHoleAbility(animal)) return 'Dig Hole';
+  const roarCfg = roarStyleAbilityConfig(animal);
+  if (roarCfg) return roarCfg.slotLabel;
+  if (playerUsesCauseWaveAbility(animal)) return 'Cause Wave';
+  return 'Ability';
+}
+
 function updateAbilitySlot(nowMs) {
   const slot = document.getElementById('ability-slot');
   const img = document.getElementById('ability-slot-animal');
@@ -8833,7 +12503,7 @@ function updateAbilitySlot(nowMs) {
   slot.classList.toggle('ability-slot-hidden', !show);
   let abilityDimmed = false;
   try {
-    abilityDimmed = !!(show && game.map && playerAbilityHudDimmed(player, game.map));
+    abilityDimmed = !!(show && game.map && playerAbilityHudDimmed(player, game.map, now));
   } catch (e) {
     abilityDimmed = false;
   }
@@ -8845,7 +12515,9 @@ function updateAbilitySlot(nowMs) {
     abilityHudActive && player && playerUsesHoldStyleAbility(player.animal)
   );
   const labelEl = document.getElementById('ability-slot-label');
-  if (labelEl) labelEl.textContent = player ? abilitySlotLabelForAnimal(player.animal) : 'Ability';
+  if (labelEl) {
+    labelEl.textContent = player ? abilitySlotLabelForAnimal(player.animal) : 'Ability';
+  }
   const cd = document.getElementById('ability-slot-cd');
   const cdFill = document.getElementById('ability-slot-cd-fill');
   const until = player && player._abilityCooldownUntilMs ? player._abilityCooldownUntilMs : 0;
@@ -8856,13 +12528,16 @@ function updateAbilitySlot(nowMs) {
     PUFFERFISH_INFLATE_COOLDOWN_MS ||
     DONKEY_ABILITY_COOLDOWN_MS ||
     ROAR_STYLE_ABILITY_COOLDOWN_MS ||
+    FOX_PULL_ABILITY_COOLDOWN_MS ||
     CAUSE_WAVE_ABILITY_COOLDOWN_MS ||
     EXTRA_BOOST_COOLDOWN_MS ||
     GORILLA_THROW_COOLDOWN_MS ||
     BEAR_ABILITY_COOLDOWN_MS ||
     DRAGON_FIRE_ABILITY_COOLDOWN_MS ||
     DIG_HOLE_ABILITY_COOLDOWN_MS ||
-    SPIDER_WEB_COOLDOWN_MS;
+    SPIDER_WEB_COOLDOWN_MS ||
+    COBRA_VENOM_COOLDOWN_MS ||
+    YETI_FREEZE_COOLDOWN_MS;
   const onCd = show && remaining > 0;
   if (cd) cd.classList.toggle('ability-slot-cd-hidden', !onCd);
   if (cdFill) {
@@ -8882,6 +12557,24 @@ function updateAbilitySlot(nowMs) {
     AbilityImages.load(SPIDER_WEB_ABILITY_IMAGE);
     const webPath = AbilityImages.path(SPIDER_WEB_ABILITY_IMAGE);
     if (img.getAttribute('src') !== webPath) img.src = webPath;
+    return;
+  }
+  if (playerUsesHoldCobraVenomAbility(player.animal)) {
+    AbilityImages.load(COBRA_VENOM_ABILITY_IMAGE);
+    const venomPath = AbilityImages.path(COBRA_VENOM_ABILITY_IMAGE);
+    if (img.getAttribute('src') !== venomPath) img.src = venomPath;
+    return;
+  }
+  if (playerUsesScratcherAbility(player.animal)) {
+    loadScratcherAbilityImages(player.animal);
+    const clawPath = AbilityImages.path('bear_ability');
+    if (img.getAttribute('src') !== clawPath) img.src = clawPath;
+    return;
+  }
+  if (playerUsesHoldInflateAbility(player.animal)) {
+    AbilityImages.load(PUFFERFISH_INFLATE_IMAGE);
+    const puffPath = AbilityImages.path(PUFFERFISH_INFLATE_IMAGE);
+    if (img.getAttribute('src') !== puffPath) img.src = puffPath;
     return;
   }
   if (typeof PlayerSprite === 'undefined') return;
@@ -8921,6 +12614,13 @@ function updateDiveSlot(nowMs) {
   layoutAbilityAndDiveSlots(canvasW, canvasH, player, now);
   const diving = playerIsDiving(player);
   slot.classList.toggle('dive-slot-active', diving);
+  let diveDimmed = false;
+  try {
+    diveDimmed = !diving && !playerCanStartDive(player, game.map);
+  } catch (e) {
+    diveDimmed = false;
+  }
+  slot.classList.toggle('dive-slot-dimmed', diveDimmed);
   if (!fill) return;
   if (diving) {
     fill.style.width = '0%';
@@ -9068,14 +12768,67 @@ function pickRandomSpawnInBiome(map, biome, animal) {
   return { x: map.width / 2, y: Math.max(minLandY, map.height * 0.55) };
 }
 
+/**
+ * Clears active debuffs, climate punishments, and combat DOT timers when the player
+ * upgrades to a new animal. Add new timed afflictions here so they do not carry over.
+ */
+function playerClearTimedDebuffsOnUpgrade(player, nowMs) {
+  if (!player) return;
+  const now = nowMs != null ? nowMs : performance.now();
+
+  playerClearBurnState(player);
+  player._burnFx = null;
+
+  player._arcticFreezeUntilMs = null;
+  player._arcticFreezeNextMs = null;
+  player._arcticClimateInside = false;
+  player._arcticLandBurnUntilMs = null;
+  player._arcticLandBurnNextMs = null;
+  player._arcticLandBurnZoneInside = false;
+  player._arcticClimateBurn = false;
+
+  player._poisonUntilMs = null;
+  player._poisonDrainPerSec = null;
+  player.poisoned = 0;
+
+  player._lavaDrainRemaining = 0;
+  player._lavaDrainRate = 0;
+  player._lavaDamageNextMs = null;
+  player._thirstDamageNextMs = null;
+  player._landWaterSpikeNextMs = null;
+  player._landWaterRefillSpikeNextMs = null;
+
+  player._cobwebPrey = null;
+  player._causeWaveSlowUntilMs = null;
+  player._causeWaveSlowStartMs = null;
+  player._causeWaveSmoothRecoverUntilMs = null;
+
+  player._stunUntilMs = null;
+  player.stunned = 0;
+  player._damageFlashUntilMs = null;
+  player._damageFlashStartMs = null;
+
+  if (player._healthHud) {
+    player._healthHud._lockTargetUntilMs = null;
+  }
+
+  playerCancelDash(player);
+}
+
 function playerRefreshAfterUpgrade(player) {
   if (!player) return;
+  const nowMs = performance.now();
+  playerClearTimedDebuffsOnUpgrade(player, nowMs);
+  if (typeof game !== 'undefined') game._abilityInputPendingFireMs = null;
+  playerInterruptHoldAbilities(player, nowMs);
   if (player.diving) {
     player.diving = false;
     player.breath = 100;
     player._diveHoldResume = false;
     player._diveUnstuck = false;
+    player._diveSolidFoodUnstuck = false;
     player._diveReenterFromHill = false;
+    player._spiderCobwebUnstuck = false;
     player._diveVisualAlpha = 0;
     player._moleDigging = false;
     player._digBlockedUntilRelease = false;
@@ -9092,6 +12845,7 @@ function playerRefreshAfterUpgrade(player) {
   player._chargeBlendOutMs = null;
   player._chargeBlockedUntilRmbRelease = false;
   player._webBlockedUntilRmbRelease = false;
+  player._cobraVenomBlockedUntilRelease = false;
   player._inflateBlockedUntilRelease = false;
   player._shellBlockedUntilRelease = false;
   player._digBlockedUntilRelease = false;
@@ -9102,6 +12856,7 @@ function playerRefreshAfterUpgrade(player) {
 
 function syncHudBarsToPlayer(player) {
   if (!player) return;
+  playerClearTimedDebuffsOnUpgrade(player);
   player.water = 100;
   player._waterDepletionPaused = false;
   hudSetWaterDisplayInstant(game.hud.water, 100);
@@ -9113,8 +12868,6 @@ function syncHudBarsToPlayer(player) {
   game.hud.xpFill._animMs = null;
   player.maxHealth = getPlayerMaxHealthTarget(player);
   player.health = player.maxHealth;
-  player._poisonUntilMs = null;
-  player.poisoned = 0;
   player._healthSizeMult = 1;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
@@ -9131,6 +12884,10 @@ function die() {
   if (player.diving) playerStopDive(player);
   if (playerChargeAbilityActive(player)) stopChargeAbility(player, performance.now(), false);
   if (playerInflateAbilityActive(player)) stopInflateAbility(player, performance.now(), false);
+  if (playerCobraVenomAbilityActive(player)) {
+    player._abilityFx = null;
+    player.abilityActive = false;
+  }
   player.health = 0;
   player._lavaDrainRemaining = 0;
   player._lavaDrainRate = 0;
@@ -9138,12 +12895,14 @@ function die() {
   player._burnFx = null;
   player._cobwebPrey = null;
   player._poisonUntilMs = null;
+  player._poisonDrainPerSec = null;
   player.poisoned = 0;
   player._healthBarShown = false;
   player._healthBarAlpha = 0;
   player._deathDrawAlpha = 1;
   game.causeWaves = [];
   game.howls = [];
+  game.rollSnowballs = [];
   player._causeWaveSlowUntilMs = null;
   player._causeWaveSlowStartMs = null;
   player._causeWaveSmoothRecoverUntilMs = null;
@@ -9196,7 +12955,7 @@ function respawnFromDeathChoice(choice) {
   game.player.y = spawn.y;
   game.player.updateFromAnimal();
   game.player.snapVisualToTarget();
-  syncHudBarsToPlayer(game.player);
+  playerRefreshAfterUpgrade(game.player);
   PlayerSprite.setAnimal(choice.name);
   if (typeof FoodSystem !== 'undefined' && FoodSystem.resolveUpgradeNonEdibleOverlaps) {
     FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, game.player);
@@ -9243,16 +13002,23 @@ function doUpgrade(choice) {
   const fromAngle = game.player.angle;
   const onOcean =
     !!(game.map && game.map.getBaseBiome(fromX, fromY) === BIOMES.OCEAN);
-  /** Ocean animal on land (or switching into ocean) — pull to nearest ocean like land→ocean. */
-  const pullToOcean = choice.biome === 'ocean' && !onOcean;
+  const inArctic = !!(game.map && fromY < game.map.arcticHeight);
+  const onArcticTiles = !!(game.map && game.map.isArctic(fromX, fromY));
+  /** Ocean animals off-ocean, or anywhere in the arctic band (including arctic ocean water). */
+  const pullToOcean = choice.biome === 'ocean' && (!onOcean || inArctic);
+  /** Arctic animals in ocean or off arctic land/ice — pull north like land animals pulled off ocean. */
+  const pullToArctic = choice.biome === 'arctic' && (onOcean || !onArcticTiles);
   const biomeChanged = choice.biome !== prevBiome;
+  const wrongLandSpot = choice.biome === 'land' && inArctic;
+  const needsBiomeReposition =
+    pullToOcean || pullToArctic || biomeChanged || wrongLandSpot;
   game.player.animal = choice.name;
   game.player.biome = choice.biome;
-  if (pullToOcean || biomeChanged) {
+  if (needsBiomeReposition) {
     if (choice.biome === 'ocean') {
       repositionPlayerToClosestOcean(game.player, prevBiome);
     } else if (choice.biome === 'land') {
-      repositionPlayerToClosestLand(game.player, prevBiome);
+      repositionPlayerToClosestLand(game.player, inArctic || prevBiome === 'arctic' ? 'arctic' : prevBiome);
     } else if (choice.biome === 'arctic') {
       repositionPlayerToClosestArctic(game.player, prevBiome);
     }
@@ -9266,7 +13032,7 @@ function doUpgrade(choice) {
   if (typeof FoodSystem !== 'undefined' && FoodSystem.resolveUpgradeNonEdibleOverlaps) {
     FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, game.player);
   }
-  if (!pullToOcean && !biomeChanged) {
+  if (!needsBiomeReposition) {
     game.player.x = fromX;
     game.player.y = fromY;
   }
@@ -9325,12 +13091,19 @@ document.addEventListener('keyup', e => {
     if (playerChargeAbilityActive(game.player) && !game.mouseRightHeld) {
       stopChargeAbility(game.player, performance.now(), true);
     }
+    if (playerSpiderWebAbilityActive(game.player) && !playerAbilityInputHeld()) {
+      releaseSpiderWebOnInputUp(performance.now());
+    }
+    if (playerYetiHoldActive(game.player) && !playerAbilityInputHeld()) {
+      finishYetiHoldAndCast(game.player, performance.now());
+    }
     if (!playerAbilityInputHeld()) {
       clearAbilityInputPendingIfReleased();
       game.player._chargeBlockedUntilRmbRelease = false;
       game.player._inflateBlockedUntilRelease = false;
       game.player._shellBlockedUntilRelease = false;
       game.player._digBlockedUntilRelease = false;
+      game.player._yetiBlockedUntilRelease = false;
       game.player._diveHoldResume = false;
       game.player._skipDiveUntilRmbRelease = false;
     }
@@ -9355,11 +13128,18 @@ function setMouseRightHeld(held) {
     if (playerChargeAbilityActive(game.player) && !playerAbilityKeyHeld()) {
       stopChargeAbility(game.player, performance.now(), true);
     }
+    if (playerSpiderWebAbilityActive(game.player) && !playerAbilityInputHeld()) {
+      releaseSpiderWebOnInputUp(performance.now());
+    }
+    if (playerYetiHoldActive(game.player) && !playerAbilityInputHeld()) {
+      finishYetiHoldAndCast(game.player, performance.now());
+    }
     if (!playerAbilityInputHeld()) {
       game.player._chargeBlockedUntilRmbRelease = false;
       game.player._inflateBlockedUntilRelease = false;
       game.player._shellBlockedUntilRelease = false;
       game.player._digBlockedUntilRelease = false;
+      game.player._yetiBlockedUntilRelease = false;
       game.player._diveHoldResume = false;
       game.player._skipDiveUntilRmbRelease = false;
     }
@@ -9545,6 +13325,313 @@ function closeChat() {
   updateChatCaretPosition();
 }
 
+const SPAWN_ANIMAL_ALIASES = {
+  blackdragon: 'black_dragon',
+  sabertooth: 'sabertooth_tiger',
+  bluewhale: 'blue_whale',
+  polarbear: 'polar_bear',
+  arcticfox: 'arctic_fox'
+};
+
+function spawnAnimalNameIsKnown(animal) {
+  if (!animal) return false;
+  if (animal === 'black_dragon') return true;
+  return !!(
+    LAND_ANIMALS[animal] ||
+    OCEAN_ANIMALS[animal] ||
+    ARCTIC_ANIMALS[animal] ||
+    (typeof getAnimalDef === 'function' && getAnimalDef(animal))
+  );
+}
+
+function resolveSpawnAnimalName(raw) {
+  const key = String(raw || '')
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, '_')
+    .replace(/-/g, '_');
+  if (!key) return null;
+  const alias = SPAWN_ANIMAL_ALIASES[key];
+  const resolved = alias || key;
+  if (resolved === 'black_dragon') return 'black_dragon';
+  if (spawnAnimalNameIsKnown(resolved)) return resolved;
+  return null;
+}
+
+function spawnBiomeForAnimal(animal) {
+  if (typeof OCEAN_ANIMALS !== 'undefined' && OCEAN_ANIMALS[animal]) return 'ocean';
+  if (typeof ARCTIC_ANIMALS !== 'undefined' && ARCTIC_ANIMALS[animal]) return 'arctic';
+  return 'land';
+}
+
+function defaultXpForSpawnAnimal(animal) {
+  if (animal === 'black_dragon') {
+    const tierRow = TIERS[BLACK_DRAGON_TIER - 1];
+    return tierRow && tierRow.min != null ? tierRow.min : 10000000;
+  }
+  const def = typeof getAnimalDef === 'function' ? getAnimalDef(animal) : null;
+  if (def && def.xp != null) return def.xp;
+  const tier = getAnimalConfigTier(animal);
+  const tierRow = TIERS[Math.max(0, tier - 1)];
+  return tierRow && tierRow.min != null ? tierRow.min : 0;
+}
+
+/** Match upgrade / respawn: correct biome, XP, size, health, and sprite for this species. */
+function initWorldSpawnAnimal(ent, animal) {
+  ent._standStillSpawn = true;
+  ent.animal = animal;
+  ent.biome = spawnBiomeForAnimal(animal);
+  ent.xp = defaultXpForSpawnAnimal(animal);
+  ent.updateFromAnimal();
+  ent.snapVisualToTarget();
+  ent.visualTileScale = ent.getTargetVisualTileScale();
+  ent.water = 100;
+  ent._waterDepletionPaused = false;
+  ent._healthSizeMult = 1;
+  ent.maxHealth = getPlayerMaxHealthTarget(ent);
+  ent.health = ent.maxHealth;
+  ent._healthHud = { value: 1, from: 1, target: 1, startMs: null };
+  ent._healthBarShown = false;
+  ent._healthBarAlpha = 0;
+  ent._lastHealthDamageMs = null;
+  ent.invulnerable = 0;
+  ent.vx = 0;
+  ent.vy = 0;
+  ent.iceVx = 0;
+  ent.iceVy = 0;
+  ent.currentMoveSpeed = 0;
+  ent.running = false;
+  ent.diving = false;
+  ent.abilityActive = false;
+  ent._abilityFx = null;
+  if (typeof PlayerSprite !== 'undefined' && PlayerSprite.preloadAnimal) {
+    PlayerSprite.preloadAnimal(animal);
+  }
+  if (typeof playerClearTimedDebuffsOnUpgrade === 'function') {
+    playerClearTimedDebuffsOnUpgrade(ent, performance.now());
+  }
+  if (
+    typeof FoodSystem !== 'undefined' &&
+    FoodSystem.resolveUpgradeNonEdibleOverlaps &&
+    game.map
+  ) {
+    FoodSystem.resolveUpgradeNonEdibleOverlaps(game.map, ent);
+  }
+}
+
+function worldSpawnHandleDeath(ent) {
+  if (!ent || ent._died) return;
+  ent._died = true;
+  ent.health = 0;
+  ent._lavaDrainRemaining = 0;
+  ent._lavaDrainRate = 0;
+  if (typeof playerClearBurnState === 'function') playerClearBurnState(ent);
+  ent._burnFx = null;
+  if (ent.diving && typeof playerStopDive === 'function') playerStopDive(ent);
+  ent.abilityActive = false;
+  ent._abilityFx = null;
+}
+
+function worldSpawnCollisionRadiusWorld(ent, ts) {
+  if (!ent) return 0;
+  if (typeof foodPlayerContourRadiusWorld === 'function') {
+    return foodPlayerContourRadiusWorld(ent, ts);
+  }
+  return ent.size || ts || TILE_SIZE;
+}
+
+function worldSpawnSlideOnHills(map, ent, oldX, oldY, r) {
+  if (!FOOD_HILL_COLLISION_ENABLED || typeof foodSlideItemOnHills !== 'function') return false;
+  const stub = { x: ent.x, y: ent.y, kind: 'plankton', active: true, landed: true };
+  const pinched = foodSlideItemOnHills(map, stub, oldX, oldY, r);
+  ent.x = stub.x;
+  ent.y = stub.y;
+  return !!pinched;
+}
+
+function worldSpawnPushFromCircle(cwx, cwy, contourR, eps, ent, ts, prevX, prevY) {
+  const body = { x: ent.x, y: ent.y, r: worldSpawnCollisionRadiusWorld(ent, ts) };
+  if (typeof foodPushPlayerFromBodyCircle === 'function') {
+    return foodPushPlayerFromBodyCircle(cwx, cwy, contourR, eps, body, prevX, prevY);
+  }
+  const minSep = body.r + contourR + eps;
+  const dist = Math.hypot(cwx - body.x, cwy - body.y);
+  if (dist >= minSep) return { totalDx: 0, totalDy: 0, hit: false };
+  const overlap = minSep - dist;
+  const ux = dist > 1e-6 ? (cwx - body.x) / dist : 1;
+  const uy = dist > 1e-6 ? (cwy - body.y) / dist : 0;
+  return { totalDx: ux * overlap, totalDy: uy * overlap, hit: true };
+}
+
+/** Push spawned test animals like snails (no tier-8 bite). */
+function worldSpawnResolvePlayerCollision(map, x, y, player, iceSliding, dt, prevX, prevY) {
+  const list = game.worldAnimals;
+  if (!list || !list.length || !player || player._standStillSpawn) return { x, y };
+  if (entityIsHiddenInHoleOrWhirlpool(player)) return { x, y };
+  const step = dt != null && dt > 0 ? dt : 1 / 60;
+  const ts = (map && map.tileSize) || TILE_SIZE;
+  const contourRadiusWorld =
+    typeof foodPlayerContourRadiusWorld === 'function'
+      ? foodPlayerContourRadiusWorld(player, ts)
+      : player.size;
+  const eps = typeof FOOD_PLAYER_COLLISION_EPS !== 'undefined' ? FOOD_PLAYER_COLLISION_EPS : 0.2;
+  let px = x;
+  let py = y;
+  const frameDx = prevX != null ? px - prevX : 0;
+  const frameDy = prevY != null ? py - prevY : 0;
+  const collisionNowMs = performance.now();
+  const contacts = [];
+
+  for (let i = 0; i < list.length; i++) {
+    const ent = list[i];
+    if (!ent || ent._died || !ent._standStillSpawn) continue;
+    if (entityIsHiddenInHoleOrWhirlpool(ent)) continue;
+    const pushed = worldSpawnPushFromCircle(px, py, contourRadiusWorld, eps, ent, ts, prevX, prevY);
+    if (!pushed.hit) continue;
+    contacts.push({ ent, push: { dx: pushed.totalDx, dy: pushed.totalDy } });
+  }
+  if (!contacts.length) return { x, y };
+
+  let maxSlowRate = 0;
+  let dragged = false;
+  const massMult =
+    typeof DESTRUCTIBLE_NON_EDIBLE_MASS_MULT !== 'undefined' ? DESTRUCTIBLE_NON_EDIBLE_MASS_MULT : 0.82;
+  for (let c = 0; c < contacts.length; c++) {
+    const hit = contacts[c];
+    const colliderR = worldSpawnCollisionRadiusWorld(hit.ent, ts);
+    const friction =
+      typeof destructibleApplyNonEdibleFoodDrag === 'function'
+        ? destructibleApplyNonEdibleFoodDrag(
+            hit.ent,
+            player,
+            px,
+            py,
+            hit.push,
+            !!iceSliding,
+            step,
+            frameDx,
+            frameDy,
+            function (ob, mdx, mdy) {
+              const oldX = ob.x;
+              const oldY = ob.y;
+              ob.x += mdx;
+              ob.y += mdy;
+              worldSpawnSlideOnHills(map, ob, oldX, oldY, colliderR);
+            }
+          )
+        : { slowRate: massMult, moved: false };
+    if (friction.slowRate > maxSlowRate) maxSlowRate = friction.slowRate;
+    if (friction.moved) dragged = true;
+  }
+
+  const sepSmooth =
+    dragged && typeof FOOD_PLAYER_COLLISION_DRAG_SMOOTH !== 'undefined'
+      ? FOOD_PLAYER_COLLISION_DRAG_SMOOTH
+      : typeof FOOD_PLAYER_COLLISION_SMOOTH !== 'undefined'
+        ? FOOD_PLAYER_COLLISION_SMOOTH
+        : 0.38;
+  for (let pass = 0; pass < 8; pass++) {
+    let totalDx = 0;
+    let totalDy = 0;
+    for (let c = 0; c < contacts.length; c++) {
+      const hit = contacts[c];
+      const pushed = worldSpawnPushFromCircle(px, py, contourRadiusWorld, eps, hit.ent, ts, prevX, prevY);
+      if (!pushed.hit) continue;
+      totalDx += pushed.totalDx;
+      totalDy += pushed.totalDy;
+    }
+    if (totalDx === 0 && totalDy === 0) break;
+    px += totalDx * sepSmooth;
+    py += totalDy * sepSmooth;
+  }
+
+  if (maxSlowRate > 0 && typeof foodApplyPlayerDragSlowdown === 'function') {
+    foodApplyPlayerDragSlowdown(player, !!iceSliding, maxSlowRate);
+    const keep = 1 - maxSlowRate;
+    player._foodDragMult =
+      player._foodDragMult != null && player._foodDragMult < 1
+        ? Math.min(player._foodDragMult, keep)
+        : keep;
+  }
+
+  return { x: px, y: py };
+}
+
+function worldSpawnAnimalDrawLayer(ent) {
+  if (!ent || ent._died) return null;
+  if (playerIsDiving(ent)) return 'below';
+  if (playerDrawsOnTopLayer(ent, game.map)) return 'above';
+  if (getTerrainClimbMode(ent.animal)) return 'climb';
+  return 'below';
+}
+
+function spawnStandStillAnimal(animalName, anchor) {
+  const animal = resolveSpawnAnimalName(animalName);
+  if (!animal || typeof Player !== 'function') return null;
+  const dummy = new Player();
+  initWorldSpawnAnimal(dummy, animal);
+  const ref = anchor || game.player;
+  const ang = ref && ref.angle != null ? ref.angle : 0;
+  const faceX = Math.cos(ang + Math.PI / 2);
+  const faceY = Math.sin(ang + Math.PI / 2);
+  const stack = game.worldAnimals ? game.worldAnimals.length : 0;
+  const offset = TILE_SIZE * (2.5 + stack * 0.45);
+  dummy.x = (ref ? ref.x : dummy.x) + faceX * offset;
+  dummy.y = (ref ? ref.y : dummy.y) + faceY * offset;
+  dummy.angle = ang;
+  if (!game.worldAnimals) game.worldAnimals = [];
+  game.worldAnimals.push(dummy);
+  return dummy;
+}
+
+function updateWorldSpawnAnimals(dt, nowMs) {
+  const list = game.worldAnimals;
+  if (!list || !list.length) return;
+  const t = nowMs != null ? nowMs : performance.now();
+  for (let i = list.length - 1; i >= 0; i--) {
+    const ent = list[i];
+    if (!ent || ent._died) {
+      list.splice(i, 1);
+      continue;
+    }
+    if (typeof updateEntityArcticFreeze === 'function' && game.map) {
+      updateEntityArcticFreeze(ent, game.map, t);
+    }
+    ent.updateVisualGrowth(dt);
+    ent.move(dt);
+  }
+}
+
+function drawWorldSpawnAnimalsLayer(ctx, camera, timeSec, layer) {
+  const list = game.worldAnimals;
+  if (!list || !list.length || !layer) return;
+  const nowMs = performance.now();
+  for (let i = 0; i < list.length; i++) {
+    const ent = list[i];
+    if (!ent || ent._died) continue;
+    if (worldSpawnAnimalDrawLayer(ent) !== layer) continue;
+    ent.draw(ctx, camera, timeSec);
+    if (typeof drawPlayerAbilityOverlays === 'function') {
+      drawPlayerAbilityOverlays(ctx, ent, camera, timeSec, nowMs);
+    }
+    if (typeof drawPlayerBurnFx === 'function') {
+      drawPlayerBurnFx(ctx, ent, camera, timeSec, nowMs);
+    }
+  }
+}
+
+function drawWorldSpawnBelowHills(ctx, camera, timeSec) {
+  drawWorldSpawnAnimalsLayer(ctx, camera, timeSec, 'below');
+}
+
+function drawWorldSpawnAboveHills(ctx, camera, timeSec) {
+  drawWorldSpawnAnimalsLayer(ctx, camera, timeSec, 'above');
+}
+
+function drawWorldSpawnClimbers(ctx, camera, timeSec) {
+  drawWorldSpawnAnimalsLayer(ctx, camera, timeSec, 'climb');
+}
+
 function submitChat(raw) {
   const text = String(raw || '').trim();
   if (!text) return;
@@ -9660,6 +13747,48 @@ function executeCommand(cmd) {
     };
     return;
   }
+  if (name === '/spawn' && parts.length >= 2 && game.player && game.map) {
+    const kind = String(parts[1]).toLowerCase().replace(/\s+/g, '_');
+    if (kind === 'snail') {
+      let sx = game.player.x;
+      let sy = game.player.y;
+      if (typeof SnailSystem !== 'undefined' && typeof SnailSystem.spawnAt === 'function') {
+        const sn = SnailSystem.spawnAt(game.map, sx, sy);
+        if (sn) {
+          game.floatingMessage = {
+            text: 'Spawned snail',
+            until: performance.now() + 2800
+          };
+        } else {
+          game.floatingMessage = {
+            text: 'Could not spawn snail',
+            until: performance.now() + 2800
+          };
+        }
+      } else if (typeof snailSpawnAt === 'function') {
+        snailSpawnAt(game.map, sx, sy);
+        game.floatingMessage = { text: 'Spawned snail', until: performance.now() + 2800 };
+      }
+      return;
+    }
+    const spawned = spawnStandStillAnimal(parts.slice(1).join('_'));
+    if (spawned) {
+      const label =
+        typeof formatAnimalDisplayName === 'function'
+          ? formatAnimalDisplayName(spawned.animal)
+          : spawned.animal;
+      game.floatingMessage = {
+        text: 'Spawned ' + label,
+        until: performance.now() + 2800
+      };
+    } else {
+      game.floatingMessage = {
+        text: 'Unknown animal: ' + kind + ' (use underscores, e.g. blue_whale)',
+        until: performance.now() + 3200
+      };
+    }
+    return;
+  }
 }
 
 document.addEventListener('keydown', e => {
@@ -9724,6 +13853,7 @@ function init() {
         PlayerSprite.load();
         AbilityImages.load('donkey_ability');
         AbilityImages.load('bear_ability');
+        AbilityImages.load(SABERTOOTH_CLAW_RIGHT_ABILITY);
         AbilityImages.load('zebra_ability');
         AbilityImages.load('blue_whale_ability');
         AbilityImages.load('elephant_ability');
@@ -9890,6 +14020,9 @@ function gameLoop(timestamp) {
       const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
       const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, null);
+      if (typeof SnailSystem !== 'undefined' && SnailSystem.update) {
+        SnailSystem.update(game.map, dt, nowMs);
+      }
       if (game.map && typeof game.map.updateFires === 'function') {
         game.map.updateFires(nowMs, foodViewBounds);
       }
@@ -9898,6 +14031,15 @@ function gameLoop(timestamp) {
       }
       if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
         processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
+      if (game.map && typeof updateMapVenomProjectiles === 'function') {
+        updateMapVenomProjectiles(game.map, nowMs);
+      }
+      if (game.map && typeof processVenomProjectileEntityCollisions === 'function') {
+        processVenomProjectileEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
+      if (game.map && typeof processFoodProjectileEntityCollisions === 'function') {
+        processFoodProjectileEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
       }
       const preyEntities = fireCollisionEntitiesForGame();
       for (let pe = 0; pe < preyEntities.length; pe++) {
@@ -9929,16 +14071,20 @@ function gameLoop(timestamp) {
         }
       }
       updateAbilityInputDelay(nowMs);
+      updateCauseWaves(dt, nowMs);
+      game.player.updateVisualGrowth(dt);
+      game.player.move(dt);
       updateChargeAbilityState(nowMs);
       updateInflateAbilityState(nowMs);
       updateShellAbilityState(nowMs);
       updateSpiderWebAbilityState(nowMs, dt);
+      updateCobraVenomAbilityState(nowMs);
+      updateYetiAbilityState(nowMs);
       updateRoarAbilityState(nowMs);
       updateDigHoleAbilityState(nowMs);
-      updateCauseWaves(dt, nowMs);
+      updatePuncherAbilityState(nowMs);
+      updateWorldSpawnAnimals(dt, nowMs);
       updateCauseWavePlayerSlow(game.player, nowMs);
-      game.player.updateVisualGrowth(dt);
-      game.player.move(dt);
       if (game.player.getTier() <= LOW_TIER_PASSIVE_XP_MAX_TIER) {
         if (nowMs - game.lastLowTierPassiveXpMs >= LOW_TIER_PASSIVE_XP_INTERVAL_MS) {
           game.lastLowTierPassiveXpMs = nowMs;
@@ -9961,6 +14107,9 @@ function gameLoop(timestamp) {
       const foodViewBounds = FoodSystem.getViewBounds(game.camera, canvas.width, canvas.height);
       const foodPovBounds = FoodSystem.getCameraViewBounds(game.camera, canvas.width, canvas.height);
       FoodSystem.update(game.map, nowMs, foodViewBounds, timeSec, foodPovBounds, game.player);
+      if (typeof SnailSystem !== 'undefined' && SnailSystem.update) {
+        SnailSystem.update(game.map, dt, nowMs);
+      }
       if (game.map && typeof game.map.updateFires === 'function') {
         game.map.updateFires(nowMs, foodViewBounds);
       }
@@ -9969,6 +14118,15 @@ function gameLoop(timestamp) {
       }
       if (game.map && typeof processFlyingFireEntityCollisions === 'function') {
         processFlyingFireEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
+      if (game.map && typeof updateMapVenomProjectiles === 'function') {
+        updateMapVenomProjectiles(game.map, nowMs);
+      }
+      if (game.map && typeof processVenomProjectileEntityCollisions === 'function') {
+        processVenomProjectileEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
+      }
+      if (game.map && typeof processFoodProjectileEntityCollisions === 'function') {
+        processFoodProjectileEntityCollisions(game.map, nowMs, fireCollisionEntitiesForGame());
       }
       const preyEntitiesLive = fireCollisionEntitiesForGame();
       for (let pe = 0; pe < preyEntitiesLive.length; pe++) {
@@ -9979,6 +14137,7 @@ function gameLoop(timestamp) {
       }
       updateHowls(dt, nowMs);
       updateHowlAnimalHits(nowMs);
+      updateRollSnowballs(dt, nowMs);
       if (game.causeWaves.length && typeof FoodSystem.applyCauseWaveDrift === 'function') {
         FoodSystem.applyCauseWaveDrift(
           game.map,
@@ -10026,21 +14185,38 @@ function gameLoop(timestamp) {
     const showCorpse = spectating && deathPlayerStillVisible();
     const hidePlayer = (game.player && game.player._died && !showCorpse) || (spectating && !showCorpse);
     const drawPlayer = hidePlayer ? null : (c) => game.player.draw(c, renderCamera, timeSec);
+    const drawEntitiesBelowHills = (c) => {
+      drawWorldSpawnBelowHills(c, renderCamera, timeSec);
+      if (drawPlayer) drawPlayerSafe(c, drawPlayer);
+    };
     const divingUnder = !hidePlayer && playerIsDiving(game.player);
     const drawOnTop =
       !hidePlayer && !divingUnder && playerDrawsOnTopLayer(game.player, game.map);
     const climbMode = hidePlayer || divingUnder ? null : getTerrainClimbMode(game.player.animal);
-    const drawTreeFruitMouthBelowPlayer = (c) => {
-      if (typeof FoodSystem === 'undefined' || !FoodSystem.drawTreeFruitMouthPullOverlays) return;
-      FoodSystem.drawTreeFruitMouthPullOverlays(
-        c,
-        game.map,
-        renderCamera,
-        timeSec,
-        playerTier,
-        { belowPlayerOnly: true }
-      );
+    const drawBelowPlayerAndHills = (c, phase) => {
+      const abilityNow = performance.now();
+      if (phase === 'belowHills' && typeof drawRollSnowballs === 'function') {
+        drawRollSnowballs(c, renderCamera, abilityNow);
+      }
+      if (phase === 'belowPlayer') {
+        if (typeof FoodSystem !== 'undefined' && FoodSystem.drawMouthPullBelowPlayer) {
+          FoodSystem.drawMouthPullBelowPlayer(c, game.map, renderCamera, timeSec, playerTier);
+        }
+        if (
+          game.player &&
+          !hidePlayer &&
+          playerExtraBoostActive(game.player) &&
+          typeof drawExtraBoostWorldMark === 'function'
+        ) {
+          const alpha = playerAbilityOverlayAlpha(game.player);
+          if (!drawExtraBoostWorldMark(c, renderCamera, game.player._abilityFx, alpha, abilityNow)) {
+            finishExtraBoostAbility(game.player, abilityNow, true);
+          }
+        }
+      }
     };
+    const drawTreeFruitMouthBelowPlayer = (c) => drawBelowPlayerAndHills(c, 'belowPlayer');
+    const drawWorldBelowHills = (c) => drawBelowPlayerAndHills(c, 'belowHills');
     const spiderDrawWebAboveSpawners =
       !hidePlayer &&
       !divingUnder &&
@@ -10053,8 +14229,14 @@ function gameLoop(timestamp) {
       drawPlayerBelowFood: divingUnder ? drawPlayer : null,
       drawFoodBeforePlayer:
         !hidePlayer && !divingUnder && !climbMode ? drawTreeFruitMouthBelowPlayer : null,
+      drawWorldBelowHills:
+        typeof drawRollSnowballs === 'function' ? drawWorldBelowHills : null,
       drawPlayerBelowHills:
-        !drawOnTop && !craftingSpiderWithWeb && !climbMode && !divingUnder ? drawPlayer : null,
+        !drawOnTop && !craftingSpiderWithWeb && !climbMode && !divingUnder
+          ? drawEntitiesBelowHills
+          : !drawOnTop && !climbMode
+            ? (c) => drawWorldSpawnBelowHills(c, renderCamera, timeSec)
+            : null,
       terrainClimbMode: climbMode,
       playerTier,
       hideFireId: playerBurnFxHidesFireId(game.player),
@@ -10073,22 +14255,30 @@ function gameLoop(timestamp) {
     if (climbMode) {
       if (typeof FoodSystem !== 'undefined') {
         FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
-        FoodSystem.drawTreeFruitMouthPullOverlays(
-          ctx,
-          game.map,
-          renderCamera,
-          timeSec,
-          playerTier,
-          { belowPlayerOnly: true }
-        );
+        FoodSystem.drawMouthPullBelowPlayer(ctx, game.map, renderCamera, timeSec, playerTier);
       }
+      drawWorldSpawnBelowHills(ctx, renderCamera, timeSec);
       if (climberOverlayBeforePlayer) climberOverlayBeforePlayer(ctx);
+      drawWorldSpawnClimbers(ctx, renderCamera, timeSec);
       drawPlayerSafe(ctx, drawPlayer);
       if (climberOverlayFinish) climberOverlayFinish(ctx);
     }
     game.map.drawBerryBushesLayer(ctx, renderCamera, timeSec);
     if (typeof FoodSystem !== 'undefined') {
       FoodSystem.drawMushroomBushesAboveBerryLayer(ctx, game.map, renderCamera, timeSec, game.player.getTier());
+      if (typeof SnailSystem !== 'undefined' && SnailSystem.draw) {
+        const sVb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
+        SnailSystem.draw(
+          ctx,
+          game.map,
+          renderCamera,
+          timeSec,
+          sVb.left,
+          sVb.top,
+          sVb.right,
+          sVb.bottom
+        );
+      }
       const stoneVb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
       FoodSystem.drawHealingStones(
         ctx,
@@ -10111,7 +14301,10 @@ function gameLoop(timestamp) {
         );
       }
       if (spiderDrawWebAboveSpawners) drawActiveSpiderWebBelowPlayer(ctx, renderCamera);
-      if (craftingSpiderWithWeb) drawPlayerSafe(ctx, drawPlayer);
+      if (craftingSpiderWithWeb) {
+        drawWorldSpawnBelowHills(ctx, renderCamera, timeSec);
+        drawPlayerSafe(ctx, drawPlayer);
+      }
       if (!climbMode) {
         FoodSystem.drawTreeFruit(ctx, game.map, renderCamera, timeSec, game.player.getTier());
       }
@@ -10129,36 +14322,22 @@ function gameLoop(timestamp) {
       }
     }
     if (drawOnTop) {
+      drawWorldSpawnAboveHills(ctx, renderCamera, timeSec);
       drawPlayerSafe(ctx, drawPlayer);
+    } else {
+      drawWorldSpawnAboveHills(ctx, renderCamera, timeSec);
     }
-    if (!hidePlayer && game.player && playerHoleShown(game.player, performance.now()) > 0.9) {
+    const foxPullWaveActive =
+      !hidePlayer && game.player && playerFoxPullWaveActiveFx(game.player);
+    if (
+      (!hidePlayer && game.player && playerHoleShown(game.player, performance.now()) > 0.9) ||
+      foxPullWaveActive
+    ) {
       const abilityNow = performance.now();
       drawPlayerAbilityOverlays(ctx, game.player, renderCamera, timeSec, abilityNow);
-      drawPlayerBurnFx(ctx, game.player, renderCamera, timeSec, abilityNow);
-      if (typeof FoodSystem !== 'undefined' && FoodSystem.drawGorillaThrows && game.map) {
-        const vb = FoodSystem.getViewBounds(renderCamera, canvas.width, canvas.height);
-        FoodSystem.drawGorillaThrows(
-          ctx,
-          game.map,
-          renderCamera,
-          timeSec,
-          vb.left,
-          vb.top,
-          vb.right,
-          vb.bottom,
-          game.player.getTier()
-        );
+      if (playerHoleShown(game.player, abilityNow) > 0.9) {
+        drawPlayerBurnFx(ctx, game.player, renderCamera, timeSec, abilityNow);
       }
-    }
-    if (typeof FoodSystem !== 'undefined' && FoodSystem.drawTreeFruitMouthPullOverlays) {
-      FoodSystem.drawTreeFruitMouthPullOverlays(
-        ctx,
-        game.map,
-        renderCamera,
-        timeSec,
-        playerTier,
-        { abovePlayerOnly: true }
-      );
     }
     // Floating message above player (e.g. /pos result) - 5s duration, fades in last 2s
     if (game.floatingMessage && performance.now() < game.floatingMessage.until) {
@@ -10213,9 +14392,13 @@ function gameLoop(timestamp) {
     ctx.textAlign = 'left';
     ctx.fillText('Draw error: ' + (err.message || err), 20, 40);
   }
-  updateUI(timestamp);
-  updateUpgradeUI(timestamp);
-  updateFpsCounter();
+  try {
+    updateUI(timestamp);
+    updateUpgradeUI(timestamp);
+    updateFpsCounter();
+  } catch (err) {
+    console.error('Game UI error:', err);
+  }
 
   requestAnimationFrame(gameLoop);
 }
