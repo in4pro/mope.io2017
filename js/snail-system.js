@@ -590,16 +590,10 @@ function snailUpdateEatPulls(map, nowMs) {
     if (!sn || !sn._eatPull) continue;
     const player = sn._eatPullPlayer;
     if (!player) continue;
-    const duration = typeof foodMouthPullFlightMs === 'function' ? foodMouthPullFlightMs() : 420;
-    const elapsed = nowMs - (sn._eatPullStartMs || nowMs);
-    const t = Math.min(1, elapsed / duration);
-    const e = 1 - Math.pow(1 - t, 3);
-    const target =
-      typeof playerEatCenterWorldPos === 'function'
-        ? playerEatCenterWorldPos(player)
-        : { x: player.x, y: player.y };
-    sn.x = sn._eatPullFromX + (target.x - sn._eatPullFromX) * e;
-    sn.y = sn._eatPullFromY + (target.y - sn._eatPullFromY) * e;
+    const t =
+      typeof entityStepConsumePull === 'function'
+        ? entityStepConsumePull(sn, player, nowMs)
+        : 1;
     if (t >= 1) snailDestroy(map, i, player);
   }
 }
@@ -630,6 +624,12 @@ function snailPlayerCanConsume(player) {
 
 function snailTryPlayerBite(map, idx, sn, player, nowMs, px, py, push, iceSliding, dt, frameDx, frameDy) {
   if (!snailPlayerCanConsume(player)) return false;
+  if (
+    typeof playerContourMouthBiteContact === 'function' &&
+    !playerContourMouthBiteContact(player, sn.x, sn.y)
+  ) {
+    return false;
+  }
   if (sn._eatPull || entityIsHiddenInHoleOrWhirlpool(player)) return false;
   if (typeof destructibleObstacleHitOnCooldown === 'function' && destructibleObstacleHitOnCooldown(sn, nowMs)) {
     return false;
@@ -818,10 +818,10 @@ function snailMoveOne(map, sn, dt, nowMs) {
 
 function snailEatPullVisualScale(sn, nowMs) {
   if (!sn || !sn._eatPull || sn._eatPullStartMs == null) return 1;
-  const duration = typeof foodMouthPullFlightMs === 'function' ? foodMouthPullFlightMs() : 420;
-  const t = Math.min(1, (nowMs - sn._eatPullStartMs) / duration);
-  const u = typeof foodEaseOutCubic === 'function' ? foodEaseOutCubic(t) : 1 - Math.pow(1 - t, 3);
-  return Math.max(0.1, 1 - u * 0.88);
+  if (typeof entityConsumePullVisualScaleOf === 'function') {
+    return entityConsumePullVisualScaleOf(sn, nowMs);
+  }
+  return 1;
 }
 
 function snailDrawOne(ctx, map, camera, sn, nowMs) {
@@ -870,6 +870,15 @@ function snailDrawOne(ctx, map, camera, sn, nowMs) {
   if (map && typeof map.getPlayerContourColor === 'function') {
     contourColor = map.getPlayerContourColor(sn.x, sn.y, null);
   }
+  const localViewer = typeof game !== 'undefined' ? game.player : null;
+  if (
+    localViewer &&
+    typeof snailPlayerCanConsume === 'function' &&
+    snailPlayerCanConsume(localViewer) &&
+    typeof CLIENT_EDIBLE_TARGET_CONTOUR !== 'undefined'
+  ) {
+    contourColor = CLIENT_EDIBLE_TARGET_CONTOUR;
+  }
   if (typeof entityPoisonContourColor === 'function') {
     contourColor = entityPoisonContourColor(contourColor, sn, nowMs / 1000, nowMs);
   }
@@ -906,27 +915,32 @@ function snailDrawOne(ctx, map, camera, sn, nowMs) {
         freezeAlpha
       );
     }
-    if (typeof drawPlayerPulseCircles === 'function' && typeof DIVING_CIRCLES !== 'undefined') {
-      const spreadBase =
-        typeof ARCTIC_FREEZE_CIRCLE_SPREAD !== 'undefined' ? ARCTIC_FREEZE_CIRCLE_SPREAD : 1.06;
-      drawPlayerPulseCircles(
-        ctx,
-        contourInnerR,
-        nowMs / 1000,
-        freezeAlpha,
-        typeof ARCTIC_FREEZE_DOT_FILL !== 'undefined' ? ARCTIC_FREEZE_DOT_FILL : '#EAF6FF',
-        null,
-        DIVING_CIRCLES,
-        spreadBase * SNAIL_ARCTIC_FREEZE_CIRCLE_SPREAD_MULT,
-        typeof ARCTIC_FREEZE_IMAGE_EXTENT !== 'undefined' ? ARCTIC_FREEZE_IMAGE_EXTENT : 120,
-        SNAIL_ARCTIC_FREEZE_DOT_RADIUS_MULT
-      );
-    } else if (typeof drawArcticFreezeCircles === 'function') {
-      drawArcticFreezeCircles(ctx, contourInnerR, nowMs / 1000, freezeAlpha);
+    const ccAuraR =
+      typeof ccAuraPulseLayoutRadiusPx === 'function'
+        ? ccAuraPulseLayoutRadiusPx(outerRadius)
+        : outerRadius * 0.5;
+    if (typeof drawArcticFreezeCircles === 'function') {
+      const freezeElapsed =
+        sn._arcticFreezeAuraStartMs != null
+          ? Math.max(0, (nowMs - sn._arcticFreezeAuraStartMs) / 1000)
+          : 0;
+      drawArcticFreezeCircles(ctx, ccAuraR, freezeElapsed, freezeAlpha);
     }
   } else if (stunned && typeof drawStunCircles === 'function') {
     const stunAlpha = holeVis * deathAlpha;
-    drawStunCircles(ctx, contourInnerR, nowMs / 1000, stunAlpha, typeof STUN_DOT_FILL !== 'undefined' ? STUN_DOT_FILL : null);
+    const ccAuraR =
+      typeof ccAuraPulseLayoutRadiusPx === 'function'
+        ? ccAuraPulseLayoutRadiusPx(outerRadius)
+        : outerRadius * 0.5;
+    const stunElapsed =
+      sn._stunAuraStartMs != null ? Math.max(0, (nowMs - sn._stunAuraStartMs) / 1000) : 0;
+    drawStunCircles(
+      ctx,
+      ccAuraR,
+      stunElapsed,
+      stunAlpha,
+      typeof STUN_DOT_FILL !== 'undefined' ? STUN_DOT_FILL : null
+    );
   }
   const dmgFlash = typeof getEntityDamageFlashAlpha === 'function' ? getEntityDamageFlashAlpha(sn, nowMs) : 0;
   if (dmgFlash > 0.001) {
@@ -1051,8 +1065,12 @@ const SnailSystem = {
 
     let maxSlowRate = 0;
     let dragged = false;
+    const rammerCharge =
+      typeof destructibleRammerChargeBlocksBiteKnock === 'function' &&
+      destructibleRammerChargeBlocksBiteKnock(player);
     for (let c = 0; c < contacts.length; c++) {
       const hit = contacts[c];
+      if (rammerCharge) continue;
       const pen = Math.hypot(hit.push.dx, hit.push.dy);
       const onCooldown =
         typeof destructibleObstacleHitOnCooldown === 'function' &&

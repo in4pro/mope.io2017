@@ -5624,21 +5624,118 @@ function generateMapWhirlpools(map) {
   return whirlpools;
 }
 
-function whirlpoolMaxRingOffsetWorld(circles, ringIndex) {
+function whirlpoolOscScale(wp) {
+  if (wp && wp.ringOscScale != null && wp.ringOscScale > 0) return wp.ringOscScale;
+  return 1;
+}
+
+function whirlpoolMaxRingOffsetWorld(circles, ringIndex, oscScale) {
   if (!circles || ringIndex < 0 || ringIndex >= circles.length) return 0;
-  if (ringIndex === 0) return WHIRLPOOL_OSC_OUTER_MAX_WORLD_PX;
+  const s = oscScale != null && oscScale > 0 ? oscScale : 1;
+  if (ringIndex === 0) return WHIRLPOOL_OSC_OUTER_MAX_WORLD_PX * s;
   const parentR = circles[ringIndex - 1].r;
   const childR = circles[ringIndex].r;
-  const gap = parentR - childR - HOLE_RING_INSET_PX;
-  return Math.max(0.2, gap * 0.22);
+  const gap = parentR - childR - HOLE_RING_INSET_PX * s;
+  return Math.max(0.2 * s, gap * 0.22);
 }
 
 function whirlpoolRingOffsetWorld(wp, circles, ringIndex, timeSec) {
   const hz = ringIndex >= 3 ? WHIRLPOOL_OSC_HZ[3] : WHIRLPOOL_OSC_HZ[ringIndex];
   const phase = (ringIndex >= 3 ? 0 : ringIndex * 0.85) + wp.x * 0.011 + wp.y * 0.008;
   const theta = timeSec * Math.PI * 2 * hz + phase;
-  const amp = whirlpoolMaxRingOffsetWorld(circles, ringIndex);
+  const amp = whirlpoolMaxRingOffsetWorld(circles, ringIndex, whirlpoolOscScale(wp));
   return { ox: Math.cos(theta) * amp, oy: Math.sin(theta) * amp };
+}
+
+/** Same ring layout as buildWhirlpool, uniformly scaled to radiusWorld. */
+function buildWhirlpoolForRadius(x, y, radiusWorld) {
+  const template = buildWhirlpool(x, y);
+  const scale = radiusWorld / template.r;
+  const circles = [];
+  for (let i = 0; i < template.circles.length; i++) {
+    const c = template.circles[i];
+    circles.push({ r: c.r * scale, color: c.color });
+  }
+  return { x, y, r: radiusWorld, circles, ringOscScale: scale };
+}
+
+/** Draw one whirlpool instance; options: globalAlpha, drawContour, outerTwoRingAlpha. */
+function drawWhirlpoolInstance(ctx, camera, wp, timeSec, options) {
+  const opts = options || {};
+  const scale = camera.scale;
+  const camX = camera.x;
+  const camY = camera.y;
+  const screenW = ctx.canvas.width;
+  const screenH = ctx.canvas.height;
+  const t = timeSec != null ? timeSec : 0;
+  const globalAlpha = opts.globalAlpha != null ? opts.globalAlpha : 1;
+  const drawContour = opts.drawContour === true;
+  const outerTwoAlpha = opts.outerTwoRingAlpha != null ? opts.outerTwoRingAlpha : 1;
+  const circles = wp.circles;
+  if (!circles || !circles.length) return;
+  let outerSx = 0;
+  let outerSy = 0;
+  let outerSr = 0;
+  ctx.save();
+  for (let ci = 0; ci < circles.length; ci++) {
+    const c = circles[ci];
+    const wob = whirlpoolRingOffsetWorld(wp, circles, ci, t);
+    const cx = wp.x + wob.ox;
+    const cy = wp.y + wob.oy;
+    const sx = (cx - camX) * scale + screenW / 2;
+    const sy = (cy - camY) * scale + screenH / 2;
+    const sr = Math.max(0.5, c.r * scale);
+    let ringAlpha = globalAlpha;
+    if (ci === 0 || ci === 1) ringAlpha *= outerTwoAlpha;
+    ctx.globalAlpha = ringAlpha;
+    ctx.beginPath();
+    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+    ctx.fillStyle = c.color;
+    ctx.fill();
+    if (ci === 0) {
+      outerSx = sx;
+      outerSy = sy;
+      outerSr = sr;
+    }
+  }
+  if (drawContour && outerSr > 0) {
+    ctx.globalAlpha = globalAlpha;
+    ctx.beginPath();
+    ctx.arc(outerSx, outerSy, outerSr, 0, Math.PI * 2);
+    ctx.strokeStyle = WHIRLPOOL_CONTOUR_COLOR;
+    ctx.lineWidth =
+      typeof mapFeatureContourLineWidthScreenPx === 'function'
+        ? mapFeatureContourLineWidthScreenPx(scale, HOLE_CONTOUR_WIDTH_PX, screenW)
+        : HOLE_CONTOUR_WIDTH_PX;
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
+/** Whirlpool rings in screen space (cx/cy, radiusScreen px) — for octopus disguise, etc. */
+function drawWhirlpoolRingsScreenLocal(ctx, cx, cy, radiusScreen, worldX, worldY, timeSec, options) {
+  if (!(radiusScreen > 0) || typeof buildWhirlpoolForRadius !== 'function') return;
+  const wx = worldX != null ? worldX : 0;
+  const wy = worldY != null ? worldY : 0;
+  const wp = buildWhirlpoolForRadius(wx, wy, radiusScreen);
+  const circles = wp.circles;
+  if (!circles || !circles.length) return;
+  const t = timeSec != null ? timeSec : 0;
+  const opts = options || {};
+  const ringAlpha = opts.globalAlpha != null ? opts.globalAlpha : 1;
+  ctx.save();
+  const prevAlpha = ctx.globalAlpha;
+  ctx.globalAlpha = prevAlpha * ringAlpha;
+  for (let ci = 0; ci < circles.length; ci++) {
+    const c = circles[ci];
+    const wob = whirlpoolRingOffsetWorld(wp, circles, ci, t);
+    const sr = Math.max(0.5, c.r);
+    ctx.beginPath();
+    ctx.arc(cx + wob.ox, cy + wob.oy, sr, 0, Math.PI * 2);
+    ctx.fillStyle = c.color;
+    ctx.fill();
+  }
+  ctx.restore();
 }
 
 const TERRAIN_TILE_ATLAS_MAX_SCALE = 0.4;
@@ -6536,11 +6633,6 @@ class GameMap {
   drawWhirlpools(ctx, camera, timeSec, left, top, right, bottom) {
     const whirlpools = this.whirlpools;
     if (!whirlpools || !whirlpools.length) return;
-    const scale = camera.scale;
-    const camX = camera.x;
-    const camY = camera.y;
-    const screenW = ctx.canvas.width;
-    const screenH = ctx.canvas.height;
     const t = timeSec != null ? timeSec : 0;
     for (let i = 0; i < whirlpools.length; i++) {
       const wp = whirlpools[i];
@@ -6548,36 +6640,7 @@ class GameMap {
       if (wp.x + cull < left || wp.x - cull > right || wp.y + cull < top || wp.y - cull > bottom) {
         continue;
       }
-      const circles = wp.circles;
-      let outerSx = 0;
-      let outerSy = 0;
-      let outerSr = 0;
-      for (let ci = 0; ci < circles.length; ci++) {
-        const c = circles[ci];
-        const wob = whirlpoolRingOffsetWorld(wp, circles, ci, t);
-        const cx = wp.x + wob.ox;
-        const cy = wp.y + wob.oy;
-        const sx = (cx - camX) * scale + screenW / 2;
-        const sy = (cy - camY) * scale + screenH / 2;
-        const sr = Math.max(0.5, c.r * scale);
-        ctx.beginPath();
-        ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        ctx.fillStyle = c.color;
-        ctx.fill();
-        if (ci === 0) {
-          outerSx = sx;
-          outerSy = sy;
-          outerSr = sr;
-        }
-      }
-      ctx.beginPath();
-      ctx.arc(outerSx, outerSy, outerSr, 0, Math.PI * 2);
-      ctx.strokeStyle = WHIRLPOOL_CONTOUR_COLOR;
-      ctx.lineWidth =
-        typeof mapFeatureContourLineWidthScreenPx === 'function'
-          ? mapFeatureContourLineWidthScreenPx(scale, HOLE_CONTOUR_WIDTH_PX, screenW)
-          : HOLE_CONTOUR_WIDTH_PX;
-      ctx.stroke();
+      drawWhirlpoolInstance(ctx, camera, wp, t, { drawContour: true });
     }
   }
 
@@ -8575,6 +8638,10 @@ class GameMap {
 
     if (typeof drawMapVenomProjectiles === 'function') {
       drawMapVenomProjectiles(ctx, this, camera, time, left, top, right, bottom, 'underFood');
+    }
+
+    if (drawHooks && typeof drawHooks.drawGroundInk === 'function') {
+      drawHooks.drawGroundInk(ctx, camera, time);
     }
 
     // Holes / whirlpools: above terrain fluids; below food and rolled snowballs.

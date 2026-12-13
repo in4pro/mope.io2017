@@ -515,7 +515,7 @@ const ANIMAL_VISUAL_TILES = {
   hippo: { min: 2.88, max: 3.8 },
   boa: { min: 2.8, max: 3.8 },
   spider: { min: 2.08, max: 3.8 },
-  elephant: { min: 4.84, max: 5.65 },
+  elephant: { min: 4.719, max: 5.50875 },
   dragon: { min: 3.96, max: 5.77 },
   black_dragon: { min: 8, max: 10 },
   shrimp: { min: 0.96, max: 1.6 },

@@ -185,6 +185,8 @@ const MUSHROOM_BUSH_HITS_TO_DESTROY = 10;
 const MUSHROOM_BUSH_HEALTH_BAR_DISPLAY_SEC = 0.1;
 /** After a damaging hit, no further HP loss; walk-in uses heavy drag until this elapses. */
 const DESTRUCTIBLE_HIT_COOLDOWN_MS = 1000;
+/** Destructible HP bites only when contact lies on the contour arc ± this many degrees from facing. */
+const PLAYER_BITE_MOUTH_ARC_DEG = 30;
 const DESTRUCTIBLE_FOOD_KINDS = { conch: true };
 /** Healing stones: rare static pickups — heavier than pellets, lighter than mushroom bushes. */
 const HEALING_STONE_SIZE_TILES = 1.25;
@@ -2071,10 +2073,7 @@ function mushroomBushIconWorldSizePx(ts) {
 
 function mushroomBushEatPullVisualScale(mb, nowMs) {
   if (!mb || !mb._eatPull || mb._eatPullStartMs == null) return 1;
-  const duration = Math.max(1, foodMouthPullFlightMs());
-  const t = Math.min(1, (nowMs - mb._eatPullStartMs) / duration);
-  const u = foodEaseOutCubic(t);
-  return Math.max(0.1, 1 - u * 0.88);
+  return entityConsumePullVisualScaleOf(mb, nowMs);
 }
 
 function drawMushroomBushIcon(ctx, sx, sy, ts, camScale, img, mb, nowMs) {
@@ -2207,6 +2206,7 @@ function destructibleObstacleMarkHitCooldown(ob, nowMs) {
 
 function mushroomBushTryHit(mb, player, nowMs, map, bushIdx) {
   if (!mb || !player || mb._eatPull) return false;
+  if (!playerContourMouthBiteContact(player, mb.x, mb.y)) return false;
   mushroomBushEnsureHealth(mb);
   const tier = foodPlayerFeatureTier(player);
   if (tier < 7 || !foodCanConsumeByTier('mushroom_bush', tier)) return false;
@@ -2252,23 +2252,13 @@ function mushroomBushUpdateEatPulls(map, nowMs) {
     for (let i = list.length - 1; i >= 0; i--) {
       const mb = list[i];
       if (!mb || !mb._eatPull) continue;
-      const duration = Math.max(
-        1,
-        mb._eatPullDurationMs != null ? mb._eatPullDurationMs : foodMouthPullFlightMs()
-      );
-    const player = mb._eatPullPlayer;
-    if (!player) continue;
-    const elapsed = nowMs - (mb._eatPullStartMs || nowMs);
-    const t = Math.min(1, elapsed / duration);
-    const e = 1 - Math.pow(1 - t, 3);
-    const target =
-      typeof playerEatCenterWorldPos === 'function'
-        ? playerEatCenterWorldPos(player)
-        : { x: player.x, y: player.y };
-    const nx = mb._eatPullFromX + (target.x - mb._eatPullFromX) * e;
-    const ny = mb._eatPullFromY + (target.y - mb._eatPullFromY) * e;
-    moveMushroomBushBy(mb, nx - mb.x, ny - mb.y, map);
-    if (t >= 1) {
+      const player = mb._eatPullPlayer;
+      if (!player) continue;
+      const t = entityStepConsumePull(mb, player, nowMs);
+      if (map && mb._spatialIdx != null && typeof foodMushroomBushNoteMoved === 'function') {
+        foodMushroomBushNoteMoved(map, mb._spatialIdx, mb);
+      }
+      if (t >= 1) {
       const idx = list.indexOf(mb);
       if (idx >= 0) foodDestroyMushroomBush(map, idx, player);
     }
@@ -2312,6 +2302,7 @@ function foodDestructibleFoodTryHit(map, idx, f, player, nowMs) {
   if (typeof entityIsHiddenInHoleOrWhirlpool === 'function' && entityIsHiddenInHoleOrWhirlpool(player)) {
     return false;
   }
+  if (!playerContourMouthBiteContact(player, f.x, f.y)) return false;
   foodEnsureDestructibleHealth(f);
   const tier = foodPlayerFeatureTier(player);
   if (tier < 11 || !foodCanConsumeByTier(f.kind, tier)) return false;
@@ -3661,6 +3652,24 @@ function foodPlayerFeatureTier(player) {
   return player ? getTier(player.xp || 0) : 1;
 }
 
+/** True when `target` lies within ±PLAYER_BITE_MOUTH_ARC_DEG of the player's forward axis (mouth bite). */
+function playerContourMouthBiteContact(player, targetX, targetY, halfArcDeg) {
+  if (!player || targetX == null || targetY == null) return false;
+  const mouth = typeof playerMouthWorldPos === 'function' ? playerMouthWorldPos(player) : null;
+  if (!mouth) return false;
+  const half =
+    ((halfArcDeg != null ? halfArcDeg : PLAYER_BITE_MOUTH_ARC_DEG) * Math.PI) / 180;
+  const dx = targetX - player.x;
+  const dy = targetY - player.y;
+  if (Math.hypot(dx, dy) < 1e-6) return true;
+  const contactAng = Math.atan2(dy, dx);
+  const faceAng = Math.atan2(mouth.dirY, mouth.dirX);
+  let delta = contactAng - faceAng;
+  while (delta > Math.PI) delta -= Math.PI * 2;
+  while (delta < -Math.PI) delta += Math.PI * 2;
+  return Math.abs(delta) <= half;
+}
+
 function foodGetCollisionCircle(map, f, ts) {
   const spec = FOOD_KINDS[f.kind];
   if (!spec) {
@@ -4150,6 +4159,15 @@ function destructibleApplyNonEdibleFoodDrag(
   frameDy,
   applyMoveFn
 ) {
+  if (
+    typeof rammerChargeSkipsDestructibleBiteDrag === 'function' &&
+    rammerChargeSkipsDestructibleBiteDrag(player, ob)
+  ) {
+    return { slowRate: 0, moved: false };
+  }
+  if (typeof entityAbilityDisplacementActive === 'function' && entityAbilityDisplacementActive(ob)) {
+    return { slowRate: 0, moved: false };
+  }
   return destructibleObstacleApplyFoodDrag(
     ob,
     player,
@@ -4186,6 +4204,20 @@ function destructibleConsumerTierContact(
   map,
   colliderR
 ) {
+  if (ob && ob._abilityKnockback && ob._destructibleBiteFlight) {
+    return { slowRate: 0, moved: false };
+  }
+  const mouthBite = playerContourMouthBiteContact(player, ob.x, ob.y);
+  if (typeof entityAbilityDisplacementActive === 'function' && entityAbilityDisplacementActive(ob, nowMs)) {
+    if (mouthBite && typeof tryHitFn === 'function') tryHitFn();
+    return { slowRate: 0, moved: false };
+  }
+  if (
+    typeof rammerChargeSkipsDestructibleBiteDrag === 'function' &&
+    rammerChargeSkipsDestructibleBiteDrag(player, ob)
+  ) {
+    return { slowRate: 0, moved: false };
+  }
   const onCooldown = destructibleObstacleHitOnCooldown(ob, nowMs);
   const dashActive =
     typeof playerIsDashActive === 'function'
@@ -4279,7 +4311,9 @@ function destructibleConsumerTierContact(
     }
   } else {
     const shouldKnock =
+      mouthBite &&
       !touchSolid &&
+      !destructibleRammerChargeBlocksBiteKnock(player) &&
       destructibleObstacleShouldBiteKnock(
         player,
         dashActive,
@@ -4329,8 +4363,8 @@ function destructibleConsumerTierContact(
         frameDy,
         applyMoveFn
       );
-      if (typeof tryHitFn === 'function') tryHitFn();
-      if (!destructibleObstacleHitOnCooldown(ob, nowMs)) {
+      if (mouthBite && typeof tryHitFn === 'function') tryHitFn();
+      if (mouthBite && !destructibleObstacleHitOnCooldown(ob, nowMs)) {
         destructibleObstacleMarkHitCooldown(ob, nowMs);
       }
     }
@@ -4403,6 +4437,15 @@ function destructiblePlayerRamLikeNonEdible(player, isDashing) {
   if (typeof playerExtraBoostActive === 'function' && playerExtraBoostActive(player)) return true;
   if (typeof playerIsDashActive === 'function') return playerIsDashActive(player);
   return !!(isDashing || (player && player._dashPeakSpeed > 0));
+}
+
+/** Rammer charge knock uses `updateRammerChargeHits` + `entityApplyAbilityKnockback`, not bite-flight shoves. */
+function destructibleRammerChargeBlocksBiteKnock(player) {
+  if (!player || !player.animal) return false;
+  if (typeof playerUsesRammerAbility !== 'function' || typeof playerChargeAbilityActive !== 'function') {
+    return false;
+  }
+  return playerUsesRammerAbility(player.animal) && playerChargeAbilityActive(player);
 }
 
 /** Knock flight on HP tick: charge / dash / extra boost / ram approach — not slow bite drag. */
@@ -4837,6 +4880,14 @@ function foodUpdateDestructibleEdibleCoastSlide(map, dt) {
     const f = items[i];
     if (!f || !f.active || !f.landed || !foodIsDestructibleFoodKind(f.kind)) continue;
     if (f._destructibleBiteFlight) {
+      if (
+        f._abilityKnockback &&
+        typeof entityUpdateAbilityKnockbackFlight === 'function'
+      ) {
+        entityUpdateAbilityKnockbackFlight(f, dt, map);
+        moved = true;
+        continue;
+      }
       const biteR = foodGetCollisionCircle(map, f, ts).r;
       destructibleObstacleUpdateBiteFlight(f, dt, map, biteR, function (ob, mdx, mdy) {
         moveDestructibleEdibleFoodBy(ob, mdx, mdy, map, i);
@@ -4920,6 +4971,14 @@ function foodUpdateMushroomBushSlide(map, dt) {
   for (let i = 0; i < list.length; i++) {
     const mb = list[i];
     if (mb._destructibleBiteFlight) {
+      if (
+        mb._abilityKnockback &&
+        typeof entityUpdateAbilityKnockbackFlight === 'function'
+      ) {
+        entityUpdateAbilityKnockbackFlight(mb, dt, map);
+        moved = true;
+        continue;
+      }
       const biteR = mushroomBushPlayerCollisionCircle(map, mb, ts, true).r;
       destructibleObstacleUpdateBiteFlight(mb, dt, map, biteR, function (ob, mdx, mdy) {
         moveMushroomBushBy(ob, mdx, mdy, map);
@@ -5635,9 +5694,67 @@ function foodMouthPullProgress(f, nowMs) {
 
 function foodMouthPullVisualScale(f, nowMs) {
   if (!f.mouthPull || f.landed) return 1;
-  const t = foodMouthPullProgress(f, nowMs);
+  return entityConsumePullVisualScaleOf(f, nowMs);
+}
+
+function entityConsumePullFrom(ent) {
+  if (!ent) return { x: 0, y: 0 };
+  if (ent._mouthPullFromX != null) return { x: ent._mouthPullFromX, y: ent._mouthPullFromY || 0 };
+  if (ent._eatPullFromX != null) return { x: ent._eatPullFromX, y: ent._eatPullFromY || 0 };
+  if (ent._consumePullFromX != null) return { x: ent._consumePullFromX, y: ent._consumePullFromY || 0 };
+  return { x: ent.x, y: ent.y };
+}
+
+function entityConsumePullStartMs(ent) {
+  if (!ent) return null;
+  if (ent._mouthPullStartMs != null) return ent._mouthPullStartMs;
+  if (ent._eatPullStartMs != null) return ent._eatPullStartMs;
+  return ent._consumePullStartMs != null ? ent._consumePullStartMs : null;
+}
+
+function entityConsumePullDurationMs(ent) {
+  if (ent && ent._consumePullMs > 0) return ent._consumePullMs;
+  if (ent && ent._eatPullDurationMs > 0) return ent._eatPullDurationMs;
+  return foodMouthPullFlightMs();
+}
+
+/** Food consume target: the eater's center, so the prey slides under the body. */
+function entityConsumePullAnchor(killer) {
+  if (killer && typeof playerEatCenterWorldPos === 'function') return playerEatCenterWorldPos(killer);
+  return killer ? { x: killer.x, y: killer.y } : { x: 0, y: 0 };
+}
+
+function entityConsumePullProgressOf(ent, nowMs) {
+  const start = entityConsumePullStartMs(ent);
+  const dur = Math.max(1, entityConsumePullDurationMs(ent));
+  if (start == null) return 1;
+  const now = nowMs != null ? nowMs : performance.now();
+  return Math.min(1, (now - start) / dur);
+}
+
+function entityConsumePullVisualScaleOf(ent, nowMs) {
+  const t = entityConsumePullProgressOf(ent, nowMs);
   const u = foodEaseOutCubic(t);
   return Math.max(0.1, 1 - u * 0.88);
+}
+
+function entityStepConsumePull(ent, killer, nowMs) {
+  if (!ent) return 1;
+  const t = entityConsumePullProgressOf(ent, nowMs);
+  const e = foodEaseOutCubic(t);
+  const from = entityConsumePullFrom(ent);
+  const anchor = entityConsumePullAnchor(killer);
+  const nx = from.x + (anchor.x - from.x) * e;
+  const ny = from.y + (anchor.y - from.y) * e;
+  const dx = nx - ent.x;
+  const dy = ny - ent.y;
+  ent.x = nx;
+  ent.y = ny;
+  if (ent.bush) {
+    ent.bush.cx += dx;
+    ent.bush.cy += dy;
+  }
+  return t;
 }
 
 /** End mouth-pull eat (tree fruit layering must not leave active+mouthPull stuck). */
@@ -5720,14 +5837,7 @@ function foodUpdateMouthPull(map, f, idx, player, nowMs) {
     pullPlayer = game.player;
   }
   if (!pullPlayer || pullPlayer._died) return;
-  const t = foodMouthPullProgress(f, nowMs);
-  const e = 1 - Math.pow(1 - t, 3);
-  const target =
-    typeof playerEatCenterWorldPos === 'function'
-      ? playerEatCenterWorldPos(pullPlayer)
-      : { x: pullPlayer.x, y: pullPlayer.y };
-  f.x = f._mouthPullFromX + (target.x - f._mouthPullFromX) * e;
-  f.y = f._mouthPullFromY + (target.y - f._mouthPullFromY) * e;
+  entityStepConsumePull(f, pullPlayer, nowMs);
 }
 
 function foodConsumeItemForPlayer(map, player, f, itemIdx, nowMs) {
@@ -5812,6 +5922,9 @@ function foodElephantCircleOverlapsPoint(circle, x, y, extraR) {
   const dx = x - circle.cx;
   const dy = y - circle.cy;
   const reach = circle.r + (extraR || 0);
+  if (circle.half && circle.dirX != null && circle.dirY != null) {
+    if (dx * circle.dirX + dy * circle.dirY < -(extraR || 0)) return false;
+  }
   return dx * dx + dy * dy <= reach * reach;
 }
 
@@ -9951,6 +10064,22 @@ const FoodSystem = {
     let edibleHitTriggered = false;
     const collisionNowMs = performance.now();
     contactByIdx.forEach(function (hit, bushIdx) {
+      if (
+        typeof rammerChargeSkipsDestructibleBiteDrag === 'function' &&
+        rammerChargeSkipsDestructibleBiteDrag(player, hit.mb)
+      ) {
+        if (typeof rammerTryHitDestructible === 'function') {
+          rammerTryHitDestructible(
+            player,
+            hit.mb,
+            'mushroom_bush',
+            collisionNowMs,
+            prevX,
+            prevY
+          );
+        }
+        return;
+      }
       if (canConsume) {
         const pen = Math.hypot(hit.push.dx, hit.push.dy);
         const mbColliderR = mushroomBushPlayerCollisionCircle(map, hit.mb, ts, true).r;
@@ -10127,6 +10256,15 @@ const FoodSystem = {
     let edibleHitTriggered = false;
     const collisionNowMs = performance.now();
     contactByIdx.forEach(function (hit, foodIdx) {
+      if (
+        typeof rammerChargeSkipsDestructibleBiteDrag === 'function' &&
+        rammerChargeSkipsDestructibleBiteDrag(player, hit.f)
+      ) {
+        if (typeof rammerTryHitDestructible === 'function') {
+          rammerTryHitDestructible(player, hit.f, 'conch', collisionNowMs, prevX, prevY);
+        }
+        return;
+      }
       if (hit.f.mouthPull) return;
       const pen = Math.hypot(hit.push.dx, hit.push.dy);
       const conchR = foodGetCollisionCircle(map, hit.f, ts).r;
@@ -11351,6 +11489,14 @@ function foodProjectileApplyHitToEntity(map, idx, f, entity, nowMs) {
   const playerTier = foodPlayerFeatureTier(entity);
   if (typeof foodConsumeItemForPlayer === 'function' && foodCanConsumeByTier(f.kind, playerTier)) {
     foodConsumeItemForPlayer(map, entity, f, idx, nowMs);
+    return;
+  }
+  if (
+    f.gorillaThrow &&
+    typeof entityApplyStunOnlyAbilityHit === 'function' &&
+    entityApplyStunOnlyAbilityHit(entity, nowMs)
+  ) {
+    foodDeactivateEatenItem(map, f, idx, nowMs);
     return;
   }
   if (f.kind === 'water_drop' && typeof playerApplyWaterDropGain === 'function') {
